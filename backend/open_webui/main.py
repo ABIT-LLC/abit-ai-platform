@@ -1185,7 +1185,7 @@ async def chat_completion(
                 model_info and model_info.base_model_id and model_info.base_model_id not in request.app.state.MODELS
             )
 
-            if missing_base_model and ENABLE_CUSTOM_MODEL_FALLBACK:
+            if missing_base_model and ENABLE_CUSTOM_MODEL_FALLBACK and model_id != 'omniroute.abit-chatgpt-relay/project-management':
                 fallback_model_id = next(
                     (
                         model_id.strip()

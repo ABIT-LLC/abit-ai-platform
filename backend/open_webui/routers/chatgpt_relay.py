@@ -45,7 +45,6 @@ CATALOG_URL = os.environ.get("ABIT_CHATGPT_RELAY_URL", "http://127.0.0.1:8819")
 MESSAGE_URL = CATALOG_URL
 TOKEN_FILE = Path(os.environ.get("ABIT_CHATGPT_RELAY_TOKEN_FILE", r"C:\ProgramData\ABiT\erp-chatgpt-relay.token"))
 MESSAGE_TOKEN_FILE = TOKEN_FILE
-FALLBACK_MODEL_ID = os.environ.get("ABIT_CHATGPT_BROWSER_FALLBACK_MODEL", "omniroute.auto/chat")
 LEDGER = Path(DATA_DIR) / "aibit-chatgpt-relay.sqlite"
 PROJECT_ID = re.compile(r"^g-p-[A-Za-z0-9_-]{5,190}$")
 JOB_ID = re.compile(r"^aibit_[a-f0-9]{48}$")
@@ -418,6 +417,8 @@ async def create_project(form: ProjectCreateForm, user=Depends(get_verified_user
 
 
 async def enforce_project_model(form_data, user):
+    if form_data.get("model") == MODEL_ID:
+        raise HTTPException(410, "The legacy project-management model is retired. Use the ABiTdot native governance workflow.")
     """Prevent alternate/direct/multi-model sends to a saved synchronized project."""
     model = form_data.get("model")
     entries = form_data.get("message_ids") or []
@@ -438,6 +439,7 @@ async def enforce_project_model(form_data, user):
         folder = await Folders.get_folder_by_id(folder_id)
         if folder and (folder.meta or {}).get("chatgpt_project_id"):
             raise HTTPException(409, "ChatGPT Relay is locked for this synchronized project.")
+
 
 
 @router.get("/account/status")
@@ -546,14 +548,23 @@ async def _browser_command(user, chat_id: str, operation: str, form: RelayBrowse
     if form is not None:
         payload.update(form.model_dump(exclude={"text", "chat_id"}))
         payload["text"] = form.text.get_secret_value() if form.text else None
-    # Server-derived identity only: browser callers may never pick another owner or chat.
+    # Server-derived identity only: callers cannot choose another owner or chat.
     payload["owner"] = user.id
     payload["chat_id"] = chat_id
     token, _ = _credentials()
-    return await _relay(
-        "POST", "/browser/" + operation, token, payload,
-        timeout=50 if operation == "open" else 32,
-    )
+    try:
+        return await _relay(
+            "POST", "/browser/" + operation, token, payload,
+            timeout=50 if operation == "open" else 32,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(
+            503,
+            "ChatGPT Relay browser operation failed; no alternate execution was attempted.",
+        ) from exc
+
 
 
 @router.post("/browser/open")
@@ -676,65 +687,6 @@ def _job_conversation_url(job):
     return None
 
 
-async def _relay_snapshots(token, body, on_event):
-    """Read ordered current-request text snapshots from the owned browser relay.
-
-    The response is NDJSON, not simulated token streaming; every snapshot is
-    a full replacement to support upstream edits and Markdown revisions.
-    """
-    # The shared browser can queue for up to 12 minutes before generation.
-    # Keep the durable worker alive long enough to receive the verified reply.
-    timeout = aiohttp.ClientTimeout(total=1080, sock_read=300)
-    last_heartbeat = 0.0
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(
-            MESSAGE_URL + "/relay",
-            headers={"Authorization": "Bearer " + token, "Accept": "application/x-ndjson"},
-            json={**body, "stream": True},
-        ) as response:
-            if response.status != 200:
-                if response.status == 503:
-                    try:
-                        error = await response.json(content_type=None)
-                    except (ValueError, aiohttp.ContentTypeError):
-                        error = {}
-                    if isinstance(error, dict) and error.get("code") in (
-                        "CHATGPT_BROWSER_BUSY", "CHATGPT_BROWSER_RATE_LIMIT",
-                    ):
-                        raise BrowserFallbackRequired("browser_busy")
-                raise HTTPException(502, f"Relay stream HTTP {response.status}")
-            buffer = b""
-            async for chunk in response.content.iter_chunked(32768):
-                buffer += chunk
-                if len(buffer) > 1048576:
-                    raise HTTPException(502, "Relay progress event too large")
-                while b"\n" in buffer:
-                    raw, buffer = buffer.split(b"\n", 1)
-                    if not raw.strip():
-                        continue
-                    event = json.loads(raw)
-                    if not isinstance(event, dict):
-                        raise HTTPException(502, "Invalid relay progress event")
-                    kind = event.get("type")
-                    if kind == "heartbeat":
-                        now = time.monotonic()
-                        if now - last_heartbeat >= 20:
-                            await on_event({"type": "heartbeat"})
-                            last_heartbeat = now
-                        continue
-                    if kind == "error":
-                        if event.get("code") in ("CHATGPT_BROWSER_BUSY", "CHATGPT_BROWSER_RATE_LIMIT"):
-                            raise BrowserFallbackRequired("browser_busy")
-                        error_message = str(event.get("message") or "Relay stream failed")[:250]
-                        upstream_code = int(event.get("status") or 502)
-                        # 504 after a confirmed submit is indeterminate, not
-                        # proof that generation or delivery did not occur.
-                        raise HTTPException(504 if upstream_code == 504 else 502, error_message)
-                    if kind in ("progress", "status"):
-                        await on_event(event)
-                    if kind == "complete":
-                        return event.get("result")
-    raise HTTPException(504, "Relay stream ended without a verified completion")
 
 
 async def _persist_job_progress(job, event):
@@ -802,108 +754,14 @@ async def _persist_job_progress(job, event):
         db.commit()
 
 
-async def _legacy_worker(job_id, token, account, payload):
-    """Submit once through the plain relay with its shared browser lock.
-
-    Unlike the BIGRRO-specific async relay, this endpoint never adds ERP tool
-    prompts. Its request has no repeat-safe upstream idempotency, so any
-    ambiguous failure stays UNKNOWN and is never auto-resubmitted.
-    """
-    job = None
-    try:
-        job = _job_record_by_id(job_id)
-        result = await _relay_snapshots(
-            token, {**payload, "account_id": account},
-            lambda event: _persist_job_progress(job, event),
-        )
-        project = result.get("project") or {}
-        response = result.get("response")
-        conv = result.get("conversation_id")
-        conv_url = result.get("conversation_url")
-        if (result.get("success") is not True
-            or result.get("account_id") != account
-            or project.get("id") != job["project_id"]
-            or not isinstance(response, str) or not response.strip()
-            or not _verified_conversation_url(conv_url, job["project_id"], conv)):
-            raise HTTPException(502, "ChatGPT did not confirm a response in the expected conversation.")
-        with _db() as db:
-            binding = db.execute(
-                "SELECT project_id FROM bindings WHERE owner=? AND chat_id=?",
-                (job["owner"], job["chat_id"]),
-            ).fetchone()
-            if binding and binding["project_id"] != job["project_id"]:
-                raise HTTPException(409, "Existing chat belongs to a different ChatGPT project.")
-            db.execute(
-                "INSERT INTO bindings(owner,account,chat_id,project_id,conversation_id,conversation_url)"
-                " VALUES(?,?,?,?,?,?) ON CONFLICT(owner,chat_id) DO UPDATE SET "
-                "conversation_id=excluded.conversation_id,conversation_url=excluded.conversation_url",
-                (job["owner"], account, job["chat_id"], job["project_id"], conv, conv_url),
-            )
-            db.execute(
-                "UPDATE jobs SET status='completed',phase='completed',response=?,conversation_url=?,updated_at=? "
-                "WHERE job_id=? AND owner=? AND account=?",
-                (response, _safe_conversation_url(conv_url, job["project_id"]),
-                 int(time.time()), job_id, job["owner"], account),
-            )
-            db.commit()
-        await _recover_completed_reply(_job_record(job["owner"], job_id))
-    except BrowserFallbackRequired:
-        # Fail over only on an explicit pre-submit capacity refusal. If the
-        # submission event was observed, keep the original outcome for review.
-        current = _job_record(job["owner"], job_id) if job else None
-        submitted = (current or {}).get("phase") in (
-            "message_submitted", "waiting_for_response", "receiving_response",
-        )
-        with _db() as db:
-            db.execute(
-                "UPDATE jobs SET status=?,phase=?,error=?,updated_at=? WHERE job_id=?",
-                ("unknown" if submitted else "failed",
-                 "needs_review" if submitted else "fallback_ready",
-                 "Upstream outcome requires review" if submitted else "Browser busy before submission",
-                 int(time.time()), job_id),
-            )
-            db.commit()
-    except HTTPException as exc:
-        # After the upstream explicitly acknowledged submission, a missing
-        # observer result does not prove the request failed. Preserve it for
-        # account/project/turn-verified reconciliation, never an auto-retry.
-        current = _job_record(job["owner"], job_id) if job else None
-        submitted = (current or {}).get("phase") in (
-            "message_submitted", "waiting_for_response", "receiving_response",
-        )
-        uncertain = exc.status_code == 504 or submitted
-        with _db() as db:
-            db.execute("UPDATE jobs SET status=?,error=?,updated_at=? WHERE job_id=?",
-                       ("unknown" if uncertain else "failed",
-                        str(exc.detail)[:550], int(time.time()), job_id))
-            db.commit()
-    except Exception:
-        log.exception("AIBIT ChatGPT relay job failed")
-        with _db() as db:
-            db.execute("UPDATE jobs SET status='unknown',error=?,updated_at=? WHERE job_id=?",
-                       ("Relay outcome uncertain; inspect the ChatGPT conversation before retrying.",
-                        int(time.time()), job_id))
-            db.commit()
-    finally:
-        if payload.get("input_attachments"):
-            cleanup_images(payload["input_attachments"], job_id)
 
 
-def _job_record_by_id(job_id):
-    with _db() as db:
-        record = db.execute("SELECT * FROM jobs WHERE job_id=?", (job_id,)).fetchone()
-    return dict(record) if record else None
 
 
 def _reconcile_stale(job):
-    if job["status"] in ("queued", "running") and int(time.time()) - job["updated_at"] > 600:
-        with _db() as db:
-            db.execute("UPDATE jobs SET status='unknown',error=?,updated_at=? WHERE job_id=?",
-                       ("Relay worker may have restarted; inspect ChatGPT before resending.",
-                        int(time.time()), job["job_id"]))
-            db.commit()
-        return _job_record(job["owner"], job["job_id"])
+    """Keep historical uncertain jobs unchanged; never promote them to fallback-ready."""
     return job
+
 
 
 @router.get("/jobs")
@@ -946,168 +804,9 @@ async def list_jobs(user=Depends(get_verified_user), chat_id: str | None = None)
     return {"jobs": result, "offline": False, "source": "local_job_ledger"}
 
 
-class BrowserFallbackRequired(Exception):
-    """Browser capacity is unavailable before this message was submitted."""
-
-
-async def _browser_fallback_reason():
-    """Bounded, read-only capacity probe. Never submit or retry a user turn."""
-    try:
-        timeout = aiohttp.ClientTimeout(total=4)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.get(MESSAGE_URL.rstrip("/") + "/health") as response:
-                if response.status != 200:
-                    return "browser_offline"
-                health = await response.json()
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
-        return "browser_offline"
-    if not isinstance(health, dict) or not health.get("ready"):
-        return "browser_unavailable"
-    if health.get("rate_limited"):
-        return "browser_rate_limited"
-    capacity = max(1, int(health.get("max_parallel_relay_turns") or 1))
-    if health.get("browser_busy") or int(health.get("active_relay_turns") or 0) >= capacity:
-        return "browser_busy"
-    return None
-
-
 async def complete_chat(form_data, metadata, user):
-    """Intercept the selected relay model instead of generic OmniRoute transport."""
-    await _authorized(user)
-    chat_id = metadata.get("chat_id")
-    reply_id = metadata.get("message_id")
-    if not isinstance(chat_id, str) or not chat_id or not isinstance(reply_id, str) or not reply_id:
-        raise HTTPException(400, "Relay requires a saved AIBIT chat and message ID.")
-    messages = form_data.get("messages") or []
-    last = messages[-1] if messages else None
-    message, input_images, message_hash = await parse_explicit_user_turn(last, user)
-    if not await Chats.is_chat_owner(chat_id, user.id):
-        raise HTTPException(404, "Saved AIBIT conversation was not found.")
-
-    # The saved folder is authoritative; browser metadata cannot change scope.
-    folder_id = await Chats.get_chat_folder_id(chat_id, user.id)
-    with _db() as db:
-        binding = db.execute(
-            "SELECT * FROM bindings WHERE owner=? AND chat_id=?", (user.id, chat_id)
-        ).fetchone()
-        folder_account = db.execute(
-            "SELECT account FROM projects WHERE owner=? AND folder_id=? LIMIT 1",
-            (user.id, folder_id),
-        ).fetchone() if folder_id else None
-        last_sync = db.execute(
-            "SELECT account FROM sync_state WHERE owner=? ORDER BY updated_at DESC LIMIT 1",
-            (user.id,),
-        ).fetchone()
-    # Only use owner-scoped, previously verified identities. The relay checks
-    # the actual logged-in account INSIDE the locked browser before any send.
-    # This avoids the global 12-minute browser queue for each local message.
-    account = (binding["account"] if binding else
-               folder_account["account"] if folder_account else
-               last_sync["account"] if last_sync else None)
-    if account and ACCOUNT_ID.fullmatch(account):
-        token, _ = _credentials(MESSAGE_TOKEN_FILE)
-    else:
-        token, account, _ = await _account_context()
-    with _db() as db:
-        project = db.execute(
-            "SELECT * FROM projects WHERE owner=? AND account=? AND folder_id=?",
-            (user.id, account, folder_id),
-        ).fetchone()
-        folder_project = project
-        if binding:
-            if binding["account"] != account or (project and project["project_id"] != binding["project_id"]):
-                raise HTTPException(409, "This conversation is bound to another ChatGPT project or account.")
-            if binding["project_id"] == GENERAL_PROJECT_ID:
-                # General conversations never silently become project chats.
-                project = None
-            else:
-                # Keep the previous binding if its folder was removed.
-                project = db.execute(
-                    "SELECT * FROM projects WHERE owner=? AND account=? AND project_id=?",
-                    (user.id, account, binding["project_id"]),
-                ).fetchone()
-                if not project:
-                    raise HTTPException(403, "Bound ChatGPT project is no longer synced to this account.")
-        pending = db.execute(
-            # An old UNKNOWN remains audited and is never automatically retried.
-            # Do not let historical uncertain turns block every new, explicitly
-            # composed message forever. Recent ambiguous turns stay guarded.
-            "SELECT job_id FROM jobs WHERE owner=? AND chat_id=? "
-            "AND (status IN ('queued','running') OR "
-            "(status='unknown' AND updated_at>=?)) "
-            "ORDER BY created_at DESC LIMIT 1",
-            (user.id, chat_id, int(time.time()) - 3600),
-        ).fetchone()
-
-    if folder_id and not folder_project:
-        # An out-of-date synced project is NOT a request for general chat.
-        folder = await Folders.get_folder_by_id_and_user_id(folder_id, user.id)
-        if folder and (folder.meta or {}).get("chatgpt_project_id"):
-            raise HTTPException(409, "Selected ChatGPT project needs to be synced again.")
-
-    project_id = project["project_id"] if project else GENERAL_PROJECT_ID
-    # Membership was verified at project sync and is tied to this owner's
-    # folder. The relay opens the exact project ID and checks account identity
-    # before submitting. Re-fetching all projects here caused pre-send timeouts.
-    digest = hashlib.sha256((user.id + "|" + chat_id + "|" + reply_id).encode()).hexdigest()[:48]
-    job_id = "aibit_" + digest
-    existing = _job_record(user.id, job_id)
-    if existing and (existing["message_hash"] != message_hash or existing["project_id"] != project_id):
-        raise HTTPException(409, "Relay request ID was reused for different content.")
-    if pending and pending["job_id"] != job_id:
-        raise HTTPException(409, "An earlier ChatGPT relay message is still processing. Check job status.")
-    # An existing relay job may already be submitted. Never send that turn to
-    # a second provider, even if the browser is currently busy or offline.
-    if not existing and not pending:
-        fallback_reason = await _browser_fallback_reason()
-        if fallback_reason:
-            # Never substitute another model for this ChatGPT-bound chat.
-            raise HTTPException(503, "ChatGPT browser unavailable (" + fallback_reason + "); no message submitted.")
-    if not existing:
-        staged_attachments = stage_images(input_images, job_id)
-        try:
-            with _db() as db:
-                db.execute(
-                    "INSERT INTO jobs(owner,account,job_id,chat_id,project_id,message_hash,response_message_id,status,created_at,updated_at)"
-                    " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                    (user.id, account, job_id, chat_id, project_id, message_hash,
-                     reply_id, "queued", int(time.time()), int(time.time())),
-                )
-                db.commit()
-            payload = {
-                "job_id": job_id,
-                "thread_id": "aibit:" + user.id + ":" + chat_id,
-                "message": message,
-            }
-            if staged_attachments:
-                payload["input_attachments"] = staged_attachments
-            if project:
-                payload["chatgpt_project_id"] = project_id
-                payload["project_name"] = project["name"]
-            if binding and binding["conversation_url"]:
-                payload["conversation_url"] = binding["conversation_url"]
-            # Schedule once after persisting the AIBIT job. A page refresh cannot
-            # cause a second upstream POST. The background worker updates the
-            # durable ledger even if the browser disconnects.
-            message_token, _ = _credentials(MESSAGE_TOKEN_FILE)
-            asyncio.create_task(_legacy_worker(job_id, message_token, account, payload))
-        except Exception:
-            cleanup_images(staged_attachments, job_id)
-            raise
-    deadline = time.monotonic() + 220
-    while time.monotonic() < deadline:
-        job = _reconcile_stale(_job_record(user.id, job_id))
-        if job["status"] == "completed":
-            return {
-                "id": job_id, "object": "chat.completion", "created": int(time.time()),
-                "model": MODEL_ID,
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": job["response"]},
-                             "finish_reason": "stop"}],
-            }
-        if job["status"] == "failed" and job.get("phase") == "fallback_ready":
-            raise BrowserFallbackRequired("browser_busy")
-        if job["status"] in ("failed", "unknown"):
-            raise HTTPException(502, job["error"] or "ChatGPT relay requires review.")
-        await asyncio.sleep(3)
-    raise HTTPException(504, "ChatGPT relay is still running. Check relay status; do not resend this turn.")
-
+    """Retired project-management model; no browser or selected-model execution."""
+    raise HTTPException(
+        410,
+        'The legacy project-management model is retired. Use the ABiTdot native governance workflow.',
+    )

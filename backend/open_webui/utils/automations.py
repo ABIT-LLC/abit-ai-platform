@@ -410,6 +410,19 @@ async def execute_automation(app, automation: AutomationModel) -> None:
             )
             return
 
+        if (automation.meta or {}).get('erp_standard_agent') is True:
+            error = 'Legacy ERP standard-agent scheduler retired; native ERP project governance owns Start, pickup, execution and independent QA.'
+            await _agov_maintenance.record_pre_submission(
+                'legacy_erp_scheduler_retired', _record_run, automation.id, 'deferred', error=error
+            )
+            return
+        if automation.data.get('model_id') == 'omniroute.abit-chatgpt-relay/project-management':
+            error = 'Legacy project-management model retired; no selected-model or ChatGPT Project fallback is permitted.'
+            await _agov_maintenance.record_pre_submission(
+                'legacy_pm_model_retired', _record_run, automation.id, 'deferred', error=error
+            )
+            return
+
         files, images, documents = await resolve_automation_attachments(automation.data.get('attachments') or [], user)
         prompt = await prompt_template(automation.data['prompt'], user)
         model_id = automation.data['model_id']

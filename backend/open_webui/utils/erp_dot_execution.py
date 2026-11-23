@@ -372,181 +372,20 @@ async def save_dot_reply(automation, run_id, prompt, record):
     return chat_id
 
 
-async def run_erp_primary_dot(app, automation, user, run_id):
-    from open_webui.models.folders import Folders
-    from open_webui.utils.automations import _record_run, _with_erp_task_context
-    from open_webui.utils.erp_task_resolution import ERPClient, AGENT_URL, agent_url, task_revision
-    from open_webui.utils.erp_task_runtime import sync_standard_status
-    from open_webui.utils.task import prompt_template
+async def run_erp_primary_dot(app, automation, user, run_id=None):
+    """Compatibility entry point: legacy ERP Dot scheduler is retired.
 
-    manual_run = run_id is None
-    heartbeat = None
-    if not run_id:
-        # Manual Play also needs an atomic claim, rather than a random untracked
-        # Dot submission which could overlap the scheduled occurrence.
-        from sqlalchemy import select, update
-        from uuid import uuid4
-        from open_webui.internal.db import get_async_db_context
-        from open_webui.models.automations import Automation, AutomationRun
-
-        now = time.time_ns()
-        async with get_async_db_context() as db:
-            running = (
-                select(AutomationRun.id)
-                .where(AutomationRun.automation_id == automation.id, AutomationRun.status == 'running')
-                .exists()
-            )
-            claimed = await db.execute(
-                update(Automation)
-                .where(
-                    Automation.id == automation.id,
-                    Automation.user_id == user.id,
-                    Automation.updated_at == automation.updated_at,
-                    (
-                        Automation.next_run_at == automation.next_run_at
-                        if automation.next_run_at is not None
-                        else Automation.next_run_at.is_(None)
-                    ),
-                    ~running,
-                )
-                .values(updated_at=now, next_run_at=None)
-            )
-            if claimed.rowcount != 1:
-                return True  # Existing scheduled/active work retains ownership.
-            run_id = str(uuid4())
-            db.add(
-                AutomationRun(
-                    id=run_id,
-                    automation_id=automation.id,
-                    status='running',
-                    created_at=now,
-                    lease_until=now + 600_000_000_000,
-                )
-            )
-            await db.commit()
-    config = json.loads(Path(os.environ['ABIT_ERP_TASK_RESOLUTION_CONFIG']).read_text())
-    erp = ERPClient(config['erp_token_file'])
-    if manual_run:
-        from open_webui.models.automations import AutomationRuns
-
-        async def keep_manual_claim():
-            while True:
-                await asyncio.sleep(60)
-                if not await AutomationRuns.renew_claim(run_id):
-                    return
-
-        heartbeat = asyncio.create_task(keep_manual_claim())
-    try:
-        meta = automation.meta or {}
-        task_id = meta['erp_task']
-        task = await erp.get('Task', task_id)
-        if task.get('custom_agentic_managed'):
-            await _record_run(
-                automation.id,
-                'deferred',
-                error='Task is owned by ERP project governance; no legacy submission.',
-                scheduled_run_id=run_id,
-            )
-            return True
-        if (
-            task.get(AGENT_URL) != agent_url(automation.id)
-            or meta.get('erp_url') != f'https://erp.abit.ai/desk/task/{task_id}'
-            or task_revision(task) != meta.get('erp_task_revision')
-            or not await erp.assigned(task)
-            or task['status'] not in {'Open', 'Overdue', 'Working'}
-        ):
-            await _record_run(
-                automation.id, 'deferred', error='ERP task ownership or input changed.', scheduled_run_id=run_id
-            )
-            return True
-        project = None
-        if automation.folder_id:
-            folder = await Folders.get_folder_by_id_and_user_id(automation.folder_id, user.id)
-            if folder is None:
-                raise ValueError('ERP project does not belong to the agent owner')
-            project = folder.model_dump()
-        from open_webui.utils.erp_status_write import task_write_lock
-
-        async with task_write_lock(task_id):
-            task = await erp.get('Task', task_id)
-            if task.get('custom_agentic_managed'):
-                await _record_run(
-                    automation.id,
-                    'deferred',
-                    error='Task moved to project governance before submission.',
-                    scheduled_run_id=run_id,
-                )
-                return True
-            await adopt_proven_unsubmitted_start(erp, task, automation, run_id)
-            await sync_standard_status(
-                erp, task_id, automation.id, run_id, 'running', meta.get('erp_status_sync'), meta, owner_id=user.id
-            )
-            task = await erp.get('Task', task_id)
-        prompt = _with_erp_task_context(automation, await prompt_template(automation.data['prompt'], user))
-        try:
-            record = await dispatch_task_dot(erp, task, user.id, automation.id, run_id, prompt, 'developer', project)
-        except ValueError as error:
-            from open_webui.utils.erp_task_resolution import DETAIL, RELAY_STATUS, task_audit
-            from open_webui.utils.erp_dot_workflow import create_issue_children
-
-            fresh = await erp.get('Task', task_id)
-            if (
-                fresh['status'] != 'Working'
-                or fresh.get(AGENT_URL) != agent_url(automation.id)
-                or task_revision(fresh) != meta.get('erp_task_revision')
-                or not await erp.assigned(fresh)
-            ):
-                raise
-            summary = 'ERP abitdot execution prerequisite: ' + str(error)
-            await erp.save(
-                fresh,
-                {
-                    'status': 'Blocked',
-                    RELAY_STATUS: 'Blocked',
-                    DETAIL: json.dumps({**task_audit(fresh), 'status': 'Blocked', 'review_reason': summary}),
-                },
-            )
-            await erp.add_run_comment(task_id, 'dot-prerequisite-' + run_id, summary, None)
-            await create_issue_children(
-                erp,
-                await erp.get('Task', task_id),
-                run_id,
-                [
-                    {
-                        'subject': 'Restore task execution: ' + str(error)[:115],
-                        'description': summary,
-                        'acceptance_criteria': 'Verify the owner/account/project binding and relay readiness, '
-                        'then resume the parent through its related ChatGPT Project.',
-                    }
-                ],
-            )
-            await _record_run(automation.id, 'error', error=summary, scheduled_run_id=run_id)
-            return True
-        if record is None:
-            await erp.add_run_comment(
-                task_id,
-                'dot-delivery-' + run_id,
-                'abitdot delivery is unresolved. The task remains Working; reconcile the '
-                'existing Dot run before any retry to prevent duplicate execution.',
-                None,
-            )
-            await _record_run(
-                automation.id,
-                'deferred',
-                error='ERP abitdot delivery unresolved; do not replay.',
-                scheduled_run_id=run_id,
-            )
-            return True
-        chat_id = await save_dot_reply(automation, run_id, prompt, record)
-        # This marks a returned model turn. The outcome contract still decides
-        # Working / Blocked / Pending Review; it never treats a reply as completion.
-        await _record_run(automation.id, 'success', chat_id=chat_id, scheduled_run_id=run_id)
-        return True
-    finally:
-        if heartbeat:
-            heartbeat.cancel()
-            await asyncio.gather(heartbeat, return_exceptions=True)
-        await erp.client.aclose()
+    Native ERP governance owns signed Start, queue pickup, Dot execution and QA.
+    This function never submits a model turn or mutates an ERP Task.
+    """
+    from open_webui.utils import agentic_maintenance as maintenance
+    from open_webui.utils.automations import _record_run
+    await maintenance.record_pre_submission(
+        'legacy_erp_dot_execution_retired', _record_run, automation.id, 'deferred',
+        error='Legacy ERP Dot execution is retired; native ERP project governance owns task pickup, execution and QA.',
+        scheduled_run_id=run_id,
+    )
+    return True
 
 
 async def read_qa_evidence(erp, task_id, run_id, file_ids):

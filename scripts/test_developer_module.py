@@ -125,7 +125,6 @@ def child_environment(directory: Path) -> dict[str, str]:
         "GLOBAL_LOG_LEVEL": "ERROR",
         "LOG_FORMAT": "json",
         "ABIT_CHATGPT_RELAY_TOKEN_FILE": str(directory / "no-relay-token"),
-        "ABIT_CODEX_CLI_CONFIG": str(directory / "no-code-worker.json"),
         "ABIT_API_MODULE_TEST_DIR": str(directory),
     })
     return env
@@ -387,7 +386,7 @@ async def verify_app(context: dict[str, Any], checks: Checks) -> dict[str, Any]:
         # their presence in a clean checkout.
         protected.update(
             operation for operation in registered
-            if operation[0].startswith("/api/v1/codex-handoff/") or (operation[0].startswith("/api/v1/agentic/") and operation[0] != "/api/v1/agentic/health")
+            if operation[0].startswith("/api/v1/agentic/") and operation[0] != "/api/v1/agentic/health"
         )
         checks.require("declared and inline administrative operations filtered", protected <= set(admin_operations) and not protected.intersection(user_operations))
         core_capabilities = {

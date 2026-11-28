@@ -145,7 +145,7 @@ async def generate_direct_chat_completion(
         return res
 
 
-async def generate_chat_completion(
+async def _generate_primary_chat_completion(
     request: Request,
     form_data: dict,
     user: Any,
@@ -303,6 +303,22 @@ async def generate_chat_completion(
                 form_data=form_data,
                 user=user,
             )
+
+
+
+async def generate_chat_completion(
+    request: Request, form_data: dict, user: Any,
+    bypass_filter: bool = False, bypass_system_prompt: bool = False,
+):
+    if form_data.get('model') == 'omniroute.abit-chatgpt-relay/project-management':
+        raise HTTPException(
+            status_code=410,
+            detail='The legacy project-management model is retired. Use the ABiTdot native governance workflow.',
+        )
+    return await _generate_primary_chat_completion(
+        request, form_data, user, bypass_filter=bypass_filter,
+        bypass_system_prompt=bypass_system_prompt,
+    )
 
 
 chat_completion = generate_chat_completion

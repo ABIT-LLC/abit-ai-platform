@@ -34,6 +34,7 @@ class RecoveryEvidence(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.tmp.name)
         self.subject = self.root / 'owned-subject'
         self.subject.write_bytes(b'actual synthetic resource baseline bytes\n')
+        self.subject.chmod(0o600)
         self.proofs = self.root / 'proofs'
         self.proofs.mkdir(mode=0o700)
         key = self.proofs / 'receipt-key'

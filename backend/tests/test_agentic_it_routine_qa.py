@@ -63,7 +63,7 @@ class RoutineQA(Fixture):
         self.actual=self.gateway.get_action(self.source['invocation_id'],self.action['action_id'],self.path)
         sha=hashlib.sha256(self.bridge_module.canonical(self.actual).encode()).hexdigest()
         result={'outcome':'ready_for_review','evidence':[{'id':'action-receipt','sha256':sha}]}
-        event={'event_id':'routine-ready-original','invocation_id':self.source['invocation_id'],'run_id':self.source['automation_run_id'],'task_id':T,'result_contract':result}
+        event={'event_id':'routine-ready-original','project_id':P,'invocation_id':self.source['invocation_id'],'run_id':self.source['automation_run_id'],'task_id':T,'result_contract':result}
         receipt={'event_id':event['event_id'],'run_id':event['run_id'],'task_id':T,'modified':'native-ready','status':'Pending Review','durable':True}
         self.store.save_result(self.source['invocation_id'],event['run_id'],result,event,self.path);self.store.publication_receipt(self.source['invocation_id'],receipt,self.path)
         self.g.finish_execution(self.source['invocation_id'],self.source['automation_run_id'],self.source['lease_token'],db_path=self.path)

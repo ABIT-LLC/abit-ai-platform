@@ -14,7 +14,6 @@ from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 ROUTER = ROOT / "backend/open_webui/routers/agentic_governance.py"
-CANDIDATE = ROOT / "deployment/linux/core-cancel-preserving-activation-after7614-20261116/candidate/open_webui/routers/agentic_governance.py"
 
 
 def actual_loop_source(path):
@@ -64,6 +63,7 @@ class StartupMaintenance(unittest.IsolatedAsyncioTestCase):
         self.pending = Mock(side_effect=lambda: self.calls.append("pending_events") or [])
         self.recover = AsyncMock(side_effect=lambda *a, **k: self.calls.append("recover_original_project"))
         self.scan = AsyncMock(side_effect=lambda *a, **k: self.calls.append("scan_project"))
+        self.due = AsyncMock(side_effect=lambda *a, **k: self.calls.append("recover_due_original"))
         self.connect = Mock(side_effect=self.connection)
         self.spawn = Mock()
         self.log = Mock()
@@ -83,7 +83,6 @@ class StartupMaintenance(unittest.IsolatedAsyncioTestCase):
 
     async def run_loop(self, status, *, resume_after_wait=False):
         canonical = actual_loop_source(ROUTER)
-        self.assertEqual(canonical, actual_loop_source(CANDIDATE))
         top, utils = types.ModuleType("open_webui"), types.ModuleType("open_webui.utils")
         ledger = types.ModuleType("open_webui.utils.agentic_governance")
         ledger.recoverable, ledger.pending_events, ledger.connect = self.recoverable, self.pending, self.connect
@@ -93,23 +92,36 @@ class StartupMaintenance(unittest.IsolatedAsyncioTestCase):
         bridge.ERPBridge, bridge.RPC = self.bridge, "/fixture/rpc/"
         orchestrator = types.ModuleType("open_webui.utils.agentic_orchestrator")
         orchestrator.scan_project = self.scan
+        preclaim = types.ModuleType("open_webui.utils.agentic_preclaim_recovery")
+        preclaim.next_wakeup_delay = Mock(side_effect=lambda delay: delay)
+        telemetry = types.ModuleType("open_webui.utils.agentic_recovery_telemetry")
+        telemetry.next_wakeup_delay = Mock(side_effect=lambda delay: delay)
         top.utils = utils
-        for module in (ledger, maintenance, bridge, orchestrator):
+        for module in (ledger, maintenance, bridge, orchestrator, preclaim, telemetry):
             setattr(utils, module.__name__.rsplit(".", 1)[-1], module)
         async def sleep(seconds):
             self.sleeps.append(seconds)
             if resume_after_wait and seconds == 5 and len(self.sleeps) == 1:
                 return
             raise asyncio.CancelledError()
+        async def wait_for(awaitable, timeout):
+            self.sleeps.append(timeout)
+            awaitable.close()
+            raise asyncio.CancelledError()
+        wakeup = asyncio.Event()
         namespace = {
             "asyncio": types.SimpleNamespace(CancelledError=asyncio.CancelledError,
-                                             sleep=sleep, gather=asyncio.gather),
+                                             TimeoutError=asyncio.TimeoutError,
+                                             sleep=sleep, gather=asyncio.gather,
+                                             wait_for=wait_for),
             "log": self.log, "_config": self.configuration, "_spawn": self.spawn,
             "_deliver": AsyncMock(), "_process_event": AsyncMock(), "_recover_project": self.recover,
+            "_recover_due_original": self.due, "_reconciliation_wakeup": lambda app: wakeup,
             "_gate": AsyncMock(), "RECONCILE_SECONDS": 1800,
         }
         exec(compile(ast.parse(canonical), "<actual-reconciliation-loop>", "exec"), namespace)
-        modules = {module.__name__: module for module in (top, utils, ledger, maintenance, bridge, orchestrator)}
+        modules = {module.__name__: module for module in (
+            top, utils, ledger, maintenance, bridge, orchestrator, preclaim, telemetry)}
         with patch.dict(sys.modules, modules):
             with self.assertRaises(asyncio.CancelledError):
                 await namespace["reconciliation_loop"](self.app)
@@ -139,11 +151,13 @@ class StartupMaintenance(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sleeps, [5, 1800])
         self.assertEqual(status.call_count, 2)
         self.assertEqual(self.calls, [
-            "config", "recover_outbox", "close_bridge", "recoverable", "pending_events",
-            "ledger_read", "recover_original_project", "scan_project"])
+            "config", "recover_outbox", "close_bridge", "recover_due_original",
+            "recoverable", "pending_events", "ledger_read", "recover_due_original",
+            "recover_original_project", "recover_due_original", "scan_project"])
         self.request.assert_awaited_once_with(
             "POST", "/fixture/rpc/recover_outbox", json={}, headers={"X-ABIT-Agentic-Bridge": "private-fixture-bridge"})
-        self.recover.assert_awaited_once_with(self.app, "PROJ-0196")
+        self.recover.assert_awaited_once_with(self.app, "PROJ-0196", maintenance_priority=True)
+        self.assertEqual(self.due.await_count, 3)
         self.scan.assert_awaited_once()
         self.assertEqual(self.original_snapshot(), original)
         self.spawn.assert_not_called()

@@ -56,6 +56,7 @@ class ArchiveSignature(unittest.IsolatedAsyncioTestCase):
         self.root = Path(self.tmp.name)
         self.package = self.root / 'synthetic.deb'
         self.package.write_bytes(b'Synthetic fixture bytes, not an installable production package')
+        self.package.chmod(0o600)
         self.artifact = {'artifact_id': 'fixture-package', 'sha256': hashlib.sha256(self.package.read_bytes()).hexdigest(),
                          'size': self.package.stat().st_size}
         self.record = {'package': 'fixture-package', 'version': '1.2-3', 'architecture': 'amd64',
@@ -63,6 +64,7 @@ class ArchiveSignature(unittest.IsolatedAsyncioTestCase):
                        'archive_filename': 'pool/main/f/fixture/fixture-package_1.2-3_amd64.deb'}
         self.keyring = self.root / 'archive.gpg'
         self.keyring.write_bytes(self.key_bytes)
+        self.keyring.chmod(0o600)
         self.index = self.root / 'Packages.gz'
         self.catalog = self.root / 'InRelease'
         self.source = {'catalog_path': str(self.catalog), 'index_path': str(self.index),
@@ -79,6 +81,7 @@ class ArchiveSignature(unittest.IsolatedAsyncioTestCase):
 
     def sign_index(self, text, expired=False):
         self.index.write_bytes(gzip.compress(text.encode(), mtime=0))
+        self.index.chmod(0o600)
         now = datetime.now(timezone.utc)
         date = format_datetime(now - timedelta(minutes=1), usegmt=True)
         expiry = format_datetime(now + timedelta(hours=-1 if expired else 1), usegmt=True)
@@ -87,6 +90,7 @@ class ArchiveSignature(unittest.IsolatedAsyncioTestCase):
             + '\nSHA256:\n ' + hashlib.sha256(self.index.read_bytes()).hexdigest() + ' ' + str(self.index.stat().st_size)
             + ' ' + self.source['index_relative_path'] + '\n')
         self.command(['--yes', '--local-user', self.fingerprint, '--output', str(self.catalog), '--clearsign', str(release)])
+        self.catalog.chmod(0o600)
         self.source['catalog_sha256'] = hashlib.sha256(self.catalog.read_bytes()).hexdigest()
 
     async def verify(self):

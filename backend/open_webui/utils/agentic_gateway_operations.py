@@ -16,7 +16,7 @@ import shutil
 import sys
 
 from open_webui.utils.agentic_artifacts import EXTENSIONS, artifact_directory, ensure_directory, local_bytes, validate_bytes
-from open_webui.utils.agentic_bridge import canonical, digest
+from open_webui.utils.agentic_bridge import canonical, digest, packet_digest
 from open_webui.utils.agentic_gateway_sessions import Operation
 from open_webui.utils.agentic_tool_gateway import CapabilityUnavailable, _open_dir
 from open_webui.utils.agentic_project_profiles import ProfileUnavailable, resolve_repository_profile
@@ -31,6 +31,7 @@ CAPABILITIES = {
     'operations': ('read_project', 'run_operational_work', 'request_qa', 'request_it_task'),
     'it_manager': ('inspect_infrastructure', 'propose_it_change', 'request_approval', 'execute_infrastructure'),
 }
+MAX_SOURCE_BYTES = 2_000_000
 MAX_BYTES = 196_608  # base64 plus identities/receipt must fit the 300k edge envelope
 NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,120}')
 COMMIT = re.compile(r'[a-f0-9]{40}')
@@ -67,6 +68,26 @@ def _decode(value):
 
 
 async def context(args, *, row, packet, config, **kwargs):
+    if args:
+        exact(args, ('task_id', 'expected_task_revision'))
+        selected = [item for item in (packet.get('project_backlog') or {}).get('tasks', [])
+                    if item.get('task_id') == args['task_id']]
+        if len(selected) != 1 or selected[0]['task_revision'] != args['expected_task_revision']:
+            raise ValueError('Task detail must belong to the current complete Project snapshot')
+        bridge = kwargs.get('bridge')
+        if bridge is None:
+            raise ValueError('Task detail requires the authenticated native ERP bridge')
+        response = await bridge.erp.request(
+            'GET', '/api/method/abit_ai_assistant.agentic_control.get_project_task_snapshot',
+            params={'project_id': row['erp_project'], 'task_id': args['task_id'],
+                    'expected_task_revision': args['expected_task_revision']},
+            headers={'X-ABIT-Agentic-Bridge': bridge.secret},
+        )
+        actual = response.get('message') or {}
+        if any(actual.get(key) != selected[0].get(key)
+               for key in ('task_id', 'task_revision', 'owner_context_sha256')):
+            raise ValueError('Task detail input or ownership changed after the original snapshot')
+        return {'task': actual, 'read_only': True, 'project_id': row['erp_project']}
     exact(args, ())
     from open_webui.utils.agentic_gateway_contracts import model_contracts
     from open_webui.utils.agentic_blocker_review import guidance as blocker_guidance
@@ -79,7 +100,8 @@ async def context(args, *, row, packet, config, **kwargs):
         'artifact.write': {'name': 'evidence.txt', 'content_base64': '<actual base64 bytes>'},
         'repository.prepare': {},
         'repository.mkdir': {'path': '<approved relative directory>'},
-        'repository.read': {'path': '<approved relative file>'},
+        'repository.read': {'path': '<approved relative file>', 'offset': 0},
+        'repository.patch': {'path': '<approved relative file>', 'expected_sha256': '<complete prior SHA256>', 'edits': [{'old': '<exact unique text>', 'new': '<replacement text>'}]},
         'repository.write': {
             'path': '<approved relative file>',
             'expected_sha256': '<prior sha256 or null for new>',
@@ -111,6 +133,8 @@ async def context(args, *, row, packet, config, **kwargs):
         'immutable': True,
         'diagram_guidance': 'Save Mermaid or UML source in .md or .txt files. The .mmd extension is not supported. Existing evidence names cannot be overwritten with different bytes.',
     }
+    catalog['context.read']['task_detail_arguments'] = {'task_id': '<Task ID from the complete Project overview>', 'expected_task_revision': '<exact task_revision from that row>'}
+    catalog['context.read']['task_detail_guidance'] = 'Large assignment backlogs retain every identity, owner, hierarchy and dependency. Rows marked Overview only omit long text. Read full details with these arguments before acting on those Tasks or concluding they are independent.'
     if row['target_role'] == 'project_manager' and not packet.get('qa_review'):
         # This catalogue does not advertise the separate QA-closing capability.
         catalog.pop('pm_review.write', None)
@@ -139,11 +163,17 @@ async def context(args, *, row, packet, config, **kwargs):
         for key in ('repository', 'environment', 'allowed_paths', 'read_paths', 'test_paths', 'test_acceptance_ids')
     }
     repository['test_ids'] = sorted((profile.get('tests') or {}).keys())
+    repository['read_only_paths'] = list(profile.get('read_only_paths', []))
     return {
         **model_contracts(row['target_role'], packet=packet),
         **blocker_guidance(row, CURRENT_DB.get()),
         'invocation_id': row['invocation_id'],
+        'run_id': row['automation_run_id'],
         'work_packet': packet,
+        'work_packet_digest': packet_digest(packet),
+        'work_packet_sha256': digest(packet),
+        'handoff_context': row['context'],
+        'handoff_context_digest': digest(row['context']),
         'operations': catalog,
         'pm_phase_guidance': pm_phase_guidance,
         'specialist_evidence_guidance': 'Operations readiness requires operations.audit_controls and the human-registered current SRS controls-audit policy. QA of an actual Operations predecessor uses operations.verify_original. QA of an actual IT predecessor uses infrastructure.verify_original, selecting physical or inspect/quarantine verification from the immutable source action. Unsupported business connectors cannot claim ready. Each pass requires its own actual current readback evidence for every acceptance test; Developer QA retains exact PR/head/test gates. A verified PM qa_review writes its own review artifact with pm_review.write; that operation grants no Task or planning authority.',
@@ -224,6 +254,19 @@ def _store_artifact(name, data, *, row, config):
     finally:
         os.close(fd)
     return {'uri': 'artifact://' + name, 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+
+
+def repository_preflight(args, *, row, packet, config):
+    """Pure registration check only; no files, network, secrets or ledger writes.
+
+    Handler repeats its authoritative checks. A later failure remains uncertain.
+    """
+    try:
+        profile, _ = resolve_repository_profile(
+            config, row['erp_project'], packet['repository'], packet['environment'])
+    except ProfileUnavailable as error:
+        raise CapabilityUnavailable(str(error)) from None
+    _repository_view(row, profile)
 
 
 def _repository_view(row, profile):
@@ -328,18 +371,23 @@ def _read(fd, name):
     f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     try:
         info = os.fstat(f)
-        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_SOURCE_BYTES:
             raise ValueError('Repository file is not a bounded regular file')
-        data = os.read(f, MAX_BYTES + 1)
-        if len(data) > MAX_BYTES:
+        data = os.read(f, MAX_SOURCE_BYTES + 1)
+        if len(data) > MAX_SOURCE_BYTES:
             raise ValueError('Repository file exceeds size limit')
         return data, info
     finally:
         os.close(f)
 
 
+
 async def repository_read(args, *, row, packet, config, **kwargs):
-    exact(args, ('path',))
+    if not isinstance(args, dict) or set(args) not in ({'path'}, {'path', 'offset'}):
+        raise ValueError('Repository read requires path and optional byte offset')
+    offset = args.get('offset', 0)
+    if type(offset) is not int or not 0 <= offset <= MAX_SOURCE_BYTES:
+        raise ValueError('Invalid repository byte offset')
     root, profile = _workspace(row, packet, config)
     path = _path(args, profile)
     fd = _parent(root, path)
@@ -350,7 +398,9 @@ async def repository_read(args, *, row, packet, config, **kwargs):
     result = {
         'path': str(path),
         'sha256': hashlib.sha256(data).hexdigest(),
-        'content_base64': base64.b64encode(data).decode(),
+        'content_base64': base64.b64encode(data[offset:offset + MAX_BYTES]).decode(),
+        'bytes': len(data), 'offset': offset,
+        'next_offset': offset + MAX_BYTES if offset + MAX_BYTES < len(data) else None,
     }
     if row['target_role'] in PLANNING_ROLES:
         source = profile.get('_planning_source') or {}
@@ -361,11 +411,27 @@ async def repository_read(args, *, row, packet, config, **kwargs):
     return result
 
 
+
 async def repository_write(args, *, row, packet, config, **kwargs):
     exact(args, ('path', 'expected_sha256', 'content_base64'))
+    data = _decode(args['content_base64'])
+    return _replace_bytes(args['path'], args['expected_sha256'], data, row, packet, config)
+
+
+
+def _mutable_path(path,profile):
+    for value in profile.get('read_only_paths',[]):
+        reference=PurePosixPath(value)
+        if path==reference or reference in path.parents:
+            raise CapabilityUnavailable('This registered repository reference is read-only')
+
+
+def _replace_bytes(relative, expected, data, row, packet, config):
+    if len(data) > MAX_SOURCE_BYTES:
+        raise ValueError('Repository replacement exceeds the bounded source size')
     root, profile = _workspace(row, packet, config)
-    path, data = _path(args, profile), _decode(args['content_base64'])
-    expected = args['expected_sha256']
+    path = _path({'path': relative}, profile)
+    _mutable_path(path,profile)
     if expected is not None and (not isinstance(expected, str) or not re.fullmatch('[a-f0-9]{64}', expected)):
         raise ValueError('A valid prior file fingerprint or null for a new file is required')
     fd = _parent(root, path)
@@ -384,6 +450,8 @@ async def repository_write(args, *, row, packet, config, **kwargs):
         with os.fdopen(f, 'wb') as stream:
             stream.write(data)
             stream.flush()
+            if info is not None:
+                os.fchmod(stream.fileno(), stat.S_IMODE(info.st_mode))
             os.fsync(stream.fileno())
         # The shared gateway lock serializes our operations; an unrelated owner
         # change is detected again immediately before replacing the target.
@@ -409,6 +477,38 @@ async def repository_write(args, *, row, packet, config, **kwargs):
             pass
         os.close(fd)
     return {'path': str(path), 'sha256': hashlib.sha256(data).hexdigest(), 'bytes': len(data)}
+
+
+def validate_repository_patch(args):
+    exact(args, ('path', 'expected_sha256', 'edits'))
+    if not isinstance(args['expected_sha256'], str) or not re.fullmatch('[a-f0-9]{64}', args['expected_sha256']):
+        raise ValueError('A complete prior file SHA256 is required')
+    edits = args['edits']
+    if (not isinstance(edits, list) or not 1 <= len(edits) <= 20
+        or any(not isinstance(e, dict) or set(e) != {'old', 'new'}
+               or not isinstance(e['old'], str) or not e['old']
+               or not isinstance(e['new'], str) for e in edits)
+        or len(canonical(edits).encode()) > MAX_BYTES):
+        raise ValueError('Repository patch requires bounded exact text edits')
+
+
+async def repository_patch(args, *, row, packet, config, **kwargs):
+    validate_repository_patch(args)
+    root, profile = _workspace(row, packet, config)
+    path = _path(args, profile)
+    fd = _parent(root, path)
+    try:
+        data, info = _read(fd, path.name)
+    finally:
+        os.close(fd)
+    if info.st_nlink != 1 or hashlib.sha256(data).hexdigest() != args['expected_sha256']:
+        raise ValueError('Repository patch precondition changed')
+    text = data.decode('utf-8')
+    for edit in args['edits']:
+        if text.count(edit['old']) != 1:
+            raise ValueError('Each exact patch text must occur once')
+        text = text.replace(edit['old'], edit['new'], 1)
+    return _replace_bytes(args['path'], args['expected_sha256'], text.encode('utf-8'), row, packet, config)
 
 
 async def repository_mkdir(args, *, row, packet, config, **kwargs):
@@ -657,8 +757,8 @@ def registry(role):
     if role in {'solution_architect', 'project_manager', 'developer', 'qa'}:
         from open_webui.utils.agentic_gateway_delivery import prepare_workspace
 
-        operations['repository.prepare'] = Operation(evidence, frozenset({role}), prepare_workspace, False)
-        operations['repository.read'] = Operation(evidence, frozenset({role}), repository_read)
+        operations['repository.prepare'] = Operation(evidence, frozenset({role}), prepare_workspace, False, preflight=repository_preflight)
+        operations['repository.read'] = Operation(evidence, frozenset({role}), repository_read, preflight=repository_preflight)
     if role in {'developer', 'qa'}:
         operations['repository.test'] = Operation(evidence, frozenset({role}), repository_test, False)
         from open_webui.utils.agentic_dependency_verification import verify_dependencies,status
@@ -667,6 +767,7 @@ def registry(role):
     if role == 'developer':
         operations['repository.mkdir'] = Operation(evidence, frozenset({'developer'}), repository_mkdir, False)
         operations['repository.write'] = Operation(evidence, frozenset({'developer'}), repository_write, False)
+        operations['repository.patch'] = Operation(evidence, frozenset({'developer'}), repository_patch, False, validate_arguments=validate_repository_patch)
         from open_webui.utils.agentic_gateway_delivery import developer_deliver, reconcile_delivery
 
         operations['repository.deliver'] = Operation(evidence, frozenset({'developer'}), developer_deliver, False, requires_authority_callback=True)

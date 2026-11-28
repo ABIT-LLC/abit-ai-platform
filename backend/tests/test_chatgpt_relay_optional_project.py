@@ -127,93 +127,36 @@ class TestOptionalProject(unittest.IsolatedAsyncioTestCase):
             {"chat_id": "chat1", "message_id": reply, **(extra or {})},
             SimpleNamespace(id="u1"),
         )
-    async def test_multimodal_image_is_forwarded_in_owned_relay_request(self):
+    async def test_legacy_completion_is_retired_for_general_and_multimodal_input(self):
         import base64
         png = base64.b64encode(b"\x89PNG\r\n\x1a\n" + b"synthetic").decode("ascii")
-        await self.send(content=[
+        for content in ("routing check", [
             {"type": "text", "text": "Please inspect this image"},
             {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}},
-        ])
-        self.assertEqual(self.last_payload["message"], "Please inspect this image")
-        self.assertEqual(self.last_payload["input_attachments"][0]["name"], "screenshot-1.png")
+        ]):
+            with self.subTest(content=type(content).__name__):
+                with self.assertRaises(HTTPException) as raised:
+                    await self.send(content=content)
+                self.assertEqual(raised.exception.status_code, 410)
+                self.assertIsNone(self.last_payload)
+                self.assertEqual(self.catalog_requests, 0)
+                self.assertIsNone(self.get_binding())
+                with self.db() as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM jobs").fetchone()[0], 0)
 
-    async def test_general_chat_ignores_spoofed_folder_and_saves_binding(self):
-        r = await self.send(extra={"folder_id": "spoofed-project"})
-        self.assertEqual(r["choices"][0]["message"]["content"], "ROUTE_OK")
-        self.assertNotIn("chatgpt_project_id", self.last_payload)
-        self.assertNotIn("project_name", self.last_payload)
-        self.assertEqual(self.catalog_requests, 0)
-        self.assertEqual(self.get_binding()["project_id"], "")
-        self.assertEqual(self.get_binding()["conversation_url"],
-                         f"https://chatgpt.com/c/{CONV}")
-
-    async def test_general_followup_uses_original_chat(self):
-        self.bind("")
-        await self.send("reply2")
-        self.assertEqual(self.last_payload["conversation_url"],
-                         f"https://chatgpt.com/c/{CONV}")
-        self.assertEqual(self.get_binding()["project_id"], "")
-
-    async def test_selected_project_uses_owner_scoped_mapping_without_catalog_fetch(self):
-        self.map_project()
-        await self.send()
-        self.assertEqual(self.catalog_requests, 0)
-        self.assertEqual(self.last_payload["chatgpt_project_id"], PROJECT)
-        self.assertEqual(self.last_payload["project_name"], "Project Alpha")
-        self.assertEqual(self.get_binding()["project_id"], PROJECT)
-
-    async def test_general_binding_cannot_migrate_to_project(self):
-        self.map_project()
-        self.bind("")
-        with self.assertRaises(HTTPException) as raised:
-            await self.send()
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertIsNone(self.last_payload)
-
-    async def test_project_binding_survives_removed_folder(self):
+    async def test_legacy_completion_does_not_change_existing_project_binding(self):
         self.map_project()
         self.bind(PROJECT)
-        self.folder = None
-        await self.send()
-        self.assertEqual(self.last_payload["chatgpt_project_id"], PROJECT)
-        self.assertEqual(self.get_binding()["project_id"], PROJECT)
-
-    async def test_stale_project_folder_never_goes_to_general_chat(self):
-        self.folder = "stale-project"
-        self.meta = {"chatgpt_project_id": PROJECT}
-        with self.assertRaises(HTTPException) as raised:
-            await self.send()
-        self.assertEqual(raised.exception.status_code, 409)
-        self.assertIsNone(self.last_payload)
-
-    async def test_redundant_catalog_unavailability_does_not_block_mapped_project(self):
-        self.map_project()
-        self.reject_catalog = True
-        async def unavailable_account_context():
-            raise AssertionError('Per-message remote account verification must not run')
-        self.ns['_account_context'] = unavailable_account_context
-        result = await self.send()
-        self.assertEqual(result['choices'][0]['message']['content'], 'ROUTE_OK')
-        self.assertEqual(self.catalog_requests, 0)
-        self.assertEqual(self.last_payload['account_id'], ACCOUNT)
-
-    async def test_mismatched_project_account_is_not_silently_rerouted(self):
-        self.map_project()
-        self.bind(PROJECT)
-        with self.db() as db:
-            db.execute('UPDATE projects SET account=? WHERE owner=?', ('c'*64, 'u1'))
-            db.commit()
-        with self.assertRaises(HTTPException) as raised:
-            await self.send()
-        self.assertEqual(raised.exception.status_code, 403)
-        self.assertIsNone(self.last_payload)
-
-    async def test_general_reply_in_a_project_is_rejected(self):
-        self.project_in_result = PROJECT
-        with self.assertRaises(HTTPException) as raised:
-            await self.send()
-        self.assertEqual(raised.exception.status_code, 502)
-        self.assertIsNone(self.get_binding())
+        before = self.get_binding()
+        for folder in ("project_folder", None, "stale-project"):
+            self.folder = folder
+            with self.subTest(folder=folder):
+                with self.assertRaises(HTTPException) as raised:
+                    await self.send(extra={"folder_id": "spoofed-project"})
+                self.assertEqual(raised.exception.status_code, 410)
+                self.assertEqual(self.get_binding(), before)
+                self.assertIsNone(self.last_payload)
+                self.assertEqual(self.catalog_requests, 0)
 
     async def test_general_and_project_urls_are_strictly_separate(self):
         verify = self.ns["_verified_conversation_url"]

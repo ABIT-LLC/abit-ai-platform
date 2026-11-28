@@ -65,6 +65,7 @@ POST_RPCS = frozenset(
     {
         'upload_file',
         'abit_ai_assistant.agentic_control.receive_result',
+        'abit_ai_assistant.agentic_control.record_execution_observation',
         'abit_ai_assistant.agentic_control.create_agent_task',
         'abit_ai_assistant.agentic_it_plan.bind_it_plan',
         'abit_ai_assistant.agentic_operations.record_controls_audit',

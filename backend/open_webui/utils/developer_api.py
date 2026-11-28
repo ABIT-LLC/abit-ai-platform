@@ -29,7 +29,6 @@ GROUP_LABELS = {
     "automations": "Agents & automations",
     "agentic": "ERP Agentic Governance",
     "chatgpt-relay": "ChatGPT relay",
-    "codex-handoff": "Code jobs",
     "calendars": "Calendars",
     "channels": "Team & channels",
     "models": "Models",
@@ -106,7 +105,7 @@ def route_access(route: APIRoute) -> RouteAccess:
     names = {name for _, name in calls}
     is_admin = "get_admin_user" in names or ("open_webui.routers.telegram", "admin_user") in calls
     # These custom routers enforce administrator access inside their handlers.
-    if path.startswith(("/api/v1/chatgpt-relay/", "/api/v1/codex-handoff/")):
+    if path.startswith("/api/v1/chatgpt-relay/"):
         return RouteAccess(
             "admin",
             "Administrator authentication is required. The configured model/worker "

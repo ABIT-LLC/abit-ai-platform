@@ -163,6 +163,9 @@ from open_webui.routers import (
     folders,
     chatgpt_relay,
     telegram,
+    slack,
+    slack_mcp,
+    slack_oauth,
     telegram_mcp,
     telegram_oauth,
     functions,
@@ -303,12 +306,14 @@ async def emit_chat_list_event(metadata: dict, chat_id: str):
 
 
 from open_webui.utils.developer_ui import register_developer_ui, render_developer_navigation
+from open_webui.utils.slack_ui import register_slack_ui, render_slack_navigation
 
 
 class SPAStaticFiles(StaticFiles):
     def file_response(self, full_path, stat_result, scope, status_code=200):
-        response = render_developer_navigation(
-            full_path, scope, status_code, frontend_build_dir=self.directory
+        response = render_slack_navigation(
+            full_path, scope, status_code, frontend_build_dir=self.directory,
+            fallback_renderer=render_developer_navigation
         )
         if response is not None:
             return response
@@ -356,7 +361,7 @@ https://github.com/open-webui/open-webui
         # LICENSE covers this Open WebUI CLI identifier.
         # Do not alter, remove, obscure, or replace it except as LICENSE permits:
         # https://docs.openwebui.com/license.
-        print(f'{WEBUI_NAME} v{VERSION} - building the best AI user interface.\nhttps://github.com/open-webui/open-webui')
+        print(f'Open WebUI v{VERSION} - building the best AI user interface.\nhttps://github.com/open-webui/open-webui')
 
 
 @asynccontextmanager
@@ -494,12 +499,15 @@ async def lifespan(app: FastAPI):
 
     from open_webui.utils.telegram_bridge import start_worker, stop_worker
     start_worker(app)
+    from open_webui.utils.slack_bridge import start_worker as start_slack_worker, stop_worker as stop_slack_worker
+    start_slack_worker(app)
     try:
         yield
     finally:
         app.state.agentic_governance_reconciliation.cancel()
         await asyncio.gather(app.state.agentic_governance_reconciliation, return_exceptions=True)
         await stop_worker(app)
+        await stop_slack_worker(app)
 
     await publish_event(app, EVENTS.SYSTEM_SHUTDOWN_STARTED, source='system')
 
@@ -532,7 +540,7 @@ apply_orjson_http_json()
 # Do not alter, remove, obscure, or replace it except as LICENSE permits:
 # https://docs.openwebui.com/license.
 app = FastAPI(
-    title='ABiT AI',
+    title='Open WebUI',
     docs_url='/docs' if ENV == 'dev' else None,
     openapi_url='/openapi.json' if ENV == 'dev' else None,
     redoc_url=None,
@@ -871,9 +879,22 @@ app.mount('/ws', socket_app)
 app.include_router(ollama.router, prefix='/ollama', tags=['ollama'])
 app.include_router(openai.router, prefix='/openai', tags=['openai'])
 app.include_router(chatgpt_relay.router, prefix='/api/v1/chatgpt-relay', tags=['chatgpt-relay'])
+app.include_router(slack.router, prefix='/api/v1/slack', tags=['slack'])
+app.include_router(slack_mcp.router, prefix='/api/v1/slack', tags=['slack-mcp'])
+app.include_router(slack_oauth.router, prefix='/api/v1/slack/oauth', tags=['slack-oauth'])
 app.include_router(telegram.router, prefix='/api/v1/telegram', tags=['telegram'])
 app.include_router(telegram_mcp.router, prefix='/api/v1/telegram', tags=['telegram-mcp'])
 app.include_router(telegram_oauth.router, prefix='/api/v1/telegram/oauth', tags=['telegram-oauth'])
+
+
+@app.get('/api/v1/slack/.well-known/oauth-protected-resource')
+async def slack_resource_metadata():
+    return slack_oauth.protected_resource_metadata()
+
+
+@app.get('/.well-known/oauth-authorization-server/api/v1/slack/oauth')
+async def slack_authorization_metadata():
+    return slack_oauth.authorization_server_metadata()
 
 
 @app.get('/api/v1/telegram/.well-known/oauth-protected-resource')
@@ -1185,8 +1206,8 @@ async def chat_completion(
                 model_info and model_info.base_model_id and model_info.base_model_id not in request.app.state.MODELS
             )
 
-            if missing_base_model and ENABLE_CUSTOM_MODEL_FALLBACK:
-                fallback_model_id = next(
+            if missing_base_model and ENABLE_CUSTOM_MODEL_FALLBACK and model_id != 'omniroute.abit-chatgpt-relay/project-management':
+                default_model_id = next(
                     (
                         model_id.strip()
                         for model_id in ((await Config.get('ui.default_models')) or '').split(',')
@@ -1194,8 +1215,8 @@ async def chat_completion(
                     ),
                     None,
                 )
-                if fallback_model_id:
-                    fallback_model = request.app.state.MODELS.get(fallback_model_id)
+                if default_model_id:
+                    fallback_model = request.app.state.MODELS.get(default_model_id)
 
             # Check if user has access to the model
             if not BYPASS_MODEL_ACCESS_CONTROL and (user.role != 'admin' or not BYPASS_ADMIN_ACCESS_CONTROL):
@@ -1772,6 +1793,8 @@ async def chat_completion(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=error_detail,
                 )
+            if getattr(request.state, 'automation_completion_tasks', None) is not None:
+                raise RuntimeError(error_detail) from e
         finally:
             # Clean up MCP clients.  Each client is isolated so one
             # failure doesn't skip the rest.
@@ -1900,13 +1923,16 @@ async def chat_completion(
                 subagent_results.append(await process)
                 continue
 
-            task_id, _ = await create_task(
+            task_id, task = await create_task(
                 request.app.state.redis,
                 process,
                 id=chat_id,
                 task_id=per_model_metadata['task_id'],
             )
             task_ids.append(task_id)
+            completion_tasks = getattr(request.state, 'automation_completion_tasks', None)
+            if completion_tasks is not None:
+                completion_tasks.append(task)
 
         if is_internal:
             return {
@@ -3117,6 +3143,7 @@ applications.get_swagger_ui_html = swagger_ui_html
 
 if os.path.exists(FRONTEND_BUILD_DIR):
     register_developer_ui(app, FRONTEND_BUILD_DIR)
+    register_slack_ui(app, FRONTEND_BUILD_DIR)
     pyodide_dir = FRONTEND_BUILD_DIR / 'pyodide'
     if os.path.exists(pyodide_dir):
         app.mount('/pyodide', CORSStaticFiles(directory=pyodide_dir), name='pyodide')

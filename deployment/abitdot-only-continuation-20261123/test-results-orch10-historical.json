@@ -1,0 +1,184 @@
+{
+  "blocked": 1,
+  "continuation_id": "ABIT-ORCH-10",
+  "deployment_accepted": false,
+  "failed": 5,
+  "not_run": 1,
+  "note": "A PASS is offline test evidence only; it does not prove live Dot URL binding, authenticated positive scope, operator recovery, production deployment or autonomous ERP delivery.",
+  "passed": 14,
+  "results": [
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_agentic_dot_only_router",
+      "output_tail": "----------------------------------------------------------------------\nRan 3 tests in 7.734s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 3
+    },
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_agentic_execution_fence",
+      "output_tail": "----------------------------------------------------------------------\nRan 7 tests in 1.706s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 7
+    },
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_automation_cli_retirement",
+      "output_tail": "----------------------------------------------------------------------\nRan 5 tests in 0.358s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 5
+    },
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_chatgpt_relay_linux_config",
+      "output_tail": "----------------------------------------------------------------------\nRan 5 tests in 0.007s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 5
+    },
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_developer_api",
+      "output_tail": "----------------------------------------------------------------------\nRan 24 tests in 3.339s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 24
+    },
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_agentic_bound_dispatch_context",
+      "output_tail": "----------------------------------------------------------------------\nRan 11 tests in 13.046s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 11
+    },
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_agentic_relay_scope",
+      "output_tail": "----------------------------------------------------------------------\nRan 23 tests in 9.159s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 23
+    },
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_agentic_it_execution",
+      "output_tail": "----------------------------------------------------------------------\nRan 19 tests in 16.352s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 19
+    },
+    {
+      "errors": 0,
+      "failures": 1,
+      "name": "test_agentic_erp_channel",
+      "output_tail": "======================================================================\nFAIL: test_one_active_channel_does_not_replace_original_and_policy_is_identical (test_agentic_erp_channel.Channel.test_one_active_channel_does_not_replace_original_and_policy_is_identical)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"/usr/lib/python3.12/unittest/async_case.py\", line 90, in _callTestMethod\n    if self._callMaybeAsync(method) is not None:\n       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/unittest/async_case.py\", line 112, in _callMaybeAsync\n    return self._asyncioRunner.run(\n           ^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/asyncio/runners.py\", line 118, in run\n    return self._loop.run_until_complete(task)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/asyncio/base_events.py\", line 687, in run_until_complete\n    return future.result()\n           ^^^^^^^^^^^^^^^\n  File \"/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/tests/test_agentic_erp_channel.py\", line 285, in test_one_active_channel_does_not_replace_original_and_policy_is_identical\n    self.assertEqual(getattr(core, name), getattr(native, name))\nAssertionError: Items in the first set but not the second:\n'abit_ai_assistant.agentic_control.prepare_project_pickup'\n\n----------------------------------------------------------------------\nRan 12 tests in 9.323s\n\nFAILED (failures=1)\n",
+      "skipped": 0,
+      "status": "FAIL",
+      "tests_run": 12
+    },
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_agentic_erp_runtime",
+      "output_tail": "----------------------------------------------------------------------\nRan 3 tests in 0.043s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 3
+    },
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_agentic_governed_task_read",
+      "output_tail": "----------------------------------------------------------------------\nRan 4 tests in 6.109s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 4
+    },
+    {
+      "errors": 4,
+      "failures": 1,
+      "name": "test_agentic_it_recovery_proofs",
+      "output_tail": "-20261123/backend/open_webui/utils/agentic_it_changes.py\", line 82, in _require\n    raise ValueError(message)\nValueError: Cached artifact is not a protected bounded regular file\n\n======================================================================\nFAIL: test_failed_or_serialized_functional_probe_never_mints_success (test_agentic_it_recovery_proofs.RecoveryEvidence.test_failed_or_serialized_functional_probe_never_mints_success)\n----------------------------------------------------------------------\nValueError: Cached artifact is not a protected bounded regular file\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"/usr/lib/python3.12/unittest/async_case.py\", line 90, in _callTestMethod\n    if self._callMaybeAsync(method) is not None:\n       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/unittest/async_case.py\", line 112, in _callMaybeAsync\n    return self._asyncioRunner.run(\n           ^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/asyncio/runners.py\", line 118, in run\n    return self._loop.run_until_complete(task)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/asyncio/base_events.py\", line 687, in run_until_complete\n    return future.result()\n           ^^^^^^^^^^^^^^^\n  File \"/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/tests/test_agentic_it_recovery_proofs.py\", line 110, in test_failed_or_serialized_functional_probe_never_mints_success\n    with self.assertRaisesRegex(ValueError, 'functional recovery probe'):\nAssertionError: \"functional recovery probe\" does not match \"Cached artifact is not a protected bounded regular file\"\n\n----------------------------------------------------------------------\nRan 5 tests in 0.064s\n\nFAILED (failures=1, errors=4)\n",
+      "skipped": 0,
+      "status": "FAIL",
+      "tests_run": 5
+    },
+    {
+      "errors": 1,
+      "failures": 0,
+      "name": "test_agentic_start_recovery",
+      "output_tail": "3, in test_missing_receipt_remains_uncertain_without_new_run_or_start_post\n    self.assertIsNone(await self.confirm(row))\n                      ^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/tests/test_agentic_start_recovery.py\", line 80, in confirm\n    return await self.start.get_confirmed_start(row, self.bridge, self.gate, {}, self.path)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/open_webui/utils/agentic_start_recovery.py\", line 249, in get_confirmed_start\n    return await _recover_readiness_start(current, entry, bridge, project_gate, config, db_path)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/open_webui/utils/agentic_start_recovery.py\", line 507, in _recover_readiness_start\n    authorization=_read_readiness_proof(row,entry)\n                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/open_webui/utils/agentic_start_recovery.py\", line 324, in _read_readiness_proof\n    directory = _open_dir(READINESS_ROOT)\n                ^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/open_webui/utils/agentic_tool_gateway.py\", line 157, in _open_dir\n    next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)\n              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nPermissionError: [Errno 13] Permission denied: 'abit-ai-agentic-gateway'\n\n----------------------------------------------------------------------\nRan 12 tests in 8.002s\n\nFAILED (errors=1)\n",
+      "skipped": 0,
+      "status": "FAIL",
+      "tests_run": 12
+    },
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_agentic_start_recovery_diagnostics",
+      "output_tail": "----------------------------------------------------------------------\nRan 3 tests in 0.723s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 3
+    },
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_original_delivery_continuation",
+      "output_tail": "----------------------------------------------------------------------\nRan 7 tests in 12.970s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 7
+    },
+    {
+      "errors": 21,
+      "failures": 0,
+      "name": "test_delivery_control_recovery",
+      "output_tail": "\n  File \"/usr/lib/python3.12/unittest/async_case.py\", line 112, in _callMaybeAsync\n    return self._asyncioRunner.run(\n           ^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/asyncio/runners.py\", line 118, in run\n    return self._loop.run_until_complete(task)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/usr/lib/python3.12/asyncio/base_events.py\", line 687, in run_until_complete\n    return future.result()\n           ^^^^^^^^^^^^^^^\n  File \"/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/tests/test_delivery_control_recovery.py\", line 311, in test_unsigned_ingress_and_prepublication_task_control_are_rejected\n    await self.event(ingress='erp')\n  File \"/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/tests/test_delivery_control_recovery.py\", line 199, in event\n    await self.router_event(object(), value['event_id'], value)\n  File \"/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/open_webui/routers/agentic_governance.py\", line 887, in _process_event\n    return await process_event(\n           ^^^^^^^^^^^^^^^^^^^^\n  File \"/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/open_webui/utils/agentic_events.py\", line 131, in process_event\n    await recover(project, task, action == 'retry')\n  File \"/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/open_webui/routers/agentic_governance.py\", line 876, in recover\n    from open_webui.utils.agentic_orchestrator import recover_delivery_control\nImportError: cannot import name 'recover_delivery_control' from 'open_webui.utils.agentic_orchestrator' (/srv/abit-dev-linux/abit-ai-orch09-dot-only-20261123/backend/open_webui/utils/agentic_orchestrator.py)\n\n----------------------------------------------------------------------\nRan 12 tests in 19.538s\n\nFAILED (errors=21)\n",
+      "skipped": 0,
+      "status": "FAIL",
+      "tests_run": 12
+    },
+    {
+      "name": "test_agentic_executor_flow:selected",
+      "reason": "TypeError: ExecutorFlow.test_developer_then_separate_qa_pass_with_real_artifact_bytes_and_receipt() missing 1 required positional argument: 'self'",
+      "status": "NOT_RUN"
+    },
+    {
+      "errors": 0,
+      "failures": 0,
+      "name": "test_agentic_gateway_sessions:without_host_namespace_probe",
+      "output_tail": "----------------------------------------------------------------------\nRan 21 tests in 13.664s\n\nOK\n",
+      "skipped": 0,
+      "status": "PASS",
+      "tests_run": 21
+    },
+    {
+      "name": "test_agentic_gateway_sessions:test_actual_test_namespace_denies_host_files_network_and_git_mutation",
+      "reason": "Host sandbox cannot configure loopback in unprivileged bwrap namespace; CAP_NET_ADMIN/AppArmor user-namespace policy. No host privilege was broadened.",
+      "status": "BLOCKED"
+    },
+    {
+      "errors": [],
+      "name": "python_compile",
+      "status": "PASS"
+    },
+    {
+      "name": "git_diff_check",
+      "output": "backend/open_webui/utils/erp_task_resolution.py:288: new blank line at EOF.\nbackend/open_webui/utils/erp_task_runtime.py:358: new blank line at EOF.\n\nbackend/open_webui/routers/erp_task_controls.py:346: new blank line at EOF.\n",
+      "status": "FAIL"
+    }
+  ]
+}

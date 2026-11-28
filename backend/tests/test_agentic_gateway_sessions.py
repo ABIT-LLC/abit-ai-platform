@@ -231,6 +231,30 @@ class Gateway(Fixture):
         validator.assert_not_called()
         self.assertEqual(before, self.gateway_state())
 
+    async def test_context_can_read_full_detail_only_for_original_project_snapshot(self):
+        packet=self.packet();expected={'task_id':'TASK-peer','task_revision':'peer-v1','owner_context_sha256':'owner-v1'}
+        packet['project_backlog']={'tasks':[expected]}
+        self.bridge.secret='fixture-only'
+        self.bridge.erp.request=AsyncMock(return_value={'message':{**expected,'description':'Full original Task description'}})
+        result=await self.ops.context({'task_id':'TASK-peer','expected_task_revision':'peer-v1'},
+            row={'erp_project':P},packet=packet,config=self.config,bridge=self.bridge)
+        self.assertTrue(result['read_only']);self.assertEqual(result['task']['description'],'Full original Task description')
+        self.assertEqual(self.bridge.erp.request.call_args.kwargs['params']['project_id'],P)
+
+    async def test_context_detail_rejects_other_project_unknown_task_and_stale_owner(self):
+        expected={'task_id':'TASK-peer','task_revision':'peer-v1','owner_context_sha256':'owner-v1'}
+        packet={**self.packet(),'project_backlog':{'tasks':[expected]}}
+        self.bridge.secret='fixture-only';self.bridge.erp.request=AsyncMock()
+        for task,revision in [('TASK-outside','peer-v1'),('TASK-peer','old-version')]:
+            with self.assertRaisesRegex(ValueError,'current complete Project snapshot'):
+                await self.ops.context({'task_id':task,'expected_task_revision':revision},
+                    row={'erp_project':P},packet=packet,config=self.config,bridge=self.bridge)
+        self.bridge.erp.request.assert_not_called()
+        self.bridge.erp.request.return_value={'message':{**expected,'owner_context_sha256':'changed'}}
+        with self.assertRaisesRegex(ValueError,'ownership changed'):
+            await self.ops.context({'task_id':'TASK-peer','expected_task_revision':'peer-v1'},
+                row={'erp_project':P},packet=packet,config=self.config,bridge=self.bridge)
+
     async def test_artifact_context_reports_actual_extensions_limits_and_immutable_names(self):
         await self.artifact_session()
         result = await self.ops.context({}, row=self.row, packet=self.packet(), config=self.config)
@@ -301,6 +325,85 @@ class Gateway(Fixture):
         again = await fresh.call(self.body, **self.kwargs())
         self.assertTrue(again['replayed'])
         self.assertEqual(self.calls, 1)
+
+    async def test_admitted_context_returns_full_large_frozen_packet_and_original_handoff_once(self):
+        from test_agentic_planning import backlog, task_row
+        packet = self.packet()
+        packet['tool_scopes'].append('read_project')
+        packet['srs']['content'] = 'exact original SRS ' * 2500
+        packet['project_backlog'] = backlog(P, [task_row(T if index == 0 else 'TASK-context-' + str(index).zfill(3),
+            description='Full source description ' * 20) for index in range(122)])
+        packet['content_sha256'] = self.bridge_module.packet_digest(packet)
+        original_packet = deepcopy(packet)
+        self.packet = lambda *args: deepcopy(packet)
+        reader = AsyncMock(wraps=self.ops.context)
+        self.registry['context.read'] = replace(self.ops.registry('developer')['context.read'], handler=reader)
+        await self.admitted()
+        body = {**self.body, 'operation': 'context.read'}
+        before = self.g.find(self.row['invocation_id'], self.path, include_private=True)
+        first = await self.m.call(body, **self.kwargs())
+        repeated = await self.m.call(body, **self.kwargs())
+        self.assertEqual(first['state'], 'completed')
+        self.assertTrue(repeated['replayed'])
+        self.assertEqual(reader.await_count, 1)
+        self.assertEqual(first['result'], repeated['result'])
+        self.assertEqual(first['result']['work_packet'], original_packet)
+        self.assertEqual(self.bridge_module.canonical(first['result']['work_packet']), before['work_packet'])
+        self.assertEqual(first['result']['handoff_context'], before['context'])
+        self.assertEqual(first['result']['work_packet_digest'], original_packet['content_sha256'])
+        self.assertEqual(first['result']['work_packet_sha256'], before['packet_hash'])
+        self.assertEqual(first['result']['handoff_context_digest'], self.bridge_module.digest(before['context']))
+        self.assertEqual(first['result']['run_id'], before['automation_run_id'])
+        self.assertEqual(len(first['result']['work_packet']['project_backlog']['tasks']), 122)
+        after = self.g.find(self.row['invocation_id'], self.path, include_private=True)
+        for key in ('work_packet', 'packet_hash', 'automation_run_id', 'lease_fence', 'submitted_at'):
+            self.assertEqual(after[key], before[key])
+
+    async def test_current_task_human_owner_drift_without_modified_denies_new_gateway_call(self):
+        from test_agentic_planning import backlog, task_row
+        packet = self.packet()
+        packet['project_backlog'] = backlog(P, [task_row(T, assignees=[self.users['developer']])])
+        packet['content_sha256'] = self.bridge_module.packet_digest(packet)
+        current = deepcopy(packet)
+        self.packet = lambda *args: deepcopy(packet)
+        self.bridge.packet = AsyncMock(side_effect=lambda *args: deepcopy(current))
+        await self.admitted()
+        original = self.g.find(self.row['invocation_id'], self.path, include_private=True)
+        first = await self.m.call(self.body, **self.kwargs())
+        self.assertEqual(first['state'], 'completed')
+        self.assertEqual(self.calls, 1)
+        row = current['project_backlog']['tasks'][0]
+        row['assignees'].append('new-human@example.invalid')
+        row['owner_context_sha256'] = 'c'*64
+        current['project_backlog'] = backlog(P, current['project_backlog']['tasks'])
+        current['content_sha256'] = self.bridge_module.packet_digest(current)
+        self.assertEqual(current['source_modified'], packet['source_modified'])
+        before = self.gateway_state()
+        with self.assertRaisesRegex(ValueError, 'work packet changed'):
+            await self.m.call({**self.body, 'call_id': 'human-owner-change'}, **self.kwargs())
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.gateway_state(), before)
+        self.assertEqual(self.g.find(self.row['invocation_id'], self.path, include_private=True), original)
+
+    async def test_unrelated_backlog_and_legitimate_ai_roles_keep_current_owner_authority(self):
+        from test_agentic_planning import backlog, task_row
+        packet = self.packet()
+        packet['project_backlog'] = backlog(P, [task_row(T, assignees=[self.users['developer']])])
+        packet['content_sha256'] = self.bridge_module.packet_digest(packet)
+        current = deepcopy(packet)
+        self.packet = lambda *args: deepcopy(packet)
+        self.bridge.packet = AsyncMock(side_effect=lambda *args: deepcopy(current))
+        await self.admitted()
+        owner = current['project_backlog']['tasks'][0]['owner_context_sha256']
+        current['project_backlog']['tasks'][0]['assignees'] += [self.users['project_manager'], self.users['qa']]
+        current['project_backlog'] = backlog(P, current['project_backlog']['tasks'] + [task_row('TASK-unrelated-work')])
+        current['content_sha256'] = self.bridge_module.packet_digest(current)
+        self.assertEqual(current['project_backlog']['tasks'][0]['owner_context_sha256'], owner)
+        result = await self.m.call(self.body, **self.kwargs())
+        self.assertEqual(result['state'], 'completed')
+        self.assertEqual(self.calls, 1)
+        self.assertEqual(self.g.find(self.row['invocation_id'], self.path, include_private=True)['work_packet'],
+                         self.bridge_module.canonical(packet))
 
     async def test_existing_handler_keyword_contract_is_unchanged(self):
         async def exact_handler(args, *, row, packet, config, bridge, gateway_call_id, db_path):
@@ -505,6 +608,12 @@ class Gateway(Fixture):
     async def test_actual_test_namespace_denies_host_files_network_and_git_mutation(self):
         if not Path('/usr/bin/bwrap').is_file():
             self.skipTest('Official bubblewrap runtime not installed on this test host')
+        from open_webui.utils.agentic_sandbox_budget import _delegation
+        from open_webui.utils.agentic_tool_gateway import CapabilityUnavailable
+        try:
+            _delegation()
+        except CapabilityUnavailable as exc:
+            self.skipTest(f'Actual namespace requires the approved delegated controller: {exc}')
         row = self.enqueue()
         root = Path(self.temp.name) / 'sandbox-repo'
         (root / '.git').mkdir(parents=True)
@@ -541,3 +650,59 @@ print(json.dumps(result))'''
             with self.assertRaises(ValueError):
                 await self.ops.repository_test({'test_id': 'unregistered'}, row=row, packet=self.packet(), config={})
         self.assertFalse((root / '.git/probe').exists())
+
+    async def test_pure_preflight_rejection_is_audited_and_replayed_without_execution(self):
+        await self.admitted()
+        validator = Mock(side_effect=self.m.CapabilityUnavailable('missing registration'))
+        self.registry['read.fixture'] = replace(self.registry['read.fixture'], preflight=validator)
+        first = await self.m.call(self.body, **self.kwargs())
+        self.assertEqual(first['result']['outcome'], 'rejected')
+        self.assertEqual(first['result']['effects'], 'none')
+        self.assertEqual(self.calls, 0)
+        self.registry['read.fixture'] = replace(self.registry['read.fixture'], preflight=None)
+        second = await self.m.call(self.body, **self.kwargs())
+        self.assertTrue(second['replayed'])
+        self.assertEqual(second['result'], first['result'])
+        self.assertEqual(self.calls, 0)
+        with self.m.connect(self.path) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM governance_gateway_audit WHERE kind='preflight_rejected_no_effect'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM governance_gateway_audit WHERE kind='intent_fenced'").fetchone()[0], 0)
+
+    async def test_handler_capability_failure_stays_uncertain_even_after_preflight(self):
+        await self.admitted()
+        handler = AsyncMock(side_effect=self.m.CapabilityUnavailable('late failure'))
+        self.registry['read.fixture'] = replace(self.registry['read.fixture'], handler=handler, preflight=lambda *a, **k: None)
+        with self.assertRaises(self.m.CapabilityUnavailable):
+            await self.m.call(self.body, **self.kwargs())
+        replay = await self.m.call(self.body, **self.kwargs())
+        self.assertEqual(replay['state'], 'uncertain')
+        self.assertIsNone(replay['result'])
+        self.assertEqual(handler.await_count, 1)
+
+    async def test_actual_repository_registration_preflight_does_not_call_handler(self):
+        for name in ('repository.prepare', 'repository.read'):
+            with self.subTest(operation=name):
+                operation = self.ops.registry('developer')[name]
+                handler = AsyncMock(side_effect=AssertionError('must not execute'))
+                self.registry = {name: replace(operation, capability='inspect_infrastructure', handler=handler)}
+                # Each case has its own original immutable request identity.
+                if not hasattr(self, 'body'):
+                    await self.admitted()
+                self.body.update(operation=name, call_id='preflight-' + name,
+                                 arguments={} if name.endswith('prepare') else {'path': 'README.md'})
+                result = await self.m.call(self.body, **self.kwargs())
+                self.assertEqual(result['result']['effects'], 'none')
+                handler.assert_not_awaited()
+
+    async def test_old_uncertain_call_cannot_be_reclassified_by_new_preflight(self):
+        await self.admitted()
+        handler = AsyncMock(side_effect=RuntimeError('unknown effect'))
+        self.registry['read.fixture'] = replace(self.registry['read.fixture'], handler=handler)
+        with self.assertRaises(RuntimeError):
+            await self.m.call(self.body, **self.kwargs())
+        validator = Mock(side_effect=AssertionError('cannot inspect new config to classify old call'))
+        self.registry['read.fixture'] = replace(self.registry['read.fixture'], preflight=validator)
+        result = await self.m.call(self.body, **self.kwargs())
+        self.assertEqual(result['state'], 'uncertain')
+        validator.assert_not_called()
+        self.assertEqual(handler.await_count, 1)

@@ -47,3 +47,6 @@
 # Misc
 *.env text eol=lf
 *.lock text eol=lf
+# Release preimages are byte-exact rollback material; preserve CRLF and mode-independent hashes.
+deployment/abitdot-only-continuation-20261123/preimages/** -text -diff
+deployment/assignment-trigger-context-20261117/core.patch -whitespace

@@ -1,4 +1,4 @@
-"""Serial project execution and deterministic native backlog pickup.
+"""Bounded project execution and deterministic native backlog pickup.
 
 The lane is acquired in the existing SQLite claim transaction, never by a model
 or status read. ERP owns enrollment and emits the original signed Start event.
@@ -12,10 +12,70 @@ def _exists(db, table):
     return bool(db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone())
 
 
+def concurrency(packet):
+    """Only the native server policy may raise the default single-task limit."""
+    policy = packet.get('project_execution_policy', {'max_concurrency': 1})
+    if (not isinstance(policy, dict) or set(policy) != {'max_concurrency'}
+            or type(policy['max_concurrency']) is not int
+            or not 1 <= policy['max_concurrency'] <= 8):
+        raise ValueError('Invalid native project execution concurrency policy')
+    return policy['max_concurrency']
+
+
 def _schema(db):
+    if _exists(db, 'governance_project_lane'):
+        columns = db.execute('PRAGMA table_info(governance_project_lane)').fetchall()
+        if [row[1] for row in columns if row[5]] == ['project']:
+            # Migrate existing single-task ownership in the caller's claim
+            # transaction; no invocation, lease or execution history is reset.
+            db.execute('ALTER TABLE governance_project_lane RENAME TO governance_project_lane_v1')
+            db.execute("""CREATE TABLE governance_project_lane(
+                project TEXT NOT NULL,task TEXT NOT NULL,invocation_id TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,PRIMARY KEY(project,task))""")
+            db.execute('INSERT INTO governance_project_lane SELECT * FROM governance_project_lane_v1')
+            db.execute('DROP TABLE governance_project_lane_v1')
     db.execute("""CREATE TABLE IF NOT EXISTS governance_project_lane(
-        project TEXT PRIMARY KEY,task TEXT NOT NULL,invocation_id TEXT NOT NULL,
-        updated_at INTEGER NOT NULL)""")
+        project TEXT NOT NULL,task TEXT NOT NULL,invocation_id TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,PRIMARY KEY(project,task))""")
+
+
+def validate_graph(rows):
+    """Validate the complete native dependency/hierarchy graph before pickup."""
+    if not isinstance(rows, list) or len(rows) > 500:
+        raise ValueError('Project dependency graph is missing or exceeds 500 Tasks')
+    if any(not isinstance(row, dict) or not isinstance(row.get('task_id'), str) for row in rows):
+        raise ValueError('Project dependency graph has an invalid Task identity')
+    graph = {row['task_id']: set() for row in rows}
+    if len(graph) != len(rows):
+        raise ValueError('Project dependency graph has duplicate Task identities')
+    for row in rows:
+        ident, dependencies = row['task_id'], row.get('dependencies')
+        if (not isinstance(dependencies, list) or any(not isinstance(dep, str) for dep in dependencies)
+                or len(dependencies) != len(set(dependencies))):
+            raise ValueError('Project Task has invalid dependency data: ' + ident)
+        missing = set(dependencies) - set(graph)
+        if missing:
+            raise ValueError('Project dependency is missing or outside this project: ' + sorted(missing)[0])
+        graph[ident].update(dependencies)
+        parent = row.get('parent_task') or ''
+        if not isinstance(parent, str) or parent and parent not in graph:
+            raise ValueError('Project parent is missing or outside this project: ' + ident)
+        if parent:
+            graph[parent].add(ident)  # Parent acceptance waits for every direct child.
+    visited, visiting = set(), set()
+    def visit(ident):
+        if ident in visiting:
+            raise ValueError('Project dependency/hierarchy cycle contains Task: ' + ident)
+        if ident in visited:
+            return
+        visiting.add(ident)
+        for dep in sorted(graph[ident]):
+            visit(dep)
+        visiting.remove(ident)
+        visited.add(ident)
+    for ident in sorted(graph):
+        visit(ident)
+    return graph
 
 
 def _published_human_blocker(db, row, *, review=False, paused=False):
@@ -115,58 +175,68 @@ def _queued(db, project):
         except ValueError:
             continue
         result.append(row)
-    return result
+    def order(row):
+        packet = json.loads(row['work_packet'] or '{}')
+        native = next((entry for entry in packet.get('project_backlog', {}).get('tasks', [])
+                       if entry.get('task_id') == row['erp_task']), {})
+        return (0 if row['source_invocation_id'] else 1,
+                {'Urgent': 0, 'High': 1, 'Medium': 2, 'Low': 3}.get(native.get('priority'), 2),
+                native.get('due_date') or '9999', row['created_at'], row['invocation_id'])
+    return sorted(result, key=order)
 
 
 def admit(db, row):
-    """True for one task's whole lifecycle; caller already holds BEGIN IMMEDIATE.
-
-    Running/uncertain legacy work is observed before creating a lane. A parent
-    waiting for children yields its lane; independently verified QA retains it
-    until its actual PM review finishes, including the review-enqueue gap.
-    """
+    """Acquire one Task slot for its entire lifecycle under BEGIN IMMEDIATE."""
     _schema(db)
     project, task = row['erp_project'], row['erp_task']
+    maximum = concurrency(json.loads(row['work_packet']))
     live = _live_tasks(db, project)
     pending = _pending_review_tasks(db, project)
     queued = _queued(db, project)
-    lane = db.execute('SELECT * FROM governance_project_lane WHERE project=?', (project,)).fetchone()
-    if lane and lane['task'] not in live | pending | {r['erp_task'] for r in queued}:
-        db.execute('DELETE FROM governance_project_lane WHERE project=?', (project,))
-        lane = None
-    # Existing possible submissions always win over a new project task.
-    if live - {task} or pending - {task}:
-        return False
-    if lane:
-        return lane['task'] == task
-    if live or pending:
-        selected = task
-    else:
-        if not queued or queued[0]['invocation_id'] != row['invocation_id']:
+    retained = live | pending | {r['erp_task'] for r in queued}
+    for lane in db.execute('SELECT task FROM governance_project_lane WHERE project=?', (project,)).fetchall():
+        if lane['task'] not in retained:
+            db.execute('DELETE FROM governance_project_lane WHERE project=? AND task=?', (project, lane['task']))
+    lanes = {r[0] for r in db.execute('SELECT task FROM governance_project_lane WHERE project=?', (project,))}
+    occupied = live | pending | lanes
+    if task not in occupied:
+        remaining = maximum - len(occupied)
+        candidates = []
+        for candidate in queued:
+            ident = candidate['erp_task']
+            if ident not in occupied and ident not in candidates:
+                candidates.append(ident)
+        if remaining <= 0 or task not in candidates[:remaining]:
             return False
-        selected = queued[0]['erp_task']
-    db.execute('INSERT INTO governance_project_lane VALUES(?,?,?,?)',
-               (project, selected, row['invocation_id'], int(time.time())))
+    # Same-task PM/developer/QA transitions keep their original slot, including
+    # when a reduced policy is below existing occupancy. Never cancel live work.
+    db.execute('INSERT INTO governance_project_lane VALUES(?,?,?,?) '
+               'ON CONFLICT(project,task) DO UPDATE SET invocation_id=excluded.invocation_id,updated_at=excluded.updated_at',
+               (project, task, row['invocation_id'], int(time.time())))
     return True
 
 
-def busy(db, project):
-    """Native pickup cannot jump existing queued work, QA or an uncertain run."""
-    return bool(_live_tasks(db, project) or _pending_review_tasks(db, project) or _queued(db, project))
+def busy(db, project, maximum=1):
+    """Queued work, QA and uncertain submissions reserve their Task slots."""
+    tasks = _live_tasks(db, project) | _pending_review_tasks(db, project)
+    tasks.update(row['erp_task'] for row in _queued(db, project))
+    return len(tasks) >= maximum
 
 
 async def pickup_next(project, snapshot, *, bridge, db_path, task_done):
     """Select one exact idle native Task, then ask ERP for a signed handoff."""
     from open_webui.utils import agentic_governance as ledger
     from open_webui.utils.agentic_bridge import digest
+    maximum = concurrency(snapshot)
+    rows = snapshot['tasks']
+    validate_graph(rows)
     with ledger._transaction(db_path) as db:
-        if busy(db, project):
+        if busy(db, project, maximum):
             return None
     developer = next((r['erp_user'] for r in ledger.roster(project, db_path)
                       if r['role'] == 'developer'), None)
     if not developer:
         return None
-    rows = snapshot['tasks']
     by_id = {r['task_id']: r for r in rows}
     priority = {'Urgent': 0, 'High': 1, 'Medium': 2, 'Low': 3}
     candidates = sorted(rows, key=lambda r: (

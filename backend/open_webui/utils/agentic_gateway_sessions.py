@@ -274,8 +274,6 @@ async def admit(value, *, bridge, project_gate, config, registry, db_path=None):
         or value['protocol_version'] != 1
     ):
         raise ValueError('Invalid gateway admission envelope')
-    from open_webui.utils.agentic_execution_engine import initialize
-    initialize(db_path)
     scope = value['scope']
     # The initial proof is historical, not later submission authority.
     initial = value['preflight_proof']
@@ -299,8 +297,7 @@ async def admit(value, *, bridge, project_gate, config, registry, db_path=None):
         old = db.execute('SELECT * FROM governance_gateway_session WHERE session_id=?', (sid,)).fetchone()
         if old:
             if old['admission_json'] != admission or old['connection_hash'] != profile['mcp_connection_hash']:
-                from open_webui.utils.agentic_execution_engine import replace_admission
-                replace_admission(db, old, admission, profile['mcp_connection_hash'])
+                raise ValueError('Original Dot gateway admission is immutable; no executor handoff is permitted')
         else:
             _owned(db, scope['invocation_id'])
             db.execute(
@@ -364,10 +361,15 @@ class Operation:
     read_only: bool = True
     requires_authority_callback: bool = False
     validate_arguments: object | None = None
+    preflight: object | None = None
 
     def __post_init__(self):
         if not callable(self.handler) or not self.roles:
             raise ValueError('Gateway operations require a trusted server handler and explicit roles')
+        if self.preflight is not None and (not callable(self.preflight) or inspect.iscoroutinefunction(self.preflight)
+                or inspect.iscoroutinefunction(getattr(self.preflight, '__call__', None))
+                or inspect.isasyncgenfunction(self.preflight)):
+            raise ValueError("Gateway preflight must be a trusted synchronous pure validator")
         validator = self.validate_arguments
         if validator is not None and (
             not callable(validator)
@@ -380,7 +382,7 @@ class Operation:
 
 def _original_call(body, db_path=None):
     """Read only the exact admitted connection/conversation/request receipt."""
-    from open_webui.utils.agentic_execution_engine import guard_client
+    from open_webui.utils.agentic_execution_fence import guard_client
 
     with connect(db_path) as db:
         db.execute('BEGIN')
@@ -423,7 +425,7 @@ async def call(body, *, bridge, project_gate, config, registry, db_path=None):
 async def _call_locked(body, *, bridge, project_gate, config, registry, db_path=None):
     """Called only after verify_edge. Action receipts survive revocation/restart."""
     sid, cid = body['session_id'], body['call_id']
-    from open_webui.utils.agentic_execution_engine import guard_client
+    from open_webui.utils.agentic_execution_fence import guard_client
 
     request_hash = digest({k: body[k] for k in ('operation', 'arguments')})
     with connect(db_path) as db:
@@ -464,6 +466,20 @@ async def _call_locked(body, *, bridge, project_gate, config, registry, db_path=
             if inspect.iscoroutine(validated):
                 validated.close()
             raise ValueError('Gateway argument validation must finish synchronously and return None')
+    # Only trusted pure preflight failures establish no-effect evidence. Never
+    # classify exceptions from the operation handler this way.
+    rejection = None
+    if op.preflight is not None:
+        try:
+            value = op.preflight(body['arguments'], row=row, packet=packet, config=config)
+            if value is not None:
+                if inspect.iscoroutine(value):
+                    value.close()
+                raise ValueError('Gateway preflight must synchronously return None')
+        except CapabilityUnavailable:
+            rejection = {'outcome': 'rejected', 'effects': 'none',
+                         'error_code': 'repository_preflight_unavailable',
+                         'stage': 'trusted_preflight'}
     with connect(db_path) as db:
         db.execute('BEGIN IMMEDIATE')
         _owned(db, row['invocation_id'])
@@ -487,6 +503,15 @@ async def _call_locked(body, *, bridge, project_gate, config, registry, db_path=
                 'Original gateway session reached its bounded operation limit; preserve a checkpoint'
             )
         now = int(time.time())
+        if rejection is not None:
+            db.execute('INSERT INTO governance_gateway_call VALUES(?,?,?,?,?,?,?,?)',
+                       (sid, cid, request_hash, body['operation'], 'completed',
+                        canonical(rejection), now, now))
+            _event(db, sid, 'preflight_rejected_no_effect',
+                   {'call_id': cid, 'request_hash': request_hash,
+                    'operation': body['operation'], 'result_sha256': digest(rejection)})
+            db.commit()
+            return {'call_id': cid, 'state': 'completed', 'result': rejection, 'replayed': False}
         db.execute(
             'INSERT INTO governance_gateway_call VALUES(?,?,?,?,?,NULL,?,?)',
             (sid, cid, request_hash, body['operation'], 'uncertain', now, now),

@@ -655,7 +655,7 @@ def _spawn(app, coroutine):
 
 async def _deliver(app, invocation_id: str, task=None, context=None):
     from open_webui.utils.agentic_executor import execute
-    from open_webui.utils.agentic_execution_router import select_adapter
+    from open_webui.utils.agentic_executor import DotAdapter
     from open_webui.utils.agentic_governance import find
 
     cfg = _config()
@@ -673,7 +673,8 @@ async def _deliver(app, invocation_id: str, task=None, context=None):
         else:
             adapter = ITAdapter(app, _gate, cfg)
     else:
-        adapter = select_adapter(app, row, cfg, _gate)
+        # ABiTdot is the sole AI executor for Architect, PM, Developer and QA.
+        adapter = DotAdapter(app)
     receipt = await execute(invocation_id, project_gate=_gate, config=cfg, adapter=adapter,
                             on_preclaim_deferred=lambda: _reconciliation_wakeup(app).set())
     if receipt:
@@ -811,77 +812,8 @@ async def _recover_due_original(app):
         log.exception('Due original retained its existing recovery gate')
 
 
-class ExecutionPolicyInput(BaseModel):
-    model_config = ConfigDict(extra='forbid')
-    strategy: Literal['codex_first', 'chatgpt_dot_first'] = Field(
-        default='codex_first',
-        description='Primary executor for new Developer invocations. Planning, IT and independent QA retain their existing routes.')
-    fallback_on: list[Literal['quota', 'cli_unavailable']] = Field(
-        default_factory=lambda: ['quota'], max_length=2,
-        description='Automatic handoff conditions. CLI absence must be explicitly enabled; auth, network, test and unknown failures never qualify.')
 
 
-class ExecutionPolicyResponse(ExecutionPolicyInput):
-    pass
-
-
-class ExecutorStatusResponse(BaseModel):
-    invocation_id: str
-    run_id: str
-    task_fence: int
-    executor: Literal['codex', 'dot']
-    epoch: int
-    state: str
-    exit_code: int | None = None
-    handoff_reason: str | None = None
-    checkpoint_id: str | None = None
-    updated_at: int
-
-
-@router.get('/projects/{project_id}/execution-policy', response_model=ExecutionPolicyResponse,
-            tags=['Agentic execution'])
-async def get_execution_policy(project_id: str, control_secret: str = Header(default='', alias='X-ABIT-ERP-Control')):
-    """Read the Project's execution strategy for new runs. Active runs keep their original owner."""
-    _auth(control_secret)
-    await _erp_project(project_id, _config())
-    from open_webui.utils.agentic_execution_engine import policy
-    return policy(project_id)
-
-
-@router.put('/projects/{project_id}/execution-policy', response_model=ExecutionPolicyResponse,
-            tags=['Agentic execution'])
-async def put_execution_policy(project_id: str, body: ExecutionPolicyInput,
-                               control_secret: str = Header(default='', alias='X-ABIT-ERP-Control')):
-    """Set the primary Developer executor and explicit fallback conditions under ERP Project authorization.
-
-    Example: {"strategy":"codex_first","fallback_on":["quota"]}.
-    This changes future runs only. It cannot restart work, replace an uncertain
-    executor, grant tools, approve deployment or bypass independent QA.
-    """
-    _auth(control_secret)
-    await _erp_project(project_id, _config())
-    from open_webui.utils.agentic_execution_engine import set_policy
-    try:
-        return set_policy(project_id, body.strategy, body.fallback_on, 'authenticated-erp-bridge')
-    except ValueError as error:
-        raise HTTPException(422, str(error)) from None
-
-
-@router.get('/projects/{project_id}/invocations/{invocation_id}/execution',
-            response_model=ExecutorStatusResponse, tags=['Agentic execution'])
-async def executor_status(project_id: str, invocation_id: str,
-                          control_secret: str = Header(default='', alias='X-ABIT-ERP-Control')):
-    """Read fenced executor, logical run and checkpoint identity. Private source, evidence and raw replies stay protected."""
-    _auth(control_secret)
-    await _erp_project(project_id, _config())
-    row = find(invocation_id)
-    if not row or row['erp_project'] != project_id:
-        raise HTTPException(404, 'Project invocation not found')
-    from open_webui.utils.agentic_execution_engine import get
-    state = get(invocation_id)
-    if state is None:
-        raise HTTPException(404, 'No Codex executor receipt exists for this invocation')
-    return state
 
 
 async def reconciliation_loop(app):
@@ -1025,11 +957,24 @@ async def _process_event(app, event_id, event, *, maintenance_priority=False):
         return await scan_project(project, config=cfg, project_gate=_gate, dispatch=dispatch)
 
     async def recover(project, task, explicit):
+        action = (event.get('payload') or {}).get('action')
+        if task and event.get('type') == 'project.control' and action in {'retry', 'resume'}:
+            from open_webui.utils.agentic_orchestrator import recover_delivery_control
+
+            bridge = ERPBridge(cfg)
+            try:
+                controlled = await recover_delivery_control(
+                    event_id, project, task, config=cfg, project_gate=_gate,
+                    bridge=bridge, dispatch=dispatch,
+                )
+            finally:
+                await bridge.close()
+            if controlled:
+                return controlled
         options={'explicit':explicit}
         if maintenance_priority:
             options['maintenance_priority'] = True
-        if (explicit and task and event.get('type') == 'project.control'
-            and (event.get('payload') or {}).get('action') == 'retry'):
+        if explicit and task and event.get('type') == 'project.control' and action == 'retry':
             options['retry_event_id']=event_id
         return await _recover_project(app, project, task, **options)
 
@@ -1062,7 +1007,11 @@ async def _recover_project(app, project, task=None, *, explicit=False, retry_eve
     bridge = ERPBridge(cfg)
     reconciled = []
     try:
-        for public in ledger.list_invocations(project, limit=100):
+        recovery_pages = ledger._recovery_invocation_pages(
+            project, task=task, explicit=explicit, page_size=100,
+        )
+        public_rows = (public for page in recovery_pages for public in page)
+        for public in public_rows:
             if due_invocation_id and public['invocation_id'] != due_invocation_id:
                 continue
             if maintenance_priority:

@@ -83,7 +83,7 @@ class CoreOperations(Fixture):
     async def handoff(self,result):
         source=self.row
         contract={'outcome':'ready_for_review','evidence':[result['evidence']]}
-        event={'event_id':'operational-original-ready','run_id':source['automation_run_id'],'task_id':T,'invocation_id':source['invocation_id'],'result_contract':contract}
+        event={'event_id':'operational-original-ready','project_id':P,'run_id':source['automation_run_id'],'task_id':T,'invocation_id':source['invocation_id'],'result_contract':contract}
         receipt={'event_id':event['event_id'],'run_id':source['automation_run_id'],'task_id':T,'modified':'native-ready','status':'Pending Review','durable':True}
         store=self.load('agentic_result_store');store.save_result(source['invocation_id'],source['automation_run_id'],contract,event,self.path)
         store.publication_receipt(source['invocation_id'],receipt,self.path)

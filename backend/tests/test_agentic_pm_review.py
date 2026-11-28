@@ -235,6 +235,23 @@ class PMReview(unittest.IsolatedAsyncioTestCase):
                 self.native_acks[(ack['task_id'], ack['command_id'], ack['control_sequence'])] = receipt
                 self.control_sequence = max(self.control_sequence, ack['control_sequence'])
                 return {'message': receipt}
+        if path.endswith('agentic_control.get_result_receipt'):
+            self.assertEqual('GET', method)
+            self.assertEqual({'X-ABIT-Agentic-Bridge': self.f.bridge.secret}, kwargs['headers'])
+            args = kwargs['params']
+            self.assertEqual({'event_id', 'project_id', 'task_id'}, set(args))
+            self.assertEqual((PROJECT, TASK), (args['project_id'], args['task_id']))
+            originals = [event for event in self.pm_events if event['event_id'] == args['event_id']]
+            self.assertEqual(1, len(originals))
+            receipt = self.f.erp.receipts.get(args['event_id'])
+            if receipt is None:
+                return {'message': {'exists': False, 'event_id': args['event_id']}}
+            return {'message': {
+                'exists': True,
+                'event_id': args['event_id'],
+                'content_sha256': self.f.bridge_module.digest(originals[0]),
+                'receipt': deepcopy(receipt),
+            }}
         if 'agentic_pm_review.receive_result' not in path:
             result = await self.original_request(method, path, **kwargs)
             return result

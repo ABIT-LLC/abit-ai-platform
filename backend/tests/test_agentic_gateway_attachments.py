@@ -5,6 +5,7 @@ from copy import deepcopy
 import hashlib
 import io
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -138,6 +139,14 @@ class Attachments(Fixture):
     async def test_actual_namespace_parser_text_pdf_image(self):
         # Run this case in the same delegated production service context as the
         # existing repository namespace test. No model/native ERP calls occur.
+        if not Path('/usr/bin/bwrap').is_file():
+            self.skipTest('Official bubblewrap runtime not installed on this test host')
+        from open_webui.utils.agentic_sandbox_budget import _delegation
+        from open_webui.utils.agentic_tool_gateway import CapabilityUnavailable
+        try:
+            _delegation()
+        except CapabilityUnavailable as exc:
+            self.skipTest(f'Actual namespace requires the approved delegated controller: {exc}')
         from PIL import Image
         from pypdf import PdfWriter
 

@@ -1,11 +1,25 @@
 """Historical executor ownership remains fenced after CLI runtime retirement."""
 import hashlib
+import importlib.util
 import sqlite3
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from open_webui.utils.agentic_execution_fence import guard_client, historical_cli_owned
+SOURCE = Path(__file__).resolve().parents[1] / 'open_webui/utils/agentic_execution_fence.py'
+package = types.ModuleType('open_webui')
+package.__path__ = [str(SOURCE.parents[1])]
+env = types.ModuleType('open_webui.env')
+env.DATA_DIR = Path('/unused-test-data')
+with patch.dict(sys.modules, {'open_webui': package, 'open_webui.env': env}):
+    spec = importlib.util.spec_from_file_location('agentic_execution_fence_under_test', SOURCE)
+    fence = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fence)
+guard_client = fence.guard_client
+historical_cli_owned = fence.historical_cli_owned
 
 
 class HistoricalExecutorFenceTests(unittest.TestCase):

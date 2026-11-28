@@ -18,6 +18,7 @@ import sys
 HTTP_METHODS = frozenset(("get", "post", "put", "patch", "delete", "options", "head", "trace"))
 MAIN = "open_webui.main.app"
 UI_MODULE = "open_webui.utils.developer_ui"
+SLACK_UI_MODULE = "open_webui.utils.slack_ui"
 
 
 @dataclass(frozen=True)
@@ -140,12 +141,17 @@ def check(root: Path, policy_path: Path | None = None):
     main = by_module.get("open_webui.main")
     if main:
         for node in ast.walk(main.tree):
-            if isinstance(node, ast.Call) and main.ref(node.func) == UI_MODULE + ".register_developer_ui":
-                if not node.args or main.ref(node.args[0]) != MAIN:
-                    failure(main, node, "developer UI registration must target the main app")
-                else:
-                    helpers.append(UI_MODULE + ".app")
-                    objects[UI_MODULE + ".app"] = ("", True)
+            if not isinstance(node, ast.Call):
+                continue
+            registration = main.ref(node.func)
+            if registration not in (UI_MODULE + ".register_developer_ui", SLACK_UI_MODULE + ".register_slack_ui"):
+                continue
+            if not node.args or main.ref(node.args[0]) != MAIN:
+                failure(main, node, "optional UI registration must target the main app")
+            else:
+                module = UI_MODULE if registration.startswith(UI_MODULE + ".") else SLACK_UI_MODULE
+                helpers.append(module + ".app")
+                objects[module + ".app"] = ("", True)
 
     for source in sources:
         for node in ast.walk(source.tree):

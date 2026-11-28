@@ -150,6 +150,27 @@ def alias(): pass
 """)
         self.assertIn("unresolved API router unknown", self.errors())
 
+    def test_optional_slack_ui_router_is_counted_only_when_registered(self):
+        self.write("backend/open_webui/utils/slack_ui.py", """from fastapi import APIRouter
+
+def register_slack_ui(app, folder):
+    router = APIRouter()
+    for path in ("/dot/slack", "/dot/slack/"):
+        router.add_api_route(path, lambda: "", methods=["GET", "HEAD"])
+    app.include_router(router)
+""")
+        self.append("backend/open_webui/main.py", """
+from open_webui.utils.slack_ui import register_slack_ui
+register_slack_ui(app, "frontend")
+""")
+        operations, errors = guard.check(self.root)
+        self.assertEqual(errors, [])
+        self.assertEqual({(o.method, o.path) for o in operations if o.path.startswith("/dot/slack")},
+                         {(method, path) for method in ("GET", "HEAD") for path in ("/dot/slack", "/dot/slack/")})
+        main = self.root / "backend/open_webui/main.py"
+        main.write_text(main.read_text().replace('register_slack_ui(app, "frontend")', ''))
+        self.assertIn("unregistered router", self.errors())
+
     def test_optional_ui_literal_loop_and_exception(self):
         self.write("backend/open_webui/utils/developer_ui.py", """def register_developer_ui(app, folder):
     for path in ("/developers", "/developers/"):

@@ -713,7 +713,8 @@
     "operator_recovery": "blocked; no supported receiving-owner handoff verified",
     "scope": "Core service only"
   },
-  "native_governance_pr22_head": "8e0c2fbfc6966cbe3cce5f13ca5ef3b3782ac03c",
+  "native_governance_pr20_head": "c479b8bb3ea560f2e078b63cdf5c8528f136ae34",
+  "native_governance_pr22_head": "6504cd4eba94572e3cd9411f65b9e55d3858cedf",
   "post_acceptance_cleanup": [
     {
       "action": "delete only after successful Dot-only live acceptance and backup verification",
@@ -1041,7 +1042,7 @@
         "gid": 988,
         "mode": "0o644",
         "path": "migrations/versions/6d3c5a71e2fb_add_automation_attempts.py",
-        "reason": "launcher-verified live-only Python module preserved byte-for-byte; outside this release replacement set",
+        "reason": "installed automation schema migration retained byte-for-byte; exact source copy included for isolated schema verification",
         "sha256": "b1bd26a889da2dba4ce13744a535f01c71e8f3885beea0d8ae92d6b3e3adb126",
         "size_bytes": 884,
         "uid": 0
@@ -2445,7 +2446,7 @@
         "gid": 988,
         "mode": "0o660",
         "path": "routers/slack.py",
-        "reason": "launcher-verified live-only Python module preserved byte-for-byte; outside this release replacement set",
+        "reason": "installed Slack module retained byte-for-byte; exact source copy included for API contract verification",
         "sha256": "c6e46f4369bc83e3929f6ee5d5b044af8ae73db36fc2411c18446bd2fd0b4940",
         "size_bytes": 6753,
         "uid": 999
@@ -2454,7 +2455,7 @@
         "gid": 988,
         "mode": "0o660",
         "path": "routers/slack_mcp.py",
-        "reason": "launcher-verified live-only Python module preserved byte-for-byte; outside this release replacement set",
+        "reason": "installed Slack module retained byte-for-byte; exact source copy included for API contract verification",
         "sha256": "a96bba5646619b73cc5605cbb39237bfd3e39d60833b1534d4a4b650a383eeff",
         "size_bytes": 35434,
         "uid": 999
@@ -2463,7 +2464,7 @@
         "gid": 988,
         "mode": "0o660",
         "path": "routers/slack_oauth.py",
-        "reason": "launcher-verified live-only Python module preserved byte-for-byte; outside this release replacement set",
+        "reason": "installed Slack module retained byte-for-byte; exact source copy included for API contract verification",
         "sha256": "0d5bce3251a307ee6b346107f9def6f57274c7e8cbbb80fc00052b978930a8be",
         "size_bytes": 27056,
         "uid": 999
@@ -3444,7 +3445,7 @@
         "gid": 988,
         "mode": "0o660",
         "path": "utils/slack_bridge.py",
-        "reason": "launcher-verified live-only Python module preserved byte-for-byte; outside this release replacement set",
+        "reason": "installed Slack module retained byte-for-byte; exact source copy included for API contract verification",
         "sha256": "56e110024d2e57578cc02a278108925d79eeb30bd59db0656bf83ff8d4f738b9",
         "size_bytes": 18595,
         "uid": 999
@@ -3453,7 +3454,7 @@
         "gid": 988,
         "mode": "0o660",
         "path": "utils/slack_connection.py",
-        "reason": "launcher-verified live-only Python module preserved byte-for-byte; outside this release replacement set",
+        "reason": "installed Slack module retained byte-for-byte; exact source copy included for API contract verification",
         "sha256": "60314b0d677b81fc19def767f16d9a44d353a69de7aaf87a120de69dd9c03b50",
         "size_bytes": 12280,
         "uid": 999
@@ -3462,7 +3463,7 @@
         "gid": 988,
         "mode": "0o660",
         "path": "utils/slack_ui.py",
-        "reason": "launcher-verified live-only Python module preserved byte-for-byte; outside this release replacement set",
+        "reason": "installed Slack module retained byte-for-byte; exact source copy included for API contract verification",
         "sha256": "2018fff776b4c8aeafdae0b94d57fbe62976f73923134eb073a6d9d7378a5619",
         "size_bytes": 6598,
         "uid": 999

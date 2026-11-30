@@ -978,6 +978,65 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertFalse((live_nested / "entry.py").exists())
         return applier, live_nested / "entry.py", preimage_nested / "entry.py"
 
+    def assert_apply_directory_synced_before_confirmation(self, run):
+        events = []
+        real_sync = release._fsync_directory
+        real_record = release.ReleaseJournal.record
+
+        def sync(path):
+            events.append(("sync", Path(path)))
+            return real_sync(path)
+
+        def record(journal, phase, **details):
+            events.append(("phase", phase))
+            return real_record(journal, phase, **details)
+
+        with patch.object(release, "_fsync_directory", side_effect=sync), \
+             patch.object(release.ReleaseJournal, "record", record):
+            live_parent = run()
+        intent = events.index(("phase", "file_intent"))
+        confirmed = events.index(("phase", "file_confirmed"))
+        self.assertLess(intent, confirmed)
+        self.assertTrue(
+            any(event == ("sync", live_parent)
+                for event in events[intent + 1:confirmed]), events)
+
+    def test_replace_apply_syncs_directory_before_file_confirmation(self):
+        value, source, live, package, _, digest = self.files()
+        applier = release.ManifestFileApplier(value, source, package)
+        journal = release.ReleaseJournal(
+            self.root / "replace-durability.journal.jsonl", digest,
+            value["worktree"]["head"], value["release_id"])
+        self.addCleanup(journal.close)
+
+        def apply():
+            self.assertEqual(applier.apply(journal), 1)
+            return live
+
+        self.assert_apply_directory_synced_before_confirmation(apply)
+
+    def test_delete_apply_syncs_directory_before_file_confirmation(self):
+        def apply():
+            applier, live_path, _ = self.deleted_nested_applier()
+            return live_path.parent
+
+        self.assert_apply_directory_synced_before_confirmation(apply)
+
+    def test_rollback_sync_failure_cannot_report_success(self):
+        value, source, live, package, _, digest = self.files()
+        applier = release.ManifestFileApplier(value, source, package)
+        journal = release.ReleaseJournal(
+            self.root / "rollback-durability.journal.jsonl", digest,
+            value["worktree"]["head"], value["release_id"])
+        self.addCleanup(journal.close)
+        self.assertEqual(applier.apply(journal), 1)
+        with patch.object(release, "_fsync_directory",
+                          side_effect=OSError("simulated directory flush failure")):
+            with self.assertRaisesRegex(OSError, "directory flush failure"):
+                applier.rollback()
+        self.assertEqual(len(applier.applied), 1)
+        self.assertEqual((live / "entry.py").read_bytes(), b"original\n")
+
     def test_delete_rollback_rejects_dangling_final_symlink(self):
         applier, live_path, preimage = self.deleted_nested_applier()
         outside = self.root / "outside-dangling.py"

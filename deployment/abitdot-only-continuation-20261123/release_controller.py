@@ -569,6 +569,17 @@ class ReleaseJournal:
         os.close(self.fd)
 
 
+def _fsync_directory(path: Path) -> None:
+    """Make a file rename or unlink durable before confirming its journal phase."""
+    flags = (os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+             | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    fd = os.open(str(path), flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _safe_release_path(root: Path, relative: str) -> Path:
     if (not isinstance(relative, str) or not relative or "\\" in relative
             or relative.startswith("/") or str(PurePosixPath(relative)) != relative
@@ -867,6 +878,7 @@ class ManifestFileApplier:
             journal.record("file_intent", path=rel, operation=operation)
             if operation == "delete":
                 live.unlink()
+                _fsync_directory(live.parent)
             else:
                 fd, temp_name = tempfile.mkstemp(prefix=".abit-release-", dir=str(live.parent))
                 temp = Path(temp_name)
@@ -879,6 +891,7 @@ class ManifestFileApplier:
                     with temp.open("rb") as stream:
                         os.fsync(stream.fileno())
                     os.replace(temp, live)
+                    _fsync_directory(live.parent)
                 finally:
                     if fd >= 0:
                         os.close(fd)
@@ -916,6 +929,7 @@ class ManifestFileApplier:
                                   item["preimage_gid"])
                 else:
                     live.unlink()
+                    _fsync_directory(live.parent)
             elif operation == "delete":
                 if live.exists():
                     raise ReleaseBlocked("rollback drift; deleted path was recreated: " + rel)
@@ -942,7 +956,10 @@ class ManifestFileApplier:
             fd = -1
             shutil.copyfile(source, temp)
             os.chmod(temp, mode)
+            with temp.open("rb") as stream:
+                os.fsync(stream.fileno())
             os.replace(temp, target)
+            _fsync_directory(target.parent)
             info = target.lstat()
             if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_gid != gid
                     or stat.S_IMODE(info.st_mode) != mode

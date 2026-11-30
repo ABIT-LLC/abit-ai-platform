@@ -1,0 +1,159 @@
+# ABIT-ORCH-21 manually queued exact-SHA Azure CI; this pipeline never deploys.
+# Bind the Azure pipeline to ABIT-LLC/abit-ai-platform with the approved GitHub service connection.
+trigger: none
+pr: none
+parameters:
+  - name: expectedCommit
+    type: string
+    default: MUST_SET_AT_QUEUE
+pool:
+  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+variables:
+  ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+  ABIT_PYTHON: /srv/abit-dev-linux/abit-ai/venv/bin/python
+  TMPDIR: $(Agent.TempDirectory)
+  npm_config_cache: $(Agent.TempDirectory)/npm-cache
+  XDG_CACHE_HOME: $(Agent.TempDirectory)/xdg-cache
+jobs:
+  - job: exact_sha_tests
+    timeoutInMinutes: 120
+    steps:
+      - checkout: self
+        clean: true
+        fetchDepth: 0
+        persistCredentials: false
+      - bash: |
+          set -euo pipefail
+          test "$(id -un)" = 'jimran@abitcons.com'
+          expected="$EXPECTED_COMMIT"
+          [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || { echo "exact expectedCommit parameter required" >&2; exit 2; }
+          test "$(git rev-parse HEAD)" = "$expected"
+          test "$(Build.SourceVersion)" = "$expected"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test -x "$ABIT_PYTHON"
+          "$ABIT_PYTHON" --version
+          node --version
+          "$ABIT_PYTHON" - <<'RESOURCE_CHECK'
+          import os, pathlib, shutil, subprocess
+          agent_root = pathlib.Path('/dev/shm/orch21-azure-agent-5.282.0').resolve()
+          for key in ('AGENT_TEMPDIRECTORY', 'BUILD_SOURCESDIRECTORY', 'BUILD_ARTIFACTSTAGINGDIRECTORY'):
+              path = pathlib.Path(os.environ[key]).resolve()
+              assert path.is_relative_to(agent_root), f'{key} escapes the approved tmpfs agent: {path}'
+              filesystem = subprocess.check_output(['findmnt', '-n', '-o', 'FSTYPE', '-T', str(path)], text=True).strip()
+              assert filesystem == 'tmpfs', f'{key} is not on tmpfs: {filesystem}'
+          tmp_free = shutil.disk_usage('/dev/shm').free
+          meminfo = dict(line.split(':', 1) for line in pathlib.Path('/proc/meminfo').read_text().splitlines())
+          mem_available = int(meminfo['MemAvailable'].strip().split()[0]) * 1024
+          assert tmp_free >= 8 * 1024**3, f'tmpfs headroom too small: {tmp_free}'
+          assert mem_available >= 6 * 1024**3, f'memory headroom too small: {mem_available}'
+          print({'tmpfs_free': tmp_free, 'memory_available': mem_available})
+          RESOURCE_CHECK
+        displayName: Verify exact clean source and approved agent identity
+        env:
+          EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+          ABIT_PYTHON: $(ABIT_PYTHON)
+      - bash: |
+          set -euo pipefail
+          mkdir -p "$(Agent.TempDirectory)/orch21-logs" "$(Build.ArtifactStagingDirectory)/orch21"
+          npm ci --force 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/npm-ci.log"
+          npm run api:verify 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/api-verify.log"
+          npm run api:verify:integration 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/api-integration.log"
+        displayName: Verify API contract and isolated full-app integration
+        env:
+          ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+          ABIT_PYTHON: $(ABIT_PYTHON)
+      - bash: |
+          set -euo pipefail
+          mkdir -p "$(Agent.TempDirectory)/orch21-governance/static" "$(Agent.TempDirectory)/orch21-governance/data" "$(Agent.TempDirectory)/orch21-logs"
+          STATIC_DIR="$(Agent.TempDirectory)/orch21-governance/static" \
+          DATA_DIR="$(Agent.TempDirectory)/orch21-governance/data" \
+          WEBUI_SECRET_KEY='ORCH21-AZURE-TEST-ONLY-2026-11-30' \
+          PYTHONPATH="$(Build.SourcesDirectory)/backend/tests:$(Build.SourcesDirectory)/backend" \
+          "$ABIT_PYTHON" -m unittest discover -s backend/tests -p 'test_agentic*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/governance.log"
+        displayName: Verify governed authorization and original-run recovery
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+      - bash: |
+          set -euo pipefail
+          "$ABIT_PYTHON" - <<'PYCODE'
+          import json, os, pathlib, re, subprocess
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          tests = root / 'backend' / 'tests'
+          backend = root / 'backend'
+          out = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs' / 'backend'
+          temp = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-module-static'
+          out.mkdir(parents=True, exist_ok=True)
+          modules = sorted(t.stem for t in tests.glob('test_*.py'))
+          assert len(modules) == 101, f'unexpected backend module count: {len(modules)}'
+          results = []
+          for module in modules:
+              env = os.environ.copy()
+              env['PYTHONPATH'] = f'{tests}:{backend}'
+              env['WEBUI_SECRET_KEY'] = 'ORCH21-AZURE-TEST-ONLY-2026-11-30'
+              env['STATIC_DIR'] = str(temp / module / 'static')
+              env['DATA_DIR'] = str(temp / module / 'data')
+              pathlib.Path(env['STATIC_DIR']).mkdir(parents=True, exist_ok=True)
+              pathlib.Path(env['DATA_DIR']).mkdir(parents=True, exist_ok=True)
+              try:
+                  proc = subprocess.run([os.environ['ABIT_PYTHON'], '-m', 'unittest', '-v', module],
+                                        cwd=backend, env=env, text=True, stdout=subprocess.PIPE,
+                                        stderr=subprocess.STDOUT, timeout=900)
+                  output, code = proc.stdout, proc.returncode
+              except subprocess.TimeoutExpired as exc:
+                  output, code = str(exc.stdout or '') + '\nTIMEOUT\n', 124
+              (out / f'{module}.log').write_text(output)
+              count = re.findall(r'^Ran (\d+) tests? in ', output, re.M)
+              skipped = re.findall(r'^OK \(skipped=(\d+)\)$', output, re.M)
+              skipped_names = re.findall(r'^(test_[A-Za-z0-9_]+) \(.*\) \.\.\. skipped ', output, re.M)
+              allowed_skips = {
+                  'test_agentic_gateway_attachments': {'test_actual_namespace_parser_text_pdf_image'},
+                  'test_agentic_gateway_sessions': {'test_actual_test_namespace_denies_host_files_network_and_git_mutation'},
+              }.get(module, set())
+              skip_count = int(skipped[-1]) if skipped else 0
+              unexpected_skip = skip_count != len(skipped_names) or not set(skipped_names).issubset(allowed_skips)
+              results.append({'module': module, 'exit_code': code,
+                              'tests': int(count[-1]) if count else None,
+                              'skipped': skip_count, 'skipped_names': skipped_names,
+                              'unexpected_skip': unexpected_skip})
+              print(f'{module}: exit={code}, tests={results[-1]["tests"]}', flush=True)
+          summary = {'commit': os.environ['BUILD_SOURCEVERSION'], 'modules': len(results),
+                     'tests': sum(item['tests'] or 0 for item in results),
+                     'failures': [item for item in results if item['exit_code'] != 0 or item['unexpected_skip']],
+                     'blocked_namespace_canaries': [name for item in results for name in item['skipped_names']],
+                     'results': results}
+          artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21'
+          artifact.mkdir(parents=True, exist_ok=True)
+          (artifact / 'backend-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps({k: summary[k] for k in ('commit','modules','tests','failures','blocked_namespace_canaries')}))
+          assert not summary['failures'] and summary['tests'] >= 1313
+          assert set(summary['blocked_namespace_canaries']).issubset({
+              'test_actual_namespace_parser_text_pdf_image',
+              'test_actual_test_namespace_denies_host_files_network_and_git_mutation',
+          })
+          PYCODE
+        displayName: Verify all 101 backend modules with isolated static fixtures
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 60
+      - bash: |
+          set -euo pipefail
+          npm run test:frontend -- --run 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend.log"
+          node --test deployment/windows/aibit-relay/tests/*.test.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/relay.log"
+          "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_release_controller.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/release-controller.log"
+        displayName: Verify frontend, Relay and fail-closed release controller
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+      # Detailed test output remains in Azure run logs. Publish only aggregate and identity data.
+      - bash: |
+          set -euo pipefail
+          mkdir -p "$(Build.ArtifactStagingDirectory)/orch21"
+          git rev-parse HEAD > "$(Build.ArtifactStagingDirectory)/orch21/commit.txt"
+          printf '%s\n' "$(Build.BuildId)" > "$(Build.ArtifactStagingDirectory)/orch21/azure-build-id.txt"
+          printf '%s\n' "$(Agent.Id)" > "$(Build.ArtifactStagingDirectory)/orch21/azure-agent-id.txt"
+          git status --porcelain=v1 --untracked-files=all > "$(Build.ArtifactStagingDirectory)/orch21/status.txt"
+          tar -C "$(Build.ArtifactStagingDirectory)" -czf "$(Build.ArtifactStagingDirectory)/orch21-evidence.tar.gz" orch21
+          sha256sum "$(Build.ArtifactStagingDirectory)/orch21-evidence.tar.gz" > "$(Build.ArtifactStagingDirectory)/orch21-evidence.sha256"
+        displayName: Stage exact-SHA run identity
+      - publish: $(Build.ArtifactStagingDirectory)
+        artifact: orch21-exact-sha-test-evidence
+        displayName: Publish exact-SHA logs and digest-bound artifact

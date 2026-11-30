@@ -67,16 +67,85 @@ def _decode(value):
     return data
 
 
+def validate_context_confirm(args):
+    """Only a full reference read may be acknowledged; values are checked against its receipt."""
+    exact(args, ('read_call_id', 'read_nonce', 'work_packet_digest',
+                 'work_packet_sha256', 'handoff_context_digest'))
+    if (not isinstance(args['read_call_id'], str)
+            or not re.fullmatch(r'[A-Za-z0-9_.:@+-]{8,160}', args['read_call_id'])
+            or not isinstance(args['read_nonce'], str)
+            or not re.fullmatch(r'[a-f0-9]{48}', args['read_nonce'])
+            or any(not isinstance(args[key], str) or not re.fullmatch(r'[a-f0-9]{64}', args[key])
+                   for key in ('work_packet_digest', 'work_packet_sha256',
+                               'handoff_context_digest'))):
+        raise ValueError('Invalid immutable context confirmation arguments')
+
+
+async def context_confirm(args, **kwargs):
+    """The gateway verifies this against the durable same-session read before intent."""
+    validate_context_confirm(args)
+    return {'context_confirmed': True, **args}
+
+
+def validate_context_backlog_page(args):
+    """Pure syntax check; native capture and owner are checked before the read."""
+    exact(args, ('offset', 'expected_capture_id'))
+    if (type(args['offset']) is not int or not 0 <= args['offset'] < 5000
+            or not isinstance(args['expected_capture_id'], str)
+            or not re.fullmatch(r'[a-f0-9]{64}', args['expected_capture_id'])):
+        raise ValueError('Invalid bounded Project backlog page arguments')
+
+
+async def context_backlog_page(args, *, row, packet, bridge, **kwargs):
+    """Return one authenticated, digest-checked page of the frozen capture."""
+    validate_context_backlog_page(args)
+    from open_webui.utils.agentic_bridge import validate_paged_backlog_descriptor
+    from open_webui.utils.agentic_planning import validate_paged_backlog_page
+
+    descriptor = packet.get('project_backlog')
+    if row['target_role'] not in {'solution_architect', 'project_manager'}:
+        raise ValueError('Only the original planning role may enumerate the backlog')
+    validate_paged_backlog_descriptor(
+        descriptor, row['erp_project'], row['erp_task'], row['target_role'],
+        project_revision=packet['project_revision'], task_revision=packet['task_revision'],
+        execution_policy=packet['project_execution_policy'],
+    )
+    if (args['expected_capture_id'] != descriptor['capture_id']
+            or descriptor['page_count'] > 220):
+        raise ValueError('Backlog capture differs or exceeds the original gateway operation budget')
+    if bridge is None:
+        raise ValueError('Paged backlog requires the authenticated native ERP bridge')
+    response = await bridge.erp.request(
+        'GET', '/api/method/abit_ai_assistant.agentic_control.get_project_backlog_page_v2',
+        params={
+            'project_id': row['erp_project'], 'task_id': row['erp_task'],
+            'role': row['target_role'], 'offset': args['offset'],
+            'expected_capture_id': descriptor['capture_id'],
+        },
+        headers={'X-ABIT-Agentic-Bridge': bridge.secret},
+    )
+    page = response.get('message') if isinstance(response, dict) else None
+    return validate_paged_backlog_page(page, descriptor, args['offset'])
+
+
 async def context(args, *, row, packet, config, **kwargs):
     if args:
         exact(args, ('task_id', 'expected_task_revision'))
-        selected = [item for item in (packet.get('project_backlog') or {}).get('tasks', [])
-                    if item.get('task_id') == args['task_id']]
-        if len(selected) != 1 or selected[0]['task_revision'] != args['expected_task_revision']:
-            raise ValueError('Task detail must belong to the current complete Project snapshot')
         bridge = kwargs.get('bridge')
         if bridge is None:
             raise ValueError('Task detail requires the authenticated native ERP bridge')
+        backlog = packet.get('project_backlog') or {}
+        if backlog.get('schema_version') == 2:
+            from open_webui.utils.agentic_planning import verified_backlog_task
+            selected_row = await verified_backlog_task(
+                bridge, row, packet, args['task_id'], args['expected_task_revision']
+            )
+        else:
+            selected = [item for item in backlog.get('tasks', [])
+                        if item.get('task_id') == args['task_id']]
+            if len(selected) != 1 or selected[0]['task_revision'] != args['expected_task_revision']:
+                raise ValueError('Task detail must belong to the current complete Project snapshot')
+            selected_row = selected[0]
         response = await bridge.erp.request(
             'GET', '/api/method/abit_ai_assistant.agentic_control.get_project_task_snapshot',
             params={'project_id': row['erp_project'], 'task_id': args['task_id'],
@@ -84,7 +153,7 @@ async def context(args, *, row, packet, config, **kwargs):
             headers={'X-ABIT-Agentic-Bridge': bridge.secret},
         )
         actual = response.get('message') or {}
-        if any(actual.get(key) != selected[0].get(key)
+        if any(actual.get(key) != selected_row.get(key)
                for key in ('task_id', 'task_revision', 'owner_context_sha256')):
             raise ValueError('Task detail input or ownership changed after the original snapshot')
         return {'task': actual, 'read_only': True, 'project_id': row['erp_project']}
@@ -96,6 +165,17 @@ async def context(args, *, row, packet, config, **kwargs):
     # This is the immutable packet whose current authority was just rechecked.
     examples = {
         'context.read': {},
+        'context.backlog_page': {
+            'offset': '<start at 0, then use next_offset>',
+            'expected_capture_id': '<exact work_packet.project_backlog.capture_id>',
+        },
+        'context.confirm': {
+            'read_call_id': '<completed context.read call_id>',
+            'read_nonce': '<read_nonce from the frozen context.read result>',
+            'work_packet_digest': '<work_packet_digest from that result>',
+            'work_packet_sha256': '<work_packet_sha256 from that result>',
+            'handoff_context_digest': '<handoff_context_digest from that result>',
+        },
         'artifact.read': {'name': 'evidence.txt', 'offset': 0},
         'artifact.write': {'name': 'evidence.txt', 'content_base64': '<actual base64 bytes>'},
         'repository.prepare': {},
@@ -134,6 +214,26 @@ async def context(args, *, row, packet, config, **kwargs):
         'diagram_guidance': 'Save Mermaid or UML source in .md or .txt files. The .mmd extension is not supported. Existing evidence names cannot be overwritten with different bytes.',
     }
     catalog['context.read']['task_detail_arguments'] = {'task_id': '<Task ID from the complete Project overview>', 'expected_task_revision': '<exact task_revision from that row>'}
+    from open_webui.utils.agentic_gateway_sessions import large_reference_transport
+    if large_reference_transport(row, packet):
+        catalog['context.confirm']['guidance'] = (
+            'After context.read({}), verify the returned packet and handoff digests, then '
+            'confirm its read_nonce and exact digest fields before any other operation or final result.'
+        )
+    else:
+        catalog.pop('context.confirm', None)
+    descriptor = packet.get('project_backlog') or {}
+    if (descriptor.get('schema_version') == 2
+            and row['target_role'] in {'solution_architect', 'project_manager'}):
+        catalog['context.backlog_page']['guidance'] = (
+            'Read every exact page of this frozen Project capture in order: start at offset 0, '
+            'pass expected_capture_id from the WorkPacket, follow each next_offset until '
+            'page_complete, verify the page SHA and Task identities, and use one stable call_id '
+            'per page. Reuse that call_id to recover a lost reply. All page receipts must be '
+            'complete before a planning AGOV RESULT is accepted.'
+        )
+    else:
+        catalog.pop('context.backlog_page', None)
     catalog['context.read']['task_detail_guidance'] = 'Large assignment backlogs retain every identity, owner, hierarchy and dependency. Rows marked Overview only omit long text. Read full details with these arguments before acting on those Tasks or concluding they are independent.'
     if row['target_role'] == 'project_manager' and not packet.get('qa_review'):
         # This catalogue does not advertise the separate QA-closing capability.
@@ -743,9 +843,16 @@ def registry(role):
     }[role]
     operations = {
         'context.read': Operation(read, frozenset({role}), context),
+        'context.confirm': Operation(read, frozenset({role}), context_confirm,
+                                     validate_arguments=validate_context_confirm),
         'artifact.read': Operation(evidence, frozenset({role}), artifact_read),
         'artifact.write': Operation(evidence, frozenset({role}), artifact_write, False, validate_arguments=validate_artifact_write),
     }
+    if role in {'solution_architect', 'project_manager'}:
+        operations['context.backlog_page'] = Operation(
+            read, frozenset({role}), context_backlog_page,
+            validate_arguments=validate_context_backlog_page,
+        )
     from open_webui.utils import agentic_gateway_attachments as attachments
 
     operations['attachment.read'] = Operation(

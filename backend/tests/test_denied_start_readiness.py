@@ -212,6 +212,17 @@ class DeniedReadiness(Fixture):
             self.assertIsNone(await self.confirm())
         self.assertEqual(self.posts(),[]);self.assertEqual(self.audits(self.start.READINESS_KIND),[]);self.unchanged_original()
 
+    async def test_paged_readiness_projection_holds_without_archived_original_pages(self):
+        paged = deepcopy(self.packet_value)
+        paged['project_backlog'] = {'schema_version': 2, 'mode': 'paged'}
+        with self.assertRaisesRegex(ValueError, 'archived original pages'):
+            self.start._readiness_packet(paged, deepcopy(paged))
+        with self.assertRaisesRegex(ValueError, 'archived original pages'):
+            self.start._frame_packet(paged, {})
+        self.assertEqual(self.posts(), [])
+        self.assertEqual(self.audits(self.start.READINESS_KIND), [])
+        self.unchanged_original()
+
     async def test_draining_startup_and_no_new_retry_leave_original_inert(self):
         self.m.control('close',expected_epoch=5,command_id='fixture-draining-startup',actor='fixture',db_path=self.gate_db)
         self.assertIsNone(await self.confirm())

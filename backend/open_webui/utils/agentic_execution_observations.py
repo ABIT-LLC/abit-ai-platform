@@ -82,6 +82,18 @@ def acknowledged_modified(row, original_modified, fresh_modified, db_path=None, 
         raise ValueError('Original execution observation packet is malformed') from None
     def owner_fingerprint(packet):
         snapshot = packet.get('project_backlog') if isinstance(packet, dict) else None
+        if isinstance(snapshot, dict) and snapshot.get('schema_version') == 2:
+            from open_webui.utils.agentic_bridge import validate_paged_backlog_descriptor
+            try:
+                validate_paged_backlog_descriptor(
+                    snapshot, row['erp_project'], row['erp_task'], packet['binding']['role'],
+                    project_revision=packet['project_revision'],
+                    task_revision=packet['task_revision'],
+                    execution_policy=packet['project_execution_policy'],
+                )
+            except (KeyError, TypeError, ValueError):
+                return None
+            return snapshot['source_owner_context_sha256']
         rows = snapshot.get('tasks') if isinstance(snapshot, dict) else None
         if not isinstance(rows, list) or any(not isinstance(task, dict) for task in rows):
             return None

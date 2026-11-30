@@ -222,6 +222,16 @@ class Channel(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             core.validate_path('GET', '//example.invalid/api/resource/Task')
 
+    async def test_paged_backlog_rpc_is_exact_read_only_on_both_edges(self):
+        for edge in (core, native):
+            for method in ('get_project_backlog_capture_v2', 'get_project_backlog_page_v2'):
+                path = '/api/method/abit_ai_assistant.agentic_control.' + method
+                self.assertEqual(edge.validate_path('GET', path), path)
+                with self.assertRaises(ValueError):
+                    edge.validate_path('POST', path)
+                with self.assertRaises(ValueError):
+                    edge.validate_path('GET', path + '_arbitrary')
+
     async def test_default_off_missing_channel_and_bad_identity_auth_fail_closed(self):
         with self.assertRaises(core.ERPChannelError):
             await self.client.get('/api/resource/Task')

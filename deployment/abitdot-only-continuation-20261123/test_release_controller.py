@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -33,6 +34,15 @@ def manifest(commit="a" * 40):
         "native_governance_pr20_head": "2" * 40,
         "native_governance_pr22_head": "3" * 40,
         "native_erp_site_id": "erp-fixture",
+        "erp_channel_client": {
+            "source_sha256": hashlib.sha256(b"channel candidate\n").hexdigest(),
+            "remote_host_id": "erp-host-fixture", "remote_unit": "abit-erp-agentic-channel.service",
+            "remote_path": "/srv/erp/channel/erp_channel_client.py",
+            "remote_owner_uid": 1000, "remote_owner_gid": 1000,
+            "preimage_sha256": "6" * 64,
+            "rollback_artifact_path": "/srv/erp/rollback/channel-client-preimage.py",
+            "rollback_artifact_sha256": "6" * 64,
+        },
         "files": [], "preserved_runtime_lineage": {"schema_version": 1, "modules": []},
     }
 
@@ -43,6 +53,19 @@ class ReleaseControllerTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def pinned_trust(self):
+        trust = self.root / "trust"
+        trust.mkdir(mode=0o700, exist_ok=True)
+        private = {kind: Ed25519PrivateKey.generate() for kind in release.ALL_RECEIPTS}
+        for kind, signer in private.items():
+            key = trust / (kind + ".pem")
+            key.write_bytes(signer.public_key().public_bytes(
+                Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
+            key.chmod(0o600)
+        pins = {kind: release.sha256_file(trust / (kind + ".pem"))
+                for kind in release.ALL_RECEIPTS}
+        return trust, private, pins
+
     def package(self, value):
         package = self.root / "package"
         package.mkdir(exist_ok=True)
@@ -51,12 +74,15 @@ class ReleaseControllerTests(unittest.TestCase):
         return path, release.sha256_file(path)
 
     def files(self):
-        source = self.root / "source"
+        source = self.root / "repo" / "backend" / "open_webui"
         live = self.root / "live"
         package = self.root / "package"
         for root in (source, live, package / "preimages"):
             root.mkdir(parents=True, exist_ok=True)
         (source / "entry.py").write_bytes(b"candidate\n")
+        channel = source.parents[1] / release.CHANNEL_CLIENT_SOURCE
+        channel.parent.mkdir(parents=True, exist_ok=True)
+        channel.write_bytes(b"channel candidate\n")
         (live / "entry.py").write_bytes(b"original\n")
         (package / "preimages" / "entry.py").write_bytes(b"original\n")
         value = manifest()
@@ -92,6 +118,37 @@ class ReleaseControllerTests(unittest.TestCase):
             release.verify_signed_receipt(path, key, kind="release_approval",
                                           manifest_sha256="b" * 64, commit="a" * 40)
 
+    def test_release_trust_requires_exact_pinned_protected_role_keys(self):
+        trust, _, pins = self.pinned_trust()
+        with self.assertRaisesRegex(release.ReleaseBlocked, "not pinned"):
+            release._trusted_key(trust, "release_approval")
+        with (
+            patch.object(release, "APPROVED_TRUST_DIR", trust),
+            patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()),
+            patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, pins, clear=True),
+        ):
+            self.assertEqual(release._trusted_key(trust, "release_approval"),
+                             trust / "release_approval.pem")
+            with self.assertRaisesRegex(release.ReleaseBlocked, "caller-selected"):
+                release._trusted_key(self.root, "release_approval")
+            key = trust / "release_approval.pem"
+            original = key.read_bytes()
+            key.write_bytes(b"different public key")
+            with self.assertRaisesRegex(release.ReleaseBlocked, "pinned fingerprint"):
+                release._trusted_key(trust, "release_approval")
+            key.write_bytes(original)
+            key.chmod(0o666)
+            with self.assertRaisesRegex(release.ReleaseBlocked, "operator-protected"):
+                release._trusted_key(trust, "release_approval")
+            key.chmod(0o600)
+            trust.chmod(0o777)
+            with self.assertRaisesRegex(release.ReleaseBlocked, "operator-protected"):
+                release._trusted_key(trust, "release_approval")
+            trust.chmod(0o700)
+            with patch.object(release, "APPROVED_TRUST_OWNER_UID", -1):
+                with self.assertRaisesRegex(release.ReleaseBlocked, "operator-protected"):
+                    release._trusted_key(trust, "release_approval")
+
     def test_manifest_refuses_embedded_self_approval_and_dirty_source(self):
         value = manifest()
         path, digest = self.package(value)
@@ -105,6 +162,19 @@ class ReleaseControllerTests(unittest.TestCase):
         path, digest = self.package(value)
         with self.assertRaises(release.ReleaseBlocked):
             release.load_manifest(path, digest)
+
+    def test_operator_binding_requires_typed_epoch_and_no_original_replay(self):
+        receipt = {"owner_id": "operator@example.invalid", "maintenance_epoch": 1,
+                   "original_request_replayed": False}
+        self.assertEqual(release.operator_binding(receipt), ("operator@example.invalid", 1))
+        for change in (
+            {"owner_id": ""}, {"owner_id": "bad/owner"},
+            {"maintenance_epoch": True}, {"maintenance_epoch": "0"},
+            {"maintenance_epoch": 0}, {"maintenance_epoch": -1},
+            {"original_request_replayed": True},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                release.operator_binding({**receipt, **change})
 
     def test_native_erp_dependency_receipt_requires_exact_deployment_readback(self):
         value = manifest()
@@ -140,6 +210,97 @@ class ReleaseControllerTests(unittest.TestCase):
         path, digest = self.package(value)
         with self.assertRaisesRegex(release.ReleaseBlocked, "site ID"):
             release.load_manifest(path, digest)
+
+    def test_remote_channel_manifest_pins_route_owner_preimage_and_source(self):
+        value, source, _, _, path, digest = self.files()
+        self.assertEqual(release.load_manifest(path, digest)[0], value)
+        release.verify_erp_channel_client_source(value, source)
+        client = value["erp_channel_client"]
+        for change in (
+            {"remote_host_id": ""}, {"remote_unit": "bad/unit"},
+            {"remote_path": "/srv/erp/../client.py"},
+            {"rollback_artifact_path": client["remote_path"]},
+            {"remote_owner_uid": True}, {"preimage_sha256": "bad"},
+            {"rollback_artifact_sha256": "7" * 64},
+        ):
+            with self.subTest(change=change):
+                altered = {**value, "erp_channel_client": {**client, **change}}
+                candidate, candidate_sha = self.package(altered)
+                with self.assertRaisesRegex(release.ReleaseBlocked, "remote ERP channel client"):
+                    release.load_manifest(candidate, candidate_sha)
+        missing = {key: item for key, item in value.items() if key != "erp_channel_client"}
+        candidate, candidate_sha = self.package(missing)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "remote ERP channel client plan is missing"):
+            release.load_manifest(candidate, candidate_sha)
+        altered = {**value, "erp_channel_client": {**client, "source_sha256": "0" * 64}}
+        with self.assertRaisesRegex(release.ReleaseBlocked, "staged ERP channel client"):
+            release.verify_erp_channel_client_source(altered, source)
+
+    def test_remote_channel_signed_receipt_requires_exact_readback_and_no_uncertain_action(self):
+        value = manifest()
+        client = value["erp_channel_client"]
+        receipt = {
+            "site_id": value["native_erp_site_id"], "host_id": client["remote_host_id"],
+            "unit": client["remote_unit"], "path": client["remote_path"],
+            "owner_uid": client["remote_owner_uid"], "owner_gid": client["remote_owner_gid"],
+            "preimage_sha256": client["preimage_sha256"],
+            "deployed_sha256": client["source_sha256"],
+            "rollback_artifact_path": client["rollback_artifact_path"],
+            "rollback_artifact_sha256": client["rollback_artifact_sha256"],
+            "deployment_readback_verified": True, "rollback_readback_verified": True,
+            "channel_connected": True, "v2_rpc_parity_verified": True,
+            "uncertain_actions": 0,
+        }
+        self.assertIn("erp_channel_client", release.REQUIRED_RECEIPTS)
+        release.verify_erp_channel_client_readback(receipt, value)
+        for change in (
+            {"host_id": "other-host"}, {"deployed_sha256": "0" * 64},
+            {"preimage_sha256": "0" * 64}, {"rollback_artifact_sha256": "0" * 64},
+            {"deployment_readback_verified": False},
+            {"rollback_readback_verified": False},
+            {"channel_connected": False}, {"v2_rpc_parity_verified": False},
+            {"v2_rpc_parity_verified": None}, {"uncertain_actions": 1},
+            {"uncertain_actions": False}, {"owner_uid": True},
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "client install/readback"):
+                release.verify_erp_channel_client_readback({**receipt, **change}, value)
+        without_v2_parity = {key: item for key, item in receipt.items()
+                             if key != "v2_rpc_parity_verified"}
+        with self.assertRaisesRegex(ValueError, "client install/readback"):
+            release.verify_erp_channel_client_readback(without_v2_parity, value)
+        signer = Ed25519PrivateKey.generate()
+        key = self.root / "erp_channel_client.pem"
+        key.write_bytes(signer.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
+        body = {"schema": "abit.dot-only.release-receipt.v1", "kind": "erp_channel_client",
+                "status": "verified", "release_id": value["release_id"],
+                "manifest_sha256": "a" * 64, "commit": "b" * 40, **receipt}
+        envelope = {"receipt": body,
+                    "signature": base64.b64encode(signer.sign(release.canonical_json(body))).decode()}
+        path = self.root / "erp_channel_client.json"
+        path.write_text(json.dumps(envelope))
+        release.verify_signed_receipt(path, key, kind="erp_channel_client",
+                                      manifest_sha256="a" * 64, commit="b" * 40)
+        with self.assertRaisesRegex(ValueError, "not bound"):
+            release.verify_signed_receipt(path, key, kind="erp_channel_client",
+                                          manifest_sha256="0" * 64, commit="b" * 40)
+        with self.assertRaisesRegex(ValueError, "not bound"):
+            release.verify_signed_receipt(path, key, kind="erp_channel_client",
+                                          manifest_sha256="a" * 64, commit="c" * 40)
+
+    def test_preflight_missing_remote_client_receipt_is_a_named_hold(self):
+        _, source, _, _, path, digest = self.files()
+        receipts = self.root / "receipts"
+        receipts.mkdir()
+        trust, _, pins = self.pinned_trust()
+        with patch.object(release, "verify_source_identity", return_value="a" * 40), \
+             patch.object(release, "APPROVED_TRUST_DIR", trust), \
+             patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, pins, clear=True), \
+             patch.object(release, "APPROVED_CORE_ACTIVATION", object()):
+            result = release.preflight(path, digest, receipts, trust, source,
+                                       check_services=False)
+        self.assertFalse(result["ready"])
+        self.assertTrue(any("erp_channel_client.json" in blocker for blocker in result["blockers"]))
 
     def test_source_identity_requires_exact_clean_commit(self):
         repo = self.root / "repo"
@@ -264,10 +425,46 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseBlocked, "entry.py:absent"):
             applier.validate_plan()
 
+    def test_preflight_reports_missing_approved_activation_route(self):
+        _, source, _, _, path, digest = self.files()
+        receipts = self.root / "receipts"
+        receipts.mkdir()
+        with patch.object(release, "verify_source_identity", return_value="a" * 40):
+            result = release.preflight(path, digest, receipts, self.root, source,
+                                       check_services=False)
+        self.assertFalse(result["ready"])
+        self.assertIn("approved authenticated Core-only activation adapter is unavailable",
+                      result["blockers"])
+        self.assertTrue(any("trust anchor is not pinned" in item for item in result["blockers"]))
+
+    def test_cli_apply_stays_disabled_before_any_preflight_or_action(self):
+        args = [
+            "release_controller.py", "--manifest", str(self.root / "missing.json"),
+            "--manifest-sha256", "0" * 64, "--receipts-dir", str(self.root),
+            "--trust-dir", str(self.root), "--source-root", str(self.root), "--apply",
+        ]
+        with (
+            patch.object(sys, "argv", args),
+            patch.object(release, "preflight",
+                         side_effect=AssertionError("CLI reached preflight")),
+        ):
+            with self.assertRaisesRegex(SystemExit, "No approved operator adapter"):
+                release.main()
+
+    def test_apply_release_is_inert_without_approved_core_adapter(self):
+        value, source, _, _, path, digest = self.files()
+        receipts = self.root / "receipts"
+        receipts.mkdir()
+        with self.assertRaisesRegex(release.ReleaseBlocked, "activation adapter"):
+            release.apply_release(path, digest, receipts, self.root, source,
+                                  actions=object(), check_services=False)
+        self.assertFalse((receipts / (value["release_id"] + ".journal.jsonl")).exists())
+
     def test_unknown_stop_is_never_retried_or_rolled_back(self):
         value, source, live, package, path, digest = self.files()
         receipts = self.root / "receipts"
         receipts.mkdir()
+        trust, _, pins = self.pinned_trust()
         class Actions:
             stops = starts = releases = 0
             def acquire_core_only(self, *args): return True
@@ -277,11 +474,17 @@ class ReleaseControllerTests(unittest.TestCase):
             def start_core_only(self, *args): self.starts += 1
             def release_core_only(self, *args): self.releases += 1
         actions = Actions()
-        with patch.object(release, "preflight", return_value={"ready": True, "commit": "a" * 40, "blockers": []}), \
+        with patch.object(release, "APPROVED_CORE_ACTIVATION", actions), \
+             patch.object(release, "APPROVED_TRUST_DIR", trust), \
+             patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, pins, clear=True), \
+             patch.object(release, "preflight", return_value={"ready": True, "commit": "a" * 40, "blockers": []}), \
              patch.object(release, "load_manifest", return_value=(value, digest)), \
-             patch.object(release, "verify_signed_receipt", return_value={"owner_id": "operator", "maintenance_epoch": "epoch"}):
+             patch.object(release, "verify_signed_receipt", return_value={
+                 "release_id": value["release_id"], "owner_id": "operator",
+                 "maintenance_epoch": 1, "original_request_replayed": False}):
             with self.assertRaisesRegex(release.ReleaseBlocked, "operator reconciliation"):
-                release.apply_release(path, digest, receipts, self.root, source, actions=actions,
+                release.apply_release(path, digest, receipts, trust, source, actions=actions,
                                       check_services=False)
         self.assertEqual((actions.stops, actions.starts, actions.releases), (1, 0, 0))
         self.assertEqual((live / "entry.py").read_bytes(), b"original\n")
@@ -309,33 +512,43 @@ class ReleaseControllerTests(unittest.TestCase):
         value = manifest()
         path, digest = self.package(value)
         receipts = self.root / "receipts"
-        trust = self.root / "trust"
-        receipts.mkdir(); trust.mkdir()
+        receipts.mkdir()
+        trust, private, pins = self.pinned_trust()
         identity = {"release_id": value["release_id"], "commit": "a" * 40,
                     "manifest_sha256": digest}
         def sign(kind, fields):
-            private = Ed25519PrivateKey.generate()
-            (trust / (kind + ".pem")).write_bytes(private.public_key().public_bytes(
-                Encoding.PEM, PublicFormat.SubjectPublicKeyInfo))
+            signer = private[kind]
             receipt = {"schema": "abit.dot-only.release-receipt.v1", "kind": kind,
                        "status": "accepted" if kind == "erp_readback" else "dispatched",
                        "release_id": value["release_id"], "manifest_sha256": digest,
                        "commit": "a" * 40, "deployed_commit": "a" * 40, **fields}
             (receipts / (kind + ".json")).write_text(json.dumps({
                 "receipt": receipt,
-                "signature": base64.b64encode(private.sign(release.canonical_json(receipt))).decode(),
+                "signature": base64.b64encode(signer.sign(release.canonical_json(receipt))).decode(),
             }))
-        sign("erp_readback", {"task_id": "TASK-fixture-canary", "readback_verified": True,
+        sign("erp_readback", {"erp_channel_client_sha256": value["erp_channel_client"]["source_sha256"],
+                              "task_id": "TASK-fixture-canary", "readback_verified": True,
                               "result_count": 1, "duplicate_count": 0, "original_run_id": "run-fixture"})
         sign("successor", {})
-        self.assertEqual(release.verify_acceptance(path, digest, receipts, trust, identity)["duplicate_count"], 0)
-        with self.assertRaisesRegex(release.ReleaseBlocked, "deployed identity"):
-            release.verify_acceptance(path, digest, receipts, trust,
-                                      {**identity, "commit": "b" * 40})
-        sign("erp_readback", {"task_id": "TASK-fixture-canary", "readback_verified": True,
-                              "result_count": 1, "duplicate_count": 1, "original_run_id": "run-fixture"})
-        with self.assertRaisesRegex(release.ReleaseBlocked, "zero duplicate"):
+        with self.assertRaisesRegex(release.ReleaseBlocked, "not pinned"):
             release.verify_acceptance(path, digest, receipts, trust, identity)
+        with patch.object(release, "APPROVED_TRUST_DIR", trust), \
+             patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, pins, clear=True):
+            self.assertEqual(release.verify_acceptance(path, digest, receipts, trust, identity)["duplicate_count"], 0)
+            with self.assertRaisesRegex(release.ReleaseBlocked, "deployed identity"):
+                release.verify_acceptance(path, digest, receipts, trust,
+                                          {**identity, "commit": "b" * 40})
+            sign("erp_readback", {"erp_channel_client_sha256": "0" * 64,
+                                  "task_id": "TASK-fixture-canary", "readback_verified": True,
+                                  "result_count": 1, "duplicate_count": 0, "original_run_id": "run-fixture"})
+            with self.assertRaisesRegex(release.ReleaseBlocked, "ERP canary"):
+                release.verify_acceptance(path, digest, receipts, trust, identity)
+            sign("erp_readback", {"erp_channel_client_sha256": value["erp_channel_client"]["source_sha256"],
+                                  "task_id": "TASK-fixture-canary", "readback_verified": True,
+                                  "result_count": 1, "duplicate_count": 1, "original_run_id": "run-fixture"})
+            with self.assertRaisesRegex(release.ReleaseBlocked, "zero duplicate"):
+                release.verify_acceptance(path, digest, receipts, trust, identity)
 
     def test_rollback_rejects_unknown_operation_without_clearing_state(self):
         value, source, live, package, _, _ = self.files()

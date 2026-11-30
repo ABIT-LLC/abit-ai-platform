@@ -54,6 +54,16 @@ def _connect(db_path=None):
 
 def _complete_backlog(packet):
     snapshot=packet.get('project_backlog')
+    if isinstance(snapshot, dict) and snapshot.get('schema_version') == 2:
+        from open_webui.utils.agentic_bridge import validate_paged_backlog_descriptor
+
+        return validate_paged_backlog_descriptor(
+            snapshot, packet['project_id'], packet['task_id'],
+            packet['binding']['role'],
+            project_revision=packet.get('project_revision'),
+            task_revision=packet['task_revision'],
+            execution_policy=packet.get('project_execution_policy'),
+        )
     if not isinstance(snapshot,dict) or snapshot.get('complete') is not True or snapshot.get('project_id')!=packet.get('project_id'):
         raise ValueError('Planning requires its complete authorized Project backlog snapshot')
     tasks=snapshot.get('tasks');total=snapshot.get('total_count')
@@ -77,8 +87,235 @@ def _complete_backlog(packet):
         raise ValueError('Project backlog semantic digest differs')
     return snapshot
 
-async def complete_project_backlog(bridge,project,source_task=''):
+def validate_paged_backlog_page(page, descriptor, offset, previous_last_id=None):
+    """Verify one bounded native page against its immutable capture descriptor."""
+    from open_webui.utils.agentic_bridge import (
+        PAGED_BACKLOG_KEYS, validate_paged_backlog_descriptor,
+    )
+
+    if not isinstance(descriptor, dict) or not {'project_id', 'task_id', 'role'} <= set(descriptor):
+        raise ValueError('Paged Project backlog descriptor is incomplete')
+    validate_paged_backlog_descriptor(
+        descriptor, descriptor['project_id'], descriptor['task_id'], descriptor['role'],
+    )
+    extra = {'offset', 'next_offset', 'page_complete', 'page_sha256',
+             'context_excluded_task_ids', 'tasks'}
+    if not isinstance(page, dict) or set(page) != PAGED_BACKLOG_KEYS | extra:
+        raise ValueError('ERP paged backlog response is incomplete')
+    if any(page[key] != descriptor[key] for key in PAGED_BACKLOG_KEYS):
+        raise ValueError('ERP paged backlog capture changed between pages')
+    tasks = page['tasks']
+    omissions = page['context_excluded_task_ids']
+    if (
+        type(offset) is not int or not 0 <= offset < descriptor['total_count']
+        or type(page['offset']) is not int or page['offset'] != offset
+        or not isinstance(tasks, list) or not 1 <= len(tasks) <= 50
+        or any(not isinstance(item, dict) for item in tasks)
+        or not isinstance(omissions, list)
+        or any(not isinstance(ident, str) for ident in omissions)
+        or omissions != sorted(set(omissions))
+        or type(page['page_complete']) is not bool
+        or not isinstance(page['page_sha256'], str)
+    ):
+        raise ValueError('ERP paged backlog page has invalid shape or offset')
+    try:
+        if (
+            len(_json(page).encode()) > 160_000
+            or len(_json({'tasks': tasks, 'context_excluded_task_ids': omissions}).encode()) > 145_000
+            or page['page_sha256'] != _digest({
+                'capture_id': descriptor['capture_id'], 'offset': offset,
+                'tasks': tasks, 'context_excluded_task_ids': omissions,
+            })
+        ):
+            raise ValueError('ERP paged backlog page failed its bounded digest')
+    except (TypeError, OverflowError) as exc:
+        raise ValueError('ERP paged backlog page cannot be canonicalized') from exc
+    ids = [item.get('task_id') for item in tasks]
+    if (
+        any(not isinstance(ident, str) or not TASK.fullmatch(ident) for ident in ids)
+        or ids != sorted(set(ids))
+        or (previous_last_id is not None
+            and (not isinstance(previous_last_id, str) or ids[0] <= previous_last_id))
+        or any(not isinstance(ident, str) or ident not in ids for ident in omissions)
+    ):
+        raise ValueError('ERP paged backlog Task identities are incomplete or duplicated')
+    next_offset = page['next_offset']
+    last = offset + len(tasks) == descriptor['total_count']
+    if (
+        offset + len(tasks) > descriptor['total_count']
+        or page['page_complete'] is not last
+        or (next_offset is None) is not last
+        or (not last and (type(next_offset) is not int or next_offset != offset + len(tasks)))
+    ):
+        raise ValueError('ERP paged backlog pagination did not progress exactly')
+    return page
+
+
+def verify_paged_backlog_pages(descriptor, pages):
+    """Verify a complete frozen page set without making an ERP request."""
+    from open_webui.utils.agentic_bridge import validate_paged_backlog_descriptor
+
+    if not isinstance(descriptor, dict) or not {'project_id', 'task_id', 'role'} <= set(descriptor):
+        raise ValueError('Paged Project backlog descriptor is incomplete')
+    validate_paged_backlog_descriptor(
+        descriptor, descriptor['project_id'], descriptor['task_id'], descriptor['role'],
+    )
+    if not isinstance(pages, list) or len(pages) != descriptor['page_count']:
+        raise ValueError('ERP paged backlog is missing an exact page set')
+    rows = []
+    excluded = []
+    offset = 0
+    last_id = None
+    for index, page in enumerate(pages):
+        validate_paged_backlog_page(page, descriptor, offset, last_id)
+        if page['page_complete'] is not (index == len(pages) - 1):
+            raise ValueError('ERP paged backlog completion changed')
+        rows.extend(page['tasks'])
+        excluded.extend(page['context_excluded_task_ids'])
+        offset += len(page['tasks'])
+        last_id = rows[-1]['task_id']
+    if (
+        len(rows) != descriptor['total_count']
+        or len(_json({'tasks': rows}).encode()) > 32_000_000
+        or excluded != sorted(set(excluded))
+        or len(excluded) != descriptor['context_excluded_count']
+        or _digest(excluded) != descriptor['context_excluded_sha256']
+    ):
+        raise ValueError('ERP paged backlog is incomplete')
+    # Recompute the native greedy byte-aware boundaries. A contiguous set of
+    # smaller pages is not the page set named by this capture descriptor.
+    excluded_set = set(excluded)
+    expected_lengths = []
+    start = 0
+    while start < len(rows):
+        end = start
+        while end < len(rows) and end - start < 50:
+            candidate = rows[start:end + 1]
+            candidate_excluded = [
+                item['task_id'] for item in candidate
+                if item['task_id'] in excluded_set
+            ]
+            if len(_json({
+                'tasks': candidate,
+                'context_excluded_task_ids': candidate_excluded,
+            }).encode()) > 145_000:
+                break
+            end += 1
+        if end == start:
+            raise ValueError('ERP paged backlog contains an oversized Task row')
+        expected_lengths.append(end - start)
+        start = end
+    if [len(page['tasks']) for page in pages] != expected_lengths:
+        raise ValueError('ERP paged backlog boundaries differ from its native capture')
+    by_id = {item['task_id']: item for item in rows}
+    task = descriptor['task_id']
+    if task and (
+        task not in by_id
+        or by_id[task].get('task_revision') != descriptor['task_revision']
+        or by_id[task].get('owner_context_sha256') != descriptor['source_owner_context_sha256']
+    ):
+        raise ValueError('ERP paged backlog source Task revision or owner differs from its descriptor')
+    if any(not by_id[ident].get('managed') or not by_id[ident].get('source_run_id')
+           for ident in excluded):
+        raise ValueError('Only source-provenance managed Tasks may be excluded from planning context')
+    capture = {
+        'project_id': descriptor['project_id'],
+        'project_execution_policy': descriptor['project_execution_policy'],
+        'tasks': rows,
+    }
+    semantic = [
+        {key: item[key] for key in ('task_id', 'task_revision', 'owner_context_sha256')}
+        for item in rows if item['task_id'] not in excluded_set
+    ]
+    if (
+        _digest(capture) != descriptor['snapshot_sha256']
+        or _digest({'project_id': descriptor['project_id'], 'tasks': semantic})
+        != descriptor['context_sha256']
+    ):
+        raise ValueError('ERP paged backlog root or semantic digest differs')
+    return {
+        **descriptor, 'complete': True, 'tasks': rows,
+        'context_excluded_task_ids': excluded,
+    }
+
+
+async def _complete_paged_backlog(bridge, descriptor, project, task, role):
+    """Collect every authenticated page of one immutable capture."""
+    from open_webui.utils.agentic_bridge import validate_paged_backlog_descriptor
+
+    validate_paged_backlog_descriptor(descriptor, project, task, role)
+    endpoint = '/api/method/abit_ai_assistant.agentic_control.get_project_backlog_page_v2'
+    pages = []
+    offset = 0
+    last_id = None
+    for _ in range(descriptor['page_count']):
+        response = await bridge.erp.request(
+            'GET', endpoint,
+            params={
+                'project_id': project, 'task_id': task, 'role': role,
+                'offset': offset, 'expected_capture_id': descriptor['capture_id'],
+            },
+            headers={'X-ABIT-Agentic-Bridge': bridge.secret},
+        )
+        page = response.get('message') if isinstance(response, dict) else None
+        validate_paged_backlog_page(page, descriptor, offset, last_id)
+        pages.append(page)
+        offset += len(page['tasks'])
+        last_id = page['tasks'][-1]['task_id']
+    return verify_paged_backlog_pages(descriptor, pages)
+
+
+async def verified_backlog_task(bridge, row, packet, task_id, expected_task_revision):
+    """Resolve one Task against the original frozen full backlog capture."""
+    descriptor = _complete_backlog(packet)
+    if descriptor.get('schema_version') == 2:
+        snapshot = await complete_project_backlog(
+            bridge, row['erp_project'], row['erp_task'],
+            role=row['target_role'], expected_descriptor=descriptor,
+        )
+    else:
+        snapshot = descriptor
+    selected = [item for item in snapshot['tasks'] if item['task_id'] == task_id]
+    if len(selected) != 1 or selected[0]['task_revision'] != expected_task_revision:
+        raise ValueError('Task detail must belong to the current complete Project snapshot')
+    return selected[0]
+
+
+async def complete_project_backlog(
+    bridge, project, source_task='', *, role=None, expected_descriptor=None,
+):
     """Collect every bounded page under the same server capture digest."""
+    if expected_descriptor is not None and expected_descriptor.get('schema_version') == 2:
+        if role is None:
+            raise ValueError('Paged backlog requires its original role scope')
+        return await _complete_paged_backlog(
+            bridge, expected_descriptor, project, source_task, role,
+        )
+    if expected_descriptor is None:
+        role = role or 'project_manager'
+        response = await bridge.erp.request(
+            'GET',
+            '/api/method/abit_ai_assistant.agentic_control.get_project_backlog_capture_v2',
+            params={'project_id': project, 'task_id': source_task, 'role': role},
+            headers={'X-ABIT-Agentic-Bridge': bridge.secret},
+        )
+        capture = response.get('message') if isinstance(response, dict) else None
+        if isinstance(capture, dict) and capture.get('mode') == 'paged':
+            return await _complete_paged_backlog(
+                bridge, capture, project, source_task, role,
+            )
+        if (
+            not isinstance(capture, dict)
+            or set(capture) != {'schema_version', 'mode', 'project_id', 'total_count'}
+            or capture['schema_version'] != 2
+            or capture['mode'] != 'inline'
+            or capture['project_id'] != project
+            or type(capture['total_count']) is not int
+            or not 0 <= capture['total_count'] <= 500
+        ):
+            raise ValueError('ERP did not return an explicit scoped backlog mode')
+    else:
+        capture = None
     offset=0;rows=[];base=None
     for _ in range(11):
         params={'project_id':project,'offset':offset,'page_size':50}
@@ -97,6 +334,8 @@ async def complete_project_backlog(bridge,project,source_task=''):
             if page.get('page_complete') is not True:raise ValueError('ERP backlog ended without a complete-page acknowledgement')
             snapshot={**base,'complete':True,'tasks':rows}
             _complete_backlog({'project_id':project,'project_backlog':snapshot})
+            if capture is not None and snapshot['total_count'] != capture['total_count']:
+                raise ValueError('ERP backlog changed after its inline capture')
             return snapshot
         if not page['tasks'] or next_offset!=offset+len(page['tasks']):raise ValueError('ERP backlog pagination did not progress exactly')
         offset=next_offset
@@ -104,7 +343,11 @@ async def complete_project_backlog(bridge,project,source_task=''):
 
 async def _fresh_planning_backlog(bridge,pm,packet):
     original=_complete_backlog(packet)
-    fresh=await complete_project_backlog(bridge,pm['erp_project'],pm['erp_task'])
+    fresh=await complete_project_backlog(
+        bridge, pm['erp_project'], pm['erp_task'],
+        role='project_manager',
+        expected_descriptor=original if original.get('schema_version') != 2 else None,
+    )
     if fresh['context_sha256']!=original['context_sha256']:
         raise ValueError('Project backlog business/ownership context changed after PM review')
     return fresh

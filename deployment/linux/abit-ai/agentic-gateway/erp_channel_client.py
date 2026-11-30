@@ -49,6 +49,8 @@ GET_RPCS = frozenset(
         'frappe.client.get_value',
         'abit_ai_assistant.agentic_control.get_work_packet',
         'abit_ai_assistant.agentic_control.get_project_backlog',
+        'abit_ai_assistant.agentic_control.get_project_backlog_capture_v2',
+        'abit_ai_assistant.agentic_control.get_project_backlog_page_v2',
         'abit_ai_assistant.agentic_control.get_project_task_snapshot',
         'abit_ai_assistant.agentic_control.get_result_receipt',
         'abit_ai_assistant.agentic_control.get_task_request_receipt',

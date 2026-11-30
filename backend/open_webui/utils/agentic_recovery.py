@@ -752,7 +752,10 @@ def _qa_preflight_proof(db, row, fresh, config):
         raise ValueError('QA preflight retry requires its exact published empty blocked checkpoint')
     if not same_business_context(original, fresh, {'source_modified', 'packet_id', 'content_sha256'}):
         raise ValueError('QA preflight retry cannot change implementation or business context')
-    own = [v for v in (fresh.get('project_backlog') or {}).get('tasks', []) if v.get('task_id') == row['erp_task']]
+    backlog = fresh.get('project_backlog') or {}
+    if backlog.get('schema_version') == 2:
+        raise ValueError('QA preflight retry requires the retained original full Project backlog')
+    own = [v for v in backlog.get('tasks', []) if v.get('task_id') == row['erp_task']]
     if len(own) != 1 or own[0].get('status') != 'Pending Review' or own[0].get('source_modified') != fresh.get('source_modified'):
         raise ValueError('QA preflight retry requires fresh normal Pending Review readiness')
     source = db.execute('SELECT * FROM governance_invocation WHERE invocation_id=?', (row['source_invocation_id'],)).fetchone()
@@ -812,13 +815,24 @@ def _qa_preflight_proof(db, row, fresh, config):
             or registered['erp_user'] != scope.get('erp_user')
             or any(scope.get(k) != v for k, v in expected.items()) or admission.get('scope') != scope):
         raise ValueError('QA preflight gateway/registered specialist scope changed')
+    from open_webui.utils.agentic_gateway_sessions import (
+        large_reference_transport, _completed_context_confirmation,
+    )
+    large_reference = large_reference_transport(row, original)
     calls = db.execute('SELECT * FROM governance_gateway_call WHERE session_id=? ORDER BY operation', (session['session_id'],)).fetchall()
-    if (len(calls) != 2 or [(v['operation'], v['state']) for v in calls] !=
-            [('context.read', 'completed'), ('repository.verify_delivery', 'uncertain')]
-            or any(v['request_hash'] != digest({'operation': v['operation'], 'arguments': {}}) for v in calls)
-            or calls[1]['result_json'] is not None):
-        raise ValueError('QA preflight retry permits only its two original non-mutating calls')
-    context = json.loads(calls[0]['result_json'])
+    expected_calls = ([('context.confirm', 'completed')] if large_reference else []) + [
+        ('context.read', 'completed'), ('repository.verify_delivery', 'uncertain'),
+    ]
+    by_operation = {v['operation']: v for v in calls}
+    if (len(calls) != len(expected_calls)
+            or [(v['operation'], v['state']) for v in calls] != expected_calls
+            or any(by_operation[name]['request_hash'] != digest({'operation': name, 'arguments': {}})
+                   for name in ('context.read', 'repository.verify_delivery'))
+            or by_operation['repository.verify_delivery']['result_json'] is not None):
+        raise ValueError('QA preflight retry permits only its original non-mutating calls')
+    if large_reference:
+        _completed_context_confirmation(db, session['session_id'], row, original)
+    context = json.loads(by_operation['context.read']['result_json'])
     repository_view = {k: profile.get(k) for k in ('repository', 'environment', 'allowed_paths', 'read_paths', 'test_paths', 'test_acceptance_ids')}
     repository_view['test_ids'] = sorted((profile.get('tests') or {}).keys())
     if (context.get('invocation_id') != row['invocation_id'] or context.get('work_packet') != original

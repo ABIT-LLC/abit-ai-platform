@@ -35,6 +35,11 @@ def _blocked_registration(db, row, packet):
                 and value.get('work_packet',{}).get('content_sha256') == packet['content_sha256']
                 and value.get('repository_registration',{}).get('ready') is False
                 and value.get('repository_registration',{}).get('kind') == 'unconfigured'):
+                from open_webui.utils.agentic_gateway_sessions import (
+                    large_reference_transport, _completed_context_confirmation,
+                )
+                if large_reference_transport(row, packet):
+                    _completed_context_confirmation(db, session, row, packet)
                 return
     raise ValueError('Original PM did not observe an unconfigured repository gateway')
 
@@ -178,7 +183,7 @@ def _rejected_state(db,row,packet):
                         (row['invocation_id'],)).fetchall()
     if len(sessions)!=1:raise ValueError('Exactly one original gateway session is required')
     calls=db.execute('SELECT operation,state FROM governance_gateway_call WHERE session_id=?',(sessions[0][0],)).fetchall()
-    allowed={'context.read','repository.prepare','repository.read','repository.test'}
+    allowed={'context.read','context.confirm','repository.prepare','repository.read','repository.test'}
     if (not calls or any(c['operation'] not in allowed
             or (c['state']!='completed' and c['operation']!='repository.read') for c in calls)):
         raise ValueError('Original actions or tests remain unresolved; no new model run is authorized')

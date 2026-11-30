@@ -142,7 +142,11 @@ class ReturnedFormat(Fixture):
   selection=[x for x in submit.body if isinstance(x,ast.If)and any(isinstance(n,ast.Name)and n.id=='INLINE_WORK_PACKET_MAX_BYTES'for n in ast.walk(x.test))]
   self.assertEqual(len(preparation),2);self.assertEqual(len(selection),1)
   ns={'root':Path(self.temp.name)/'evidence','row':self.row,'packet':self.packet_value,'packet_digest':self.b.packet_digest,'digest':self.b.digest,'ledger':self.g,'run_id':self.row['automation_run_id'],'INLINE_WORK_PACKET_MAX_BYTES':self.executor.INLINE_WORK_PACKET_MAX_BYTES,'json':json,'implementation':{}}
-  exec(compile(ast.Module(body=preparation+selection+[prompt],type_ignores=[]),'<actual-prompt-assignment>','exec'),ns)
+  function=ast.parse('async def _actual_prompt():\n    pass').body[0]
+  function.body=preparation+selection+[prompt,ast.Return(value=ast.Name(id='prompt',ctx=ast.Load()))]
+  module=ast.fix_missing_locations(ast.Module(body=[function],type_ignores=[]))
+  exec(compile(module,'<actual-prompt-assignment>','exec'),ns)
+  ns['prompt']=await ns['_actual_prompt']()
   self.assertIn('fenced plain-text block',ns['prompt']);self.assertIn('preserving all JSON escapes exactly',ns['prompt'])
   policy=next(k.value.value for x in ast.walk(submit)if isinstance(x,ast.Call)for k in x.keywords if k.arg=='policy'and isinstance(k.value,ast.Constant))
   context_source=(FALLBACK/'erp_dot_execution.py').read_bytes();node=next(x for x in ast.parse(context_source).body if isinstance(x,ast.FunctionDef)and x.name=='_governed_packet_context');ctx={'time':time};exec(compile(ast.Module(body=[node],type_ignores=[]),'<actual-governed-context>','exec'),ctx)

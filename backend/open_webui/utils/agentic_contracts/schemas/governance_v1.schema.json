@@ -540,7 +540,10 @@
           "$ref": "#/$defs/developer_delivery"
         },
         "project_backlog": {
-          "$ref": "#/$defs/project_backlog"
+          "oneOf": [
+            {"$ref": "#/$defs/project_backlog"},
+            {"$ref": "#/$defs/project_backlog_paged"}
+          ]
         },
         "qa_review": {
           "$ref": "#/$defs/qa_review"
@@ -1493,6 +1496,41 @@
         "context_sha256",
         "context_excluded_task_ids",
         "tasks"
+      ]
+    },
+    "project_backlog_paged": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {"const": 2},
+        "mode": {"const": "paged"},
+        "project_id": {"type": "string", "pattern": "^PROJ-[A-Za-z0-9-]+$"},
+        "task_id": {"type": "string", "pattern": "^TASK-[A-Za-z0-9-]{1,60}$"},
+        "role": {"enum": ["solution_architect", "project_manager", "developer", "qa", "operations", "it_manager"]},
+        "project_revision": {"type": "string", "minLength": 1, "maxLength": 160},
+        "task_revision": {"type": "string", "minLength": 1, "maxLength": 160},
+        "project_execution_policy": {"$ref": "#/$defs/project_execution_policy"},
+        "total_count": {"type": "integer", "minimum": 501, "maximum": 5000},
+        "page_size": {"const": 50},
+        "page_count": {"type": "integer", "minimum": 11, "maximum": 220},
+        "snapshot_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "context_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "context_excluded_count": {"type": "integer", "minimum": 0, "maximum": 5000},
+        "context_excluded_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+        "source_owner_context_sha256": {
+          "oneOf": [
+            {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+            {"type": "null"}
+          ]
+        },
+        "capture_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+      },
+      "required": [
+        "schema_version", "mode", "project_id", "task_id", "role",
+        "project_revision", "task_revision", "project_execution_policy",
+        "total_count", "page_size", "page_count", "snapshot_sha256",
+        "context_sha256", "context_excluded_count",
+        "context_excluded_sha256", "source_owner_context_sha256", "capture_id"
       ]
     },
     "qa_review": {

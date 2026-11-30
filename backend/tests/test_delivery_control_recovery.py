@@ -270,6 +270,42 @@ class DeliveryControlRecovery(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(dict(db.execute('SELECT * FROM governance_delivery_step WHERE invocation_id=? AND step_key=?',
                                                (old['invocation_id'], old['step_key'])).fetchone()), old)
 
+    async def test_paged_backlog_descriptor_cannot_bypass_original_full_task_comparison(self):
+        def paged(packet):
+            original = packet['project_backlog']
+            return {
+                'schema_version': 2, 'mode': 'paged',
+                'project_id': packet['project_id'], 'task_id': packet['task_id'],
+                'role': 'developer', 'project_revision': packet['project_revision'],
+                'task_revision': packet['task_revision'],
+                'project_execution_policy': packet.get('project_execution_policy', {'max_concurrency': 1}),
+                'total_count': 501, 'page_size': 50, 'page_count': 11,
+                'snapshot_sha256': original['snapshot_sha256'],
+                'context_sha256': original['context_sha256'],
+                'context_excluded_count': 0,
+                'context_excluded_sha256': self.b.digest([]),
+                'capture_id': 'a' * 64,
+            }
+
+        proof = {
+            'source_modified': self.fresh['source_modified'],
+            'task_revision': self.source['task_revision'],
+        }
+        for original_is_paged, fresh_is_paged in ((True, False), (False, True), (True, True)):
+            with self.subTest(original_is_paged=original_is_paged, fresh_is_paged=fresh_is_paged):
+                original, fresh = deepcopy(self.c.current_packet), deepcopy(self.fresh)
+                if original_is_paged:
+                    original['project_backlog'] = paged(original)
+                if fresh_is_paged:
+                    fresh['project_backlog'] = paged(fresh)
+                with self.g.connect(self.path) as db:
+                    with self.assertRaisesRegex(ValueError, 'paged Project backlog'):
+                        self.policy.ready_packet(
+                            self.source, original, fresh, self.native_task, proof,
+                            self.receipt, db,
+                        )
+        self.assert_inert()
+
     async def test_root_resolution_drift_cannot_replace_the_exact_signed_task_authority(self):
         original = deepcopy(self.proof)
         cases = [('delivery_source_sha256', '0' * 64), ('native_block_receipt_sha256', '0' * 64),

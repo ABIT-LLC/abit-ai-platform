@@ -381,6 +381,16 @@ def _packet(packet, project, task, revision):
     ):
         if any(key in packet and packet[key] != expected for key in keys):
             raise ValueError("WorkPacket identity does not match invocation")
+    backlog = packet.get('project_backlog')
+    if isinstance(backlog, dict) and backlog.get('schema_version') == 2:
+        from open_webui.utils.agentic_bridge import validate_paged_backlog_descriptor
+
+        validate_paged_backlog_descriptor(
+            backlog, project, task, packet['binding']['role'],
+            project_revision=packet.get('project_revision'),
+            task_revision=revision,
+            execution_policy=packet.get('project_execution_policy'),
+        )
     return 1, digest, _json(packet)
 
 

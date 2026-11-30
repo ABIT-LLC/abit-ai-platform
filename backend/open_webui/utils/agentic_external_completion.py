@@ -21,7 +21,7 @@ TERMINAL_TASK = {'Completed', 'Cancelled'}
 # These operations have no privileged/external mutation. Unknown operations,
 # including GitHub delivery or infrastructure operations, stay fenced.
 SAFE_OPERATIONS = frozenset({
-    'context.read', 'artifact.read', 'artifact.write', 'pm_review.write',
+    'context.read', 'context.confirm', 'context.backlog_page', 'artifact.read', 'artifact.write', 'pm_review.write',
     'attachment.read', 'attachment.present', 'repository.prepare',
     'repository.read', 'repository.write', 'repository.patch', 'repository.mkdir',
     'repository.test', 'repository.verify_delivery', 'repository.delivery_status',

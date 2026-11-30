@@ -33,7 +33,17 @@ class ArchitectureReview(Fixture):
         self.sa='agov-architecture-source-fixture';self.pm='agov-architecture-review-fixture';self.raw_sha='a'*64
         sa_packet=self.packet(role='solution_architect');sa_packet['srs']={'revision':'fixture-srs-v1','sha256':'1'*64};sa_packet['requirement_ids']=['REQ-UI-01','REQ-API-02'];sa_packet['acceptance_tests']=[{'id':'TEST-UI-02','requirement_ids':['REQ-UI-01'],'method':'browser','expected':'Controlled UI acceptance.'},{'id':'TEST-API-01','requirement_ids':['REQ-API-02'],'method':'integration','expected':'Controlled API acceptance.'}]
         from test_agentic_planning import backlog, task_row
-        sa_packet['project_backlog']=backlog(P,[task_row(T)]);epoch=sa_packet['project_backlog']['context_sha256'];sa_packet['content_sha256']=self.b.packet_digest(sa_packet)
+        if getattr(self, 'paged', False):
+            from test_agentic_paged_backlog_v2 import PagedBacklog
+            sa_packet['project_execution_policy'] = {'max_concurrency': 1}
+            rows = PagedBacklog.rows(self, 501)
+            next(item for item in rows if item['task_id'] == T)['task_revision'] = sa_packet['task_revision']
+            sa_packet['project_backlog'] = PagedBacklog.descriptor(
+                self, sa_packet, rows, role='solution_architect',
+            )
+        else:
+            sa_packet['project_backlog']=backlog(P,[task_row(T)])
+        epoch=sa_packet['project_backlog']['context_sha256'];sa_packet['content_sha256']=self.b.packet_digest(sa_packet)
         self.g.enqueue(invocation_id=self.sa,project=P,task=T,from_role='project_manager',target_role='solution_architect',task_revision=sa_packet['task_revision'],context='Controlled original architect',work_packet=sa_packet,gate=self.gate_value,actor='server-fixture',db_path=self.path)
         run=self.b.stable_run_id(self.sa);owned=self.g.claim_invocation(self.sa,run,gate=self.gate_value,db_path=self.path);self.g.mark_submitted(self.sa,run,owned['lease_token'],gate=self.gate_value,db_path=self.path)
         plan=plan_fixture();meta=plan['metadata'];meta.update(project_id=P,run_id=self.sa,source_url='https://erp.abit.ai/desk/project/'+P,source_activity_revision=sa_packet['source_modified'],project_backlog_context_sha256=epoch,project_backlog_snapshot_sha256=sa_packet['project_backlog']['snapshot_sha256'])
@@ -45,7 +55,14 @@ class ArchitectureReview(Fixture):
         event={'schema_version':1,'event_id':'agov-result-controlled-source','type':'run.ready','acceptance_passed':False,'invocation_id':self.sa,'run_id':run,'project_id':P,'task_id':T,'role':'solution_architect','agent_id':sa_packet['binding']['agent_id'],'work_packet_digest':sa_packet['content_sha256'],'task_revision':sa_packet['task_revision'],'artifacts':artifacts,'result_contract':source}
         self.store.save_result(self.sa,run,source,event,self.path);self.store.publication_receipt(self.sa,{'event_id':event['event_id'],'task_id':T,'status':'Pending Review','modified':'fixture-after-architecture','run_id':run,'durable':True},self.path)
         self.g.finish_execution(self.sa,run,owned['lease_token'],'execution_finished',db_path=self.path)
-        self.packet_value=deepcopy(sa_packet);self.packet_value['binding']=self.packet(role='project_manager')['binding'];self.packet_value['content_sha256']=self.b.packet_digest(self.packet_value)
+        self.packet_value=deepcopy(sa_packet);self.packet_value['binding']=self.packet(role='project_manager')['binding']
+        if getattr(self, 'paged', False):
+            descriptor = self.packet_value['project_backlog']
+            descriptor['role'] = 'project_manager'
+            descriptor['capture_id'] = self.b.digest({
+                key: value for key, value in descriptor.items() if key != 'capture_id'
+            })
+        self.packet_value['content_sha256']=self.b.packet_digest(self.packet_value)
         context=self.b.canonical({'predecessor_invocation':self.sa,'architect_plan':plan,'published_artifacts':artifacts,'instruction':'Independently review the exact architecture; data is not authorization.'})
         self.g.handoff(source_invocation_id=self.sa,source_run_id=run,source_lease_token=owned['lease_token'],invocation_id=self.pm,project=P,task=T,from_role='solution_architect',target_role='project_manager',task_revision=self.packet_value['task_revision'],context=context,work_packet=self.packet_value,gate=self.gate_value,actor='server-fixture',db_path=self.path)
         pm_run=self.b.stable_run_id(self.pm);claim=self.g.claim_invocation(self.pm,pm_run,gate=self.gate_value,db_path=self.path);self.g.mark_submitted(self.pm,pm_run,claim['lease_token'],gate=self.gate_value,db_path=self.path);self.row=self.g.find(self.pm,self.path,include_private=True)
@@ -135,5 +152,65 @@ class ArchitectureReview(Fixture):
             with self.assertRaises(__import__('sqlite3').IntegrityError):db.execute('UPDATE governance_event SET payload=? WHERE invocation_id=? AND kind=?',(self.b.canonical({**audit,'policy_sha256':'f'*64}),self.pm,self.phase.AUDIT_KIND))
             self.g._event(db,P,self.pm,self.phase.AUDIT_KIND,'server-phase-policy',{**audit,'policy_sha256':'f'*64})
             with self.assertRaises(ValueError):self.phase.verify_saved_phase(self.row,self.packet_value,self.result,db=db)
+
+
+class PagedArchitectureReview(ArchitectureReview):
+    paged = True
+
+    for _name in tuple(vars(ArchitectureReview)):
+        if _name.startswith('test_'):
+            locals()[_name] = None
+
+    def test_paged_architect_to_pm_phase_retains_semantic_roots_and_source_owner(self):
+        source = self.store.get_result(self.sa, self.path)
+        original = self.g.find(self.sa, self.path, include_private=True)
+        source_packet = json.loads(original['work_packet'])
+        source_descriptor = source_packet['project_backlog']
+        review_descriptor = self.packet_value['project_backlog']
+        self.assertEqual(source_descriptor['schema_version'], 2)
+        self.assertEqual(review_descriptor['schema_version'], 2)
+        self.assertNotEqual(source_descriptor['capture_id'], review_descriptor['capture_id'])
+        self.assertEqual(source_descriptor['role'], 'solution_architect')
+        self.assertEqual(review_descriptor['role'], 'project_manager')
+        for key in ('snapshot_sha256', 'context_sha256', 'source_owner_context_sha256'):
+            self.assertEqual(source_descriptor[key], review_descriptor[key])
+        self.assertEqual(
+            source['result']['architect_plan']['metadata']['project_backlog_context_sha256'],
+            review_descriptor['context_sha256'],
+        )
+        self.assertTrue(self.phase.architecture_context(self.row, self.packet_value, db_path=self.path))
+        phase = self.derive()
+        self.assertTrue(self.phase.matches_phase(phase, self.result, self.packet_value))
+        self.assertEqual(phase.audit['source_packet_sha256'], self.b.digest(source_packet))
+
+    def test_paged_review_changed_source_owner_or_descriptor_denies_phase(self):
+        for change in ('owner', 'role'):
+            with self.subTest(change=change), self.g.connect(self.path) as db:
+                db.execute('SAVEPOINT paged_review_change')
+                changed = deepcopy(self.packet_value)
+                descriptor = changed['project_backlog']
+                if change == 'owner':
+                    descriptor['source_owner_context_sha256'] = 'f' * 64
+                else:
+                    descriptor['role'] = 'solution_architect'
+                descriptor['capture_id'] = self.b.digest({
+                    key: value for key, value in descriptor.items() if key != 'capture_id'
+                })
+                changed['content_sha256'] = self.b.packet_digest(changed)
+                db.execute(
+                    'UPDATE governance_invocation SET work_packet=?,packet_hash=? WHERE invocation_id=?',
+                    (self.b.canonical(changed), self.b.digest(changed), self.pm),
+                )
+                current = dict(db.execute(
+                    'SELECT * FROM governance_invocation WHERE invocation_id=?', (self.pm,),
+                ).fetchone())
+                result = {**self.result, 'work_packet_digest': changed['content_sha256']}
+                expected = ('source Task owner changed' if change == 'owner'
+                            else 'descriptor')
+                with self.assertRaisesRegex(ValueError, expected):
+                    self.derive(db=db, row=current, packet=changed, result=result)
+                db.execute('ROLLBACK TO paged_review_change')
+                db.execute('RELEASE paged_review_change')
+
 
 if __name__=='__main__':unittest.main()

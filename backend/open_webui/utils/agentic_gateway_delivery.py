@@ -1738,7 +1738,11 @@ def authorize_delivery_recovery(db,row,packet,owner,config, *, control):
     proof,proof_sha=authorization;source=owner['row'];frozen=owner['frozen']
     from open_webui.utils.agentic_delivery_continuation import scope_equal, published
     from open_webui.utils.agentic_delivery_control import control_proof, current_control
-    scope_equal(json.loads(row['work_packet']), packet)
+    original_packet = json.loads(row['work_packet'])
+    if any((value.get('project_backlog') or {}).get('schema_version') == 2
+           for value in (original_packet, packet)):
+        raise ValueError('Delivery recovery requires the retained original full Project backlog')
+    scope_equal(original_packet, packet)
     published(db, row)
     saved=db.execute('SELECT * FROM governance_result WHERE invocation_id=?',(row['invocation_id'],)).fetchone()
     result=json.loads(saved['result_json']) if saved else {};event=json.loads(saved['event_json']) if saved else {};receipt=json.loads(saved['receipt_json'] or '{}') if saved else {}

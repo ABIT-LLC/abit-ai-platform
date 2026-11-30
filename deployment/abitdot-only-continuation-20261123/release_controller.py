@@ -31,6 +31,7 @@ REQUIRED_RECEIPTS = {
     "mcp_action": {"accepted"},
     "namespace_canary": {"passed"},
     "erp_dependencies": {"verified"},
+    "erp_channel_client": {"verified"},
     "qa": {"accepted"},
     "release_approval": {"approved"},
 }
@@ -41,6 +42,16 @@ POST_RELEASE_RECEIPTS = {
 ALL_RECEIPTS = {**REQUIRED_RECEIPTS, **POST_RELEASE_RECEIPTS}
 CORE_SERVICE = "abit-ai.service"
 PROTECTED_SERVICES = ("aibit-linux-relay-watchdog.service", "abit-ai-erp-review-qa.service")
+CHANNEL_CLIENT_SOURCE = "deployment/linux/abit-ai/agentic-gateway/erp_channel_client.py"
+
+# IT must pin the operator-owned trust location and every role key fingerprint
+# in reviewed source. A caller-selected directory or environment variable is
+# not a release trust anchor. Values remain unset until the operator route is
+# approved for this exact release.
+APPROVED_TRUST_DIR: Path | None = None
+APPROVED_TRUST_OWNER_UID = 0
+APPROVED_RECEIPT_KEY_SHA256: dict[str, str] = {}
+APPROVED_CORE_ACTIVATION = None
 
 
 class ReleaseBlocked(RuntimeError):
@@ -150,6 +161,7 @@ def load_manifest(path: Path, expected_sha256: str) -> tuple[dict, str]:
     site_id = manifest.get("native_erp_site_id")
     if not isinstance(site_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{3,200}", site_id):
         raise ReleaseBlocked("exact ERPNext site ID is missing from release manifest")
+    verify_erp_channel_client_manifest(manifest)
     architecture = manifest.get("execution_architecture") or {}
     if architecture.get("AI_executor") != "ABiTdot only" or architecture.get("fallback_cli") is not None:
         raise ReleaseBlocked("manifest does not describe the approved Dot-only execution architecture")
@@ -157,9 +169,117 @@ def load_manifest(path: Path, expected_sha256: str) -> tuple[dict, str]:
 
 
 def _trusted_key(trust_dir: Path, kind: str) -> Path:
-    if not trust_dir.is_dir() or trust_dir.is_symlink():
-        raise ReleaseBlocked("approved per-role release trust directory is missing")
-    return trust_dir / (kind + ".pem")
+    pinned = APPROVED_TRUST_DIR
+    fingerprints = APPROVED_RECEIPT_KEY_SHA256
+    if (not isinstance(pinned, Path) or not pinned.is_absolute()
+            or not isinstance(fingerprints, dict)
+            or set(fingerprints) != set(ALL_RECEIPTS)
+            or any(not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value)
+                   for value in fingerprints.values())):
+        raise ReleaseBlocked("operator-protected release trust anchor is not pinned in reviewed source")
+    if trust_dir != pinned or kind not in ALL_RECEIPTS:
+        raise ReleaseBlocked("caller-selected release trust directory or receipt role is not approved")
+    try:
+        if pinned.resolve(strict=True) != pinned:
+            raise ReleaseBlocked("release trust directory has a symlink component")
+        directory = pinned.lstat()
+        key = pinned / (kind + ".pem")
+        info = key.lstat()
+        if (not stat.S_ISDIR(directory.st_mode)
+                or directory.st_uid != APPROVED_TRUST_OWNER_UID
+                or directory.st_mode & 0o022
+                or not stat.S_ISREG(info.st_mode)
+                or info.st_uid != APPROVED_TRUST_OWNER_UID
+                or info.st_mode & 0o022):
+            raise ReleaseBlocked("release trust directory or role key is not operator-protected")
+        if sha256_bytes(_read_regular(key, 8192)) != fingerprints[kind]:
+            raise ReleaseBlocked("release receipt role key differs from its pinned fingerprint")
+        return key
+    except ReleaseBlocked:
+        raise
+    except (OSError, RuntimeError) as error:
+        raise ReleaseBlocked("approved release trust directory or role key is unavailable") from error
+
+
+def operator_binding(receipt: dict) -> tuple[str, int]:
+    """Reject untyped owner/epoch data before any Core maintenance intent."""
+    owner, epoch = receipt.get("owner_id"), receipt.get("maintenance_epoch")
+    if (not isinstance(owner, str)
+            or not re.fullmatch(r"[A-Za-z0-9_.@:-]{1,160}", owner)
+            or type(epoch) is not int or not 0 < epoch < 2**63
+            or receipt.get("original_request_replayed") is not False):
+        raise ValueError("operator recovery must bind an exact owner/epoch and prohibit original-request replay")
+    return owner, epoch
+
+
+def _remote_absolute_path(value) -> bool:
+    return (isinstance(value, str) and 2 <= len(value) <= 512
+            and value.startswith("/") and "\\" not in value and "\x00" not in value
+            and str(PurePosixPath(value)) == value
+            and all(part not in ("", ".", "..") for part in value[1:].split("/")))
+
+
+def verify_erp_channel_client_manifest(manifest: dict) -> dict:
+    """Pin the separate native-channel artifact and its approved remote route."""
+    client = manifest.get("erp_channel_client")
+    required = {"source_sha256", "remote_host_id", "remote_unit", "remote_path",
+                "remote_owner_uid", "remote_owner_gid", "preimage_sha256",
+                "rollback_artifact_path", "rollback_artifact_sha256"}
+    if not isinstance(client, dict) or set(client) != required:
+        raise ReleaseBlocked("exact remote ERP channel client plan is missing")
+    hashes = ("source_sha256", "preimage_sha256", "rollback_artifact_sha256")
+    if (any(not isinstance(client[key], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", client[key]) for key in hashes)
+            or not isinstance(client["remote_host_id"], str)
+            or not re.fullmatch(r"[A-Za-z0-9._:-]{3,160}", client["remote_host_id"])
+            or not isinstance(client["remote_unit"], str)
+            or not re.fullmatch(r"[A-Za-z0-9_.@-]{3,160}\.service", client["remote_unit"])
+            or not _remote_absolute_path(client["remote_path"])
+            or not _remote_absolute_path(client["rollback_artifact_path"])
+            or client["remote_path"] == client["rollback_artifact_path"]
+            or client["rollback_artifact_sha256"] != client["preimage_sha256"]
+            or type(client["remote_owner_uid"]) is not int
+            or type(client["remote_owner_gid"]) is not int
+            or not 0 <= client["remote_owner_uid"] < 2**31
+            or not 0 <= client["remote_owner_gid"] < 2**31):
+        raise ReleaseBlocked("exact remote ERP channel client plan is invalid")
+    return client
+
+
+def verify_erp_channel_client_source(manifest: dict, source_root: Path) -> None:
+    """The separately deployed client must come from this clean platform commit."""
+    client = verify_erp_channel_client_manifest(manifest)
+    source = source_root.resolve(strict=True)
+    repo = source.parents[1]
+    staged = _safe_release_path(repo, CHANNEL_CLIENT_SOURCE)
+    if not staged.is_file() or sha256_file(staged) != client["source_sha256"]:
+        raise ReleaseBlocked("staged ERP channel client differs from the exact manifest")
+
+
+def verify_erp_channel_client_readback(receipt: dict, manifest: dict) -> None:
+    """Accept only an independently signed confirmed remote install and rollback."""
+    client = verify_erp_channel_client_manifest(manifest)
+    expected = {"site_id": manifest["native_erp_site_id"],
+                "host_id": client["remote_host_id"],
+                "unit": client["remote_unit"],
+                "path": client["remote_path"],
+                "owner_uid": client["remote_owner_uid"],
+                "owner_gid": client["remote_owner_gid"],
+                "preimage_sha256": client["preimage_sha256"],
+                "deployed_sha256": client["source_sha256"],
+                "rollback_artifact_path": client["rollback_artifact_path"],
+                "rollback_artifact_sha256": client["rollback_artifact_sha256"]}
+    if (not isinstance(receipt, dict)
+            or any(receipt.get(key) != value for key, value in expected.items())
+            or receipt.get("deployment_readback_verified") is not True
+            or receipt.get("rollback_readback_verified") is not True
+            or receipt.get("channel_connected") is not True
+            or receipt.get("v2_rpc_parity_verified") is not True
+            or type(receipt.get("uncertain_actions")) is not int
+            or receipt["uncertain_actions"] != 0
+            or type(receipt.get("owner_uid")) is not int
+            or type(receipt.get("owner_gid")) is not int):
+        raise ValueError("remote ERP channel client install/readback/rollback is incomplete or changed")
 
 
 def verify_erp_dependency_readback(receipt: dict, manifest: dict) -> None:
@@ -203,6 +323,7 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
         manifest, digest = load_manifest(manifest_path, expected_sha256)
         commit = verify_source_identity(manifest, source_root)
         ManifestFileApplier(manifest, source_root, manifest_path.parent).validate_plan()
+        verify_erp_channel_client_source(manifest, source_root)
     except Exception as error:
         return {"ready": False, "manifest_sha256": None, "blockers": [str(error)]}
     receipts = {}
@@ -214,8 +335,7 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
             if receipt.get("release_id") != manifest["release_id"]:
                 raise ValueError(f"{kind}: receipt is not bound to this exact release ID")
             if kind == "operator_recovery":
-                if not receipt.get("owner_id") or not receipt.get("maintenance_epoch") or receipt.get("original_request_replayed") is not False:
-                    raise ValueError("operator recovery must bind an owner/epoch and explicitly prohibit original-request replay")
+                operator_binding(receipt)
             elif kind == "backup":
                 required = {"webui_db", "webui_db_wal", "webui_db_shm", "uploads", "vector_db", "configuration", "code_preimages"}
                 artifacts = receipt.get("artifacts") or {}
@@ -241,6 +361,8 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
                     raise ValueError("both approved delegated namespace isolation canaries must pass")
             elif kind == "erp_dependencies":
                 verify_erp_dependency_readback(receipt, manifest)
+            elif kind == "erp_channel_client":
+                verify_erp_channel_client_readback(receipt, manifest)
             elif kind == "qa":
                 if receipt.get("decision") != "ACCEPTED" or not re.fullmatch(r"[0-9a-f]{64}", str(receipt.get("artifact_sha256", ""))):
                     raise ValueError("independent QA must accept the exact artifact")
@@ -256,13 +378,16 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
         receipts["dot_scope"][key] != receipts["mcp_action"][key] for key in ("job_id", "invocation_id")
     ):
         blockers.append("Dot scope and MCP action do not bind the same original job")
-    independent = ("operator_recovery", "independent_review", "azure_ci", "erp_dependencies", "qa", "release_approval")
+    independent = ("operator_recovery", "independent_review", "azure_ci", "erp_dependencies",
+                   "erp_channel_client", "qa", "release_approval")
     try:
         fingerprints = [sha256_file(_trusted_key(public_key_path, kind)) for kind in independent]
         if len(set(fingerprints)) != len(fingerprints):
             blockers.append("operator, review, CI, ERP dependencies, QA and approval must use distinct trusted signing keys")
     except Exception as error:
         blockers.append(str(error))
+    if APPROVED_CORE_ACTIVATION is None:
+        blockers.append("approved authenticated Core-only activation adapter is unavailable")
     if check_services:
         for service in (CORE_SERVICE,) + PROTECTED_SERVICES:
             result = subprocess.run(["systemctl", "is-active", service], capture_output=True, text=True)
@@ -286,7 +411,8 @@ def verify_acceptance(manifest_path: Path, expected_sha256: str, receipts_dir: P
             raise ReleaseBlocked(kind + " acceptance is not bound to this deployment")
         receipts[kind] = receipt
     erp = receipts["erp_readback"]
-    if (not erp.get("task_id") or erp.get("readback_verified") is not True
+    if (erp.get("erp_channel_client_sha256") != verify_erp_channel_client_manifest(manifest)["source_sha256"]
+            or not erp.get("task_id") or erp.get("readback_verified") is not True
             or erp.get("result_count") != 1 or erp.get("duplicate_count") != 0
             or not erp.get("original_run_id")):
         raise ReleaseBlocked("ERP canary requires one read-back result and zero duplicate work")
@@ -609,6 +735,8 @@ def apply_release(manifest_path: Path, expected_sha256: str, receipts_dir: Path,
     The journal and maintenance admission remain held after any ambiguous step.
     Explicit, independently reviewed operator reconciliation owns rollback.
     """
+    if APPROVED_CORE_ACTIVATION is None or actions is not APPROVED_CORE_ACTIVATION:
+        raise ReleaseBlocked("approved authenticated Core-only activation adapter is unavailable")
     result = preflight(manifest_path, expected_sha256, receipts_dir, public_key_path,
                        source_root, check_services=check_services)
     if not result["ready"]:
@@ -618,7 +746,9 @@ def apply_release(manifest_path: Path, expected_sha256: str, receipts_dir: Path,
                                      _trusted_key(public_key_path, "operator_recovery"),
                                      kind="operator_recovery", manifest_sha256=digest,
                                      commit=result["commit"])
-    owner, epoch = operator["owner_id"], operator["maintenance_epoch"]
+    if operator.get("release_id") != manifest["release_id"]:
+        raise ReleaseBlocked("operator recovery changed release ID after preflight")
+    owner, epoch = operator_binding(operator)
     applier = ManifestFileApplier(manifest, source_root, manifest_path.parent)
     applier.validate_plan()  # Check the entire operation set before maintenance or service stop.
     journal = ReleaseJournal(receipts_dir / (manifest["release_id"] + ".journal.jsonl"),

@@ -122,6 +122,26 @@ class ProjectLane(unittest.TestCase):
         self.assertIsNone(self.claim())
         self.assertIsNotNone(self.claim('invocation-00000002'))
 
+    def test_paged_queue_uses_stable_enqueue_order_when_inline_priority_is_unavailable(self):
+        first = self.packet()
+        first['project_backlog'] = {
+            'tasks': [{'task_id': T, 'priority': 'Low', 'due_date': ''}]}
+        self.enqueue(work_packet=first)
+        urgent = self.packet(task=SECOND)
+        urgent['project_backlog'] = {
+            'tasks': [{'task_id': SECOND, 'priority': 'Urgent', 'due_date': '2026-11-18'}]}
+        self.enqueue('invocation-00000002', task=SECOND, work_packet=urgent)
+        with g.connect(self.db) as db:
+            self.assertEqual([r['invocation_id'] for r in self.q._queued(db, P)],
+                             ['invocation-00000002', 'invocation-00000001'])
+            # This test isolates queue ordering. The v2 packet contract is
+            # validated separately before enqueue in the paged-backlog suite.
+            first['project_backlog'] = {'schema_version': 2, 'mode': 'paged'}
+            db.execute('UPDATE governance_invocation SET work_packet=? WHERE invocation_id=?',
+                       (json.dumps(first), 'invocation-00000001'))
+            self.assertEqual([r['invocation_id'] for r in self.q._queued(db, P)],
+                             ['invocation-00000001', 'invocation-00000002'])
+
     def publish_blocker(self, row, *, phase='published', status='Blocked'):
         result = {'invocation_id': row['invocation_id'], 'outcome': 'blocked'}
         event = {'invocation_id': row['invocation_id'], 'project_id': P,
@@ -259,6 +279,26 @@ class NativePickup(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(ValueError, 'dependency|parent'):
                     await self.pickup()
                 self.assertEqual(self.calls, [])
+
+    async def test_full_native_graph_501_and_1001_tasks_pick_up_without_recursion(self):
+        for count in (501, 1001):
+            with self.subTest(count=count):
+                self.rows = [
+                    self.row(f'TASK-{i:04d}',
+                             dependencies=[f'TASK-{i-1:04d}'] if i else [])
+                    for i in range(count)]
+                self.assertEqual(len(self.q.validate_graph(self.rows)), count)
+                self.assertEqual((await self.pickup())['task_id'], 'TASK-0000')
+                self.assertEqual(self.calls[-1][2]['json']['task_id'], 'TASK-0000')
+                # A back edge at depth 1001 must fail before another native
+                # pickup request, not hit Python's recursion limit.
+                self.rows[0]['dependencies'] = [f'TASK-{count-1:04d}']
+                before = len(self.calls)
+                with self.assertRaisesRegex(ValueError, 'cycle'):
+                    await self.pickup()
+                self.assertEqual(len(self.calls), before)
+        with self.assertRaisesRegex(ValueError, '5000 Tasks'):
+            self.q.validate_graph([self.row(f'TASK-{i:04d}') for i in range(5001)])
 
     async def test_due_date_orders_equal_priority_ready_tasks(self):
         self.rows = [self.row('TASK-later', due_date='2026-11-20'),

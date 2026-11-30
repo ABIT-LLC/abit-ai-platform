@@ -285,6 +285,11 @@ class ERP:
 
     async def request(self, method, path, params=None, headers=None):
         assert method=='GET'
+        if path.endswith('get_project_backlog_capture_v2'):
+            return {'message': {
+                'schema_version': 2, 'mode': 'inline',
+                'project_id': params['project_id'], 'total_count': len(self.backlog_rows),
+            }}
         if path.endswith('get_project_backlog'):
             snapshot=backlog(params['project_id'],self.backlog_rows)
             if params.get('expected_snapshot_sha256') and params['expected_snapshot_sha256']!=snapshot['snapshot_sha256']:raise ValueError('Capture changed')

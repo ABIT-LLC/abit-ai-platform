@@ -165,14 +165,33 @@ def _source(db, current, packet):
               'abit_agent_id': source['agent_id'],
               'erp_ai_user': source_packet['binding'].get('erp_user')},
           'Architecture review must retain the exact SRS and architect binding')
-    for source_backlog in (source_packet.get('project_backlog'), packet.get('project_backlog')):
-        _need(isinstance(source_backlog, dict) and source_backlog.get('complete') is True
-              and source_backlog.get('project_id') == current['erp_project']
-              and re.fullmatch('[a-f0-9]{64}', source_backlog.get('context_sha256') or '')
-              and meta.get('project_backlog_context_sha256') == source_backlog['context_sha256'],
-              'Architecture review backlog semantic context changed')
+    source_backlog = source_packet.get('project_backlog')
+    review_backlog = packet.get('project_backlog')
+    paged = isinstance(source_backlog, dict) and source_backlog.get('schema_version') == 2
+    _need(paged == (isinstance(review_backlog, dict) and review_backlog.get('schema_version') == 2),
+          'Architecture review changed backlog transport mode')
+    if paged:
+        from open_webui.utils.agentic_bridge import validate_paged_backlog_descriptor
+        for value, owner in ((source_backlog, source_packet), (review_backlog, packet)):
+            validate_paged_backlog_descriptor(
+                value, owner['project_id'], owner['task_id'], owner['binding']['role'],
+                project_revision=owner['project_revision'], task_revision=owner['task_revision'],
+                execution_policy=owner['project_execution_policy'],
+            )
+        _need(source_backlog['source_owner_context_sha256']
+              == review_backlog['source_owner_context_sha256'],
+              'Architecture review source Task owner changed')
+    else:
+        for value in (source_backlog, review_backlog):
+            _need(isinstance(value, dict) and value.get('complete') is True
+                  and value.get('project_id') == current['erp_project']
+                  and re.fullmatch('[a-f0-9]{64}', value.get('context_sha256') or ''),
+                  'Architecture review backlog semantic context changed')
+    _need(meta.get('project_backlog_context_sha256') == source_backlog['context_sha256']
+          == review_backlog['context_sha256'],
+          'Architecture review backlog semantic context changed')
     _need(meta.get('project_backlog_snapshot_sha256')
-          == source_packet['project_backlog'].get('snapshot_sha256'),
+          == source_backlog.get('snapshot_sha256'),
           'Published architecture backlog snapshot changed')
     from open_webui.utils.agentic_contracts.validate_architect_plan import validate_plan
     _need(not validate_plan(plan), 'Architecture source plan is not schema-valid')

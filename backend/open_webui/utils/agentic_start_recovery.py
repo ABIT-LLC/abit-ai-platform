@@ -352,6 +352,9 @@ def _read_readiness_proof(row, entry):
 def _readiness_packet(original, fresh):
     """Rebuild and verify only actual status-save metadata; preserve every input."""
     from copy import deepcopy
+    if (original.get('project_backlog', {}).get('mode') == 'paged'
+            or fresh.get('project_backlog', {}).get('mode') == 'paged'):
+        raise ValueError('Paged backlog readiness amendment requires archived original pages')
     if not same_business_context(original, fresh, MANAGED):
         raise ValueError('Business context changed before readiness recovery')
     if (fresh.get('source_modified') == original.get('source_modified')
@@ -387,6 +390,8 @@ def _readiness_packet(original, fresh):
 
 def _frame_packet(original, frame):
     from copy import deepcopy
+    if original.get('project_backlog', {}).get('mode') == 'paged':
+        raise ValueError('Paged backlog readiness amendment requires archived original pages')
     fresh=deepcopy(original)
     for key in ('source_modified','packet_id','content_sha256'):fresh[key]=frame[key]
     fresh['project_backlog']['snapshot_sha256']=frame['backlog_snapshot_sha256']

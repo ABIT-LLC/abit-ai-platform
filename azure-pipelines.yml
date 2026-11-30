@@ -6,6 +6,12 @@ parameters:
   - name: expectedCommit
     type: string
     default: MUST_SET_AT_QUEUE
+  - name: expectedErpCommit
+    type: string
+    default: MUST_SET_AT_QUEUE
+  - name: expectedErp22Commit
+    type: string
+    default: MUST_SET_AT_QUEUE
 pool:
   name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
 variables:
@@ -84,7 +90,7 @@ jobs:
           temp = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-module-static'
           out.mkdir(parents=True, exist_ok=True)
           modules = sorted(t.stem for t in tests.glob('test_*.py'))
-          assert len(modules) == 101, f'unexpected backend module count: {len(modules)}'
+          assert len(modules) == 102, f'unexpected backend module count: {len(modules)}'
           results = []
           for module in modules:
               env = os.environ.copy()
@@ -131,10 +137,90 @@ jobs:
               'test_actual_test_namespace_denies_host_files_network_and_git_mutation',
           })
           PYCODE
-        displayName: Verify all 101 backend modules with isolated static fixtures
+        displayName: Verify all 102 backend modules with isolated static fixtures
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)
         timeoutInMinutes: 60
+      - bash: |
+          set -euo pipefail
+          expected="$EXPECTED_ERP_COMMIT"
+          [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || { echo "exact expectedErpCommit parameter required" >&2; exit 2; }
+          erp_root="$(Agent.TempDirectory)/orch21-erp-pr20"
+          gh repo clone ABiT-Consulting/AI_ERPNEXT "$erp_root" -- --branch fix/pm-autonomous-pickup-20261117 --single-branch --depth 1
+          cd "$erp_root"
+          test "$(git rev-parse HEAD)" = "$expected"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          "$ABIT_PYTHON" -m unittest discover -s tests -p 'test_*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erpnext-pr20.log"
+          "$ABIT_PYTHON" - <<'ERP_SUMMARY'
+          import json, os, pathlib, re, subprocess
+          log = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs' / 'erpnext-pr20.log'
+          data = log.read_text()
+          counts = re.findall(r'^Ran (\d+) tests? in ', data, re.M)
+          skips = re.findall(r'^(test_[A-Za-z0-9_]+) .* \.\.\. skipped ', data, re.M)
+          allowed = ['test_actual_frappe_decorator_and_dispatch_allow_only_get_before_authentication']
+          summary = {
+              'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'tests': int(counts[-1]) if counts else None,
+              'skipped': skips,
+              'passed': bool(re.search(r'^OK \(skipped=1\)$', data, re.M)),
+          }
+          assert summary['tests'] >= 466 and summary['passed'] and skips == allowed, summary
+          assert summary['commit'] == os.environ['EXPECTED_ERP_COMMIT']
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21' / 'erpnext-pr20-summary.json'
+          target.parent.mkdir(parents=True, exist_ok=True)
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          ERP_SUMMARY
+        displayName: Verify exact ERPNext PR20 source and full offline suite
+        env:
+          EXPECTED_ERP_COMMIT: ${{ parameters.expectedErpCommit }}
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 20
+      - bash: |
+          set -euo pipefail
+          expected="$EXPECTED_ERP22_COMMIT"
+          [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || { echo "exact expectedErp22Commit parameter required" >&2; exit 2; }
+          erp_root="$(Agent.TempDirectory)/orch21-erp-pr22"
+          gh repo clone ABiT-Consulting/AI_ERPNEXT "$erp_root" -- --branch fix/governance-runtime-truth-20261121 --single-branch --depth 1
+          cd "$erp_root"
+          test "$(git rev-parse HEAD)" = "$expected"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          AGOV_FRAPPE_DECORATOR_CONTAINER='' "$ABIT_PYTHON" -m unittest discover -s tests -p 'test_*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erpnext-pr22.log"
+          node --test tests/test_agentic_approval_plan_ui.cjs tests/test_task_progress.cjs tests/test_agentic_dashboard_ui.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erpnext-pr22-node.log"
+          "$ABIT_PYTHON" - <<'ERP22_SUMMARY'
+          import json, os, pathlib, re, subprocess
+          logs = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs'
+          data = (logs / 'erpnext-pr22.log').read_text()
+          node = (logs / 'erpnext-pr22-node.log').read_text()
+          counts = re.findall(r'^Ran (\d+) tests? in ', data, re.M)
+          skips = re.findall(r'^(test_[A-Za-z0-9_]+) .* \.\.\. skipped ', data, re.M)
+          allowed = ['test_actual_frappe_decorator_and_dispatch_allow_only_get_before_authentication']
+          node_counts = re.findall(r'^\S+ tests (\d+)$', node, re.M)
+          node_passes = re.findall(r'^\S+ pass (\d+)$', node, re.M)
+          node_fails = re.findall(r'^\S+ fail (\d+)$', node, re.M)
+          summary = {
+              'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'tests': int(counts[-1]) if counts else None,
+              'skipped': skips,
+              'passed': bool(re.search(r'^OK \(skipped=1\)$', data, re.M)),
+              'node_tests': int(node_counts[-1]) if node_counts else None,
+              'node_passed': int(node_passes[-1]) if node_passes else None,
+              'node_failed': int(node_fails[-1]) if node_fails else None,
+          }
+          assert summary['tests'] >= 484 and summary['passed'] and skips == allowed, summary
+          assert summary['node_tests'] == summary['node_passed'] == 3 and summary['node_failed'] == 0, summary
+          assert all(marker in node for marker in ('PASS 4 approval/UI cases', 'PASS 26 dashboard UI cases', '12 renderer cases PASS')), summary
+          assert summary['commit'] == os.environ['EXPECTED_ERP22_COMMIT']
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21' / 'erpnext-pr22-summary.json'
+          target.parent.mkdir(parents=True, exist_ok=True)
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          ERP22_SUMMARY
+        displayName: Verify exact ERPNext PR22 source and Python/Node suites
+        env:
+          EXPECTED_ERP22_COMMIT: ${{ parameters.expectedErp22Commit }}
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 20
       - bash: |
           set -euo pipefail
           npm run test:frontend -- --run 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend.log"

@@ -28,6 +28,72 @@ def packet_digest(packet):
     return digest({k: v for k, v in packet.items() if k != 'content_sha256'})
 
 
+PAGED_BACKLOG_KEYS = frozenset({
+    'schema_version', 'mode', 'project_id', 'task_id', 'role',
+    'project_revision', 'task_revision', 'project_execution_policy',
+    'total_count', 'page_size', 'page_count', 'snapshot_sha256',
+    'context_sha256', 'context_excluded_count',
+    'context_excluded_sha256', 'source_owner_context_sha256', 'capture_id',
+})
+PAGED_BACKLOG_ROLES = frozenset({
+    'solution_architect', 'project_manager', 'developer', 'qa',
+    'operations', 'it_manager',
+})
+_DESCRIPTOR_UNSPECIFIED = object()
+
+
+def validate_paged_backlog_descriptor(
+    value, project, task, role, *, project_revision=_DESCRIPTOR_UNSPECIFIED,
+    task_revision=_DESCRIPTOR_UNSPECIFIED,
+    execution_policy=_DESCRIPTOR_UNSPECIFIED,
+):
+    """Verify the native v2 capture identity before reading any page."""
+    if not isinstance(value, dict) or set(value) != PAGED_BACKLOG_KEYS:
+        raise ValueError('Paged Project backlog descriptor is incomplete')
+    count = value['total_count']
+    pages = value['page_count']
+    excluded = value['context_excluded_count']
+    if (
+        type(value['schema_version']) is not int or value['schema_version'] != 2
+        or value['mode'] != 'paged'
+        or value['project_id'] != project
+        or not isinstance(project, str) or not re.fullmatch(r'PROJ-[A-Za-z0-9-]+', project)
+        or value['task_id'] != task
+        or not isinstance(task, str)
+        or (task and not re.fullmatch(r'TASK-[A-Za-z0-9-]{1,60}', task))
+        or value['role'] != role or role not in PAGED_BACKLOG_ROLES
+        or (not task and role not in {'project_manager', 'solution_architect'})
+        or not isinstance(value['project_revision'], str)
+        or not value['project_revision'] or len(value['project_revision']) > 160
+        or not isinstance(value['task_revision'], str)
+        or not value['task_revision'] or len(value['task_revision']) > 160
+        or type(count) is not int or not 501 <= count <= 5000
+        or type(value['page_size']) is not int or value['page_size'] != 50
+        or type(pages) is not int or not (count + 49) // 50 <= pages <= min(count, 220)
+        or type(excluded) is not int or not 0 <= excluded <= count
+        or (
+            (not isinstance(value['source_owner_context_sha256'], str)
+             or not re.fullmatch(r'[a-f0-9]{64}', value['source_owner_context_sha256']))
+            if task else value['source_owner_context_sha256'] is not None
+        )
+        or _execution_policy({'project_execution_policy': value['project_execution_policy']}) is None
+        or any(not isinstance(value[key], str)
+               or not re.fullmatch(r'[a-f0-9]{64}', value[key])
+               for key in ('snapshot_sha256', 'context_sha256',
+                           'context_excluded_sha256', 'capture_id'))
+        or value['capture_id'] != digest({key: item for key, item in value.items()
+                                          if key != 'capture_id'})
+    ):
+        raise ValueError('Paged Project backlog descriptor differs from its native capture')
+    if (
+        project_revision is not _DESCRIPTOR_UNSPECIFIED and value['project_revision'] != project_revision
+        or task_revision is not _DESCRIPTOR_UNSPECIFIED and value['task_revision'] != task_revision
+        or execution_policy is not _DESCRIPTOR_UNSPECIFIED and value['project_execution_policy'] != execution_policy
+    ):
+        raise ValueError('Paged Project backlog descriptor changed its WorkPacket scope')
+    return value
+
+
 def _execution_policy(packet):
     policy = packet.get('project_execution_policy', {'max_concurrency': 1})
     if (not isinstance(policy, dict) or set(policy) != {'max_concurrency'}
@@ -91,6 +157,30 @@ def same_business_context(original, fresh, ignored=()):
             continue
         if key != 'project_backlog':
             if before != after:
+                return False
+            continue
+        if isinstance(before, dict) and before.get('schema_version') == 2:
+            if not isinstance(after, dict) or after.get('schema_version') != 2:
+                return False
+            try:
+                for selected, owner in ((before, original), (after, fresh)):
+                    validate_paged_backlog_descriptor(
+                        selected, owner['project_id'], owner['task_id'],
+                        owner['binding']['role'],
+                        project_revision=owner.get('project_revision'),
+                        task_revision=owner['task_revision'],
+                        execution_policy=owner.get('project_execution_policy'),
+                    )
+            except (KeyError, TypeError, ValueError):
+                return False
+            # The scoped source Task owner is committed by each native capture.
+            # Other Project Tasks may progress independently for executors.
+            if (before['source_owner_context_sha256'] != after['source_owner_context_sha256']
+                    or before['project_execution_policy'] != after['project_execution_policy']):
+                return False
+            if (original.get('binding', {}).get('role') in {'solution_architect', 'project_manager'}
+                    and not original.get('qa_review')
+                    and before['context_sha256'] != after['context_sha256']):
                 return False
             continue
         if (
@@ -179,6 +269,14 @@ def validate_packet_identity(packet, project, task, role, agent, revision=None):
         raise ValueError('ERP work packet lacks its verified shared role user')
     if packet.get('content_sha256') != packet_digest(packet):
         raise ValueError('ERP work packet fingerprint does not match')
+    backlog = packet.get('project_backlog')
+    if isinstance(backlog, dict) and backlog.get('schema_version') == 2:
+        validate_paged_backlog_descriptor(
+            backlog, project, task, role,
+            project_revision=packet.get('project_revision'),
+            task_revision=packet['task_revision'],
+            execution_policy=packet.get('project_execution_policy'),
+        )
     return packet
 
 

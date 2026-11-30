@@ -216,6 +216,11 @@ def ready_packet(source, packet, fresh, task, proof, receipt, db):
          'Human delivery recovery requires the current Open Task and original native ownership')
     need(stamp(str(task['modified'])) > stamp(receipt['modified']),
          'Human delivery recovery requires a later actual native readiness save')
+    old, new = packet.get('project_backlog'), fresh.get('project_backlog')
+    need(not any(isinstance(backlog, dict) and
+                 (backlog.get('schema_version') == 2 or backlog.get('mode') == 'paged')
+                 for backlog in (old, new)),
+         'Human delivery recovery cannot use paged Project backlog without the durable original full snapshot')
     continuation.scope_equal(packet, fresh)
     from open_webui.utils.agentic_contracts.validator import validate_work_packet
     bindings = {row['role']: {'agent_id': row['agent_id'], 'erp_user': row['erp_user']}
@@ -225,7 +230,6 @@ def ready_packet(source, packet, fresh, task, proof, receipt, db):
          and fresh.get('packet_id') == 'erp-packet-' + digest({
              key: value for key, value in fresh.items() if key not in {'packet_id', 'content_sha256'}})[:48],
          'Human delivery recovery requires the exact fresh registered native packet')
-    old, new = packet.get('project_backlog'), fresh.get('project_backlog')
     need(isinstance(old, dict) and isinstance(new, dict),
          'Human delivery recovery requires the complete original backlog')
     normalized = deepcopy(new)
@@ -637,7 +641,11 @@ def legacy_facts(db, context, operator, native, deployment, *, bound_call=None):
          and re.fullmatch(r'[a-f0-9]{64}', str(operator.get('commit_GET_proof_sha256', ''))),
          'Historical original commit or single-LF proof changed')
     packet = context['packet']
-    own = [value for value in (packet.get('project_backlog') or {}).get('tasks', [])
+    backlog = packet.get('project_backlog')
+    need(isinstance(backlog, dict) and backlog.get('complete') is True
+         and isinstance(backlog.get('tasks'), list),
+         'Historical successor requires its original complete inline Project backlog')
+    own = [value for value in backlog['tasks']
            if value.get('task_id') == child['erp_task']]
     need(len(own) == 1 and own[0].get('status') == 'Open'
          and own[0].get('source_modified') == packet.get('source_modified')

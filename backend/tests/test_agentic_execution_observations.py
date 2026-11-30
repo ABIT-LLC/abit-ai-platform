@@ -24,6 +24,44 @@ class Observations(unittest.IsolatedAsyncioTestCase):
         self.o = importlib.import_module('open_webui.utils.agentic_execution_observations')
         self.b = importlib.import_module('open_webui.utils.agentic_bridge')
         packet = self.packet()
+        if getattr(self, 'paged', False):
+            from test_agentic_planning import task_row
+            rows = [task_row(T)] + [
+                task_row('TASK-observation-' + str(index).zfill(4))
+                for index in range(500)
+            ]
+            rows.sort(key=lambda item: item['task_id'])
+            source = next(item for item in rows if item['task_id'] == T)
+            source['task_revision'] = packet['task_revision']
+            policy = {'max_concurrency': 1}
+            packet.update(
+                project_id=P, task_id=T, project_revision='project-rev-1',
+                project_execution_policy=policy, binding={'role': 'developer'},
+                source_modified='modified-started',
+            )
+            descriptor = {
+                'schema_version': 2, 'mode': 'paged',
+                'project_id': P, 'task_id': T, 'role': 'developer',
+                'project_revision': packet['project_revision'],
+                'task_revision': packet['task_revision'],
+                'project_execution_policy': policy, 'total_count': len(rows),
+                'page_size': 50, 'page_count': 11,
+                'snapshot_sha256': self.b.digest({
+                    'project_id': P, 'project_execution_policy': policy, 'tasks': rows,
+                }),
+                'context_sha256': self.b.digest({
+                    'project_id': P, 'tasks': [
+                        {key: item[key] for key in
+                         ('task_id', 'task_revision', 'owner_context_sha256')}
+                        for item in rows
+                    ],
+                }),
+                'context_excluded_count': 0,
+                'context_excluded_sha256': self.b.digest([]),
+                'source_owner_context_sha256': source['owner_context_sha256'],
+            }
+            descriptor['capture_id'] = self.b.digest(descriptor)
+            packet['project_backlog'] = descriptor
         packet['content_sha256'] = self.b.packet_digest(packet)
         self.enqueue(work_packet=packet)
         self.row = g.claim_invocation('invocation-00000001', 'original-run', gate=GATE, db_path=self.db)
@@ -201,6 +239,76 @@ class Observations(unittest.IsolatedAsyncioTestCase):
         with g.connect(self.db) as db:
             self.assertEqual({row[0] for row in db.execute("SELECT event_id FROM governance_execution_observation WHERE phase='pending'")},
                              {bad_json, wrong_project})
+
+
+class PagedObservationOwnership(Observations):
+    paged = True
+
+    for _name in tuple(vars(Observations)):
+        if _name.startswith('test_'):
+            locals()[_name] = None
+
+    async def test_published_observation_accepts_same_owner_paged_capture_change(self):
+        self.finish()
+        delivered = await self.o.deliver_pending(self.bridge, db_path=self.db)
+        self.assertEqual(len(delivered), 1)
+        row = g.find(self.row['invocation_id'], self.db, include_private=True)
+        original = json.loads(row['work_packet'])
+        fresh = deepcopy(original)
+        descriptor = fresh['project_backlog']
+        self.b.validate_paged_backlog_descriptor(
+            descriptor, P, T, 'developer',
+            project_revision=original['project_revision'],
+            task_revision=original['task_revision'],
+            execution_policy=original['project_execution_policy'],
+        )
+        self.assertEqual(descriptor['total_count'], 501)
+        self.assertEqual(descriptor['source_owner_context_sha256'],
+                         original['project_backlog']['source_owner_context_sha256'])
+        # A new complete capture may have changed due to an unrelated Task;
+        # the original Task owner remains pinned in the native descriptor.
+        descriptor['snapshot_sha256'] = 'c' * 64
+        descriptor['context_sha256'] = 'd' * 64
+        descriptor['capture_id'] = self.b.digest({
+            key: value for key, value in descriptor.items() if key != 'capture_id'
+        })
+        fresh['source_modified'] = 'modified-observation'
+        fresh['content_sha256'] = self.b.packet_digest(fresh)
+        self.assertEqual(
+            self.o.acknowledged_modified(
+                row, 'modified-started', 'modified-observation',
+                self.db, fresh_packet=fresh,
+            ),
+            'modified-observation',
+        )
+        changed = deepcopy(fresh)
+        changed_descriptor = changed['project_backlog']
+        changed_descriptor['source_owner_context_sha256'] = 'f' * 64
+        changed_descriptor['capture_id'] = self.b.digest({
+            key: value for key, value in changed_descriptor.items() if key != 'capture_id'
+        })
+        changed['content_sha256'] = self.b.packet_digest(changed)
+        with self.assertRaisesRegex(ValueError, 'ownership changed'):
+            self.o.acknowledged_modified(
+                row, 'modified-started', 'modified-observation',
+                self.db, fresh_packet=changed,
+            )
+        self.assertEqual(len(self.calls), 1)
+
+    async def test_invalid_fresh_paged_descriptor_cannot_use_observation_chain(self):
+        self.finish()
+        self.assertEqual(len(await self.o.deliver_pending(self.bridge, db_path=self.db)), 1)
+        row = g.find(self.row['invocation_id'], self.db, include_private=True)
+        original = json.loads(row['work_packet'])
+        fresh = deepcopy(original)
+        fresh['project_backlog']['capture_id'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'ownership changed'):
+            self.o.acknowledged_modified(
+                row, 'modified-started', 'modified-observation',
+                self.db, fresh_packet=fresh,
+            )
+
+
 
 
 class PolicyCompatibility(unittest.TestCase):

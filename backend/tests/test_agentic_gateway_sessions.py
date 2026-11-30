@@ -64,7 +64,8 @@ class Gateway(Fixture):
         self.registry = {'read.fixture': self.m.Operation('inspect_infrastructure', frozenset({'developer'}), handler)}
 
     def scope(self, row):
-        packet = self.packet()
+        role = row['target_role']
+        packet = self.packet(row['erp_task'], role, row['erp_project'])
         run = self.bridge_module.stable_run_id(row['invocation_id'])
         key = self.primary.dot_primary_key('owner-fixture', row['agent_id'], run)
         return {
@@ -73,9 +74,9 @@ class Gateway(Fixture):
             'dot_id': 'dot-fixture',
             'project_id': P,
             'task_id': T,
-            'role': 'developer',
+            'role': role,
             'agent_id': row['agent_id'],
-            'erp_user': self.users['developer'],
+            'erp_user': self.users[role],
             'repository': packet['repository'],
             'environment': packet['environment'],
             'tool_scopes': sorted(packet['tool_scopes']),
@@ -90,8 +91,20 @@ class Gateway(Fixture):
             bridge=self.bridge, project_gate=self.gate, config=self.config, registry=self.registry, db_path=self.path
         )
 
-    async def admitted(self):
-        row = self.enqueue()
+    async def admitted(self, role='developer'):
+        if role == 'developer':
+            row = self.enqueue()
+        else:
+            packet = self.packet(T, role, P)
+            ident = 'invocation-fixture-0001'
+            self.g.enqueue(
+                invocation_id=ident, project=P, task=T,
+                from_role='erp', target_role=role,
+                task_revision=packet['task_revision'], context='Fixture scope',
+                work_packet=packet, gate=self.gate_value,
+                actor='server-fixture', db_path=self.path,
+            )
+            row = self.g.find(ident, self.path, include_private=True)
         scope = self.scope(row)
         first = await self.m.proof(scope, **self.kwargs())
         self.row = self.g.claim_invocation(
@@ -133,6 +146,94 @@ class Gateway(Fixture):
                 'calls': [tuple(row) for row in db.execute('SELECT * FROM governance_gateway_call')],
                 'audit': [tuple(row) for row in db.execute('SELECT * FROM governance_gateway_audit')],
             }
+
+    async def large_context_session(self):
+        packet = self.packet()
+        packet['tool_scopes'].append('read_project')
+        packet['srs']['content'] = 'Frozen exact large source. ' * 2200
+        packet['content_sha256'] = self.bridge_module.packet_digest(packet)
+        self.assertGreater(
+            len(self.bridge_module.canonical(packet).encode()) + len('Fixture scope'.encode()), 24_000
+        )
+        self.packet = lambda *args: deepcopy(packet)
+        registered = self.ops.registry('developer')
+        self.registry['context.read'] = registered['context.read']
+        self.registry['context.confirm'] = registered['context.confirm']
+
+        async def writer(args, **kwargs):
+            self.calls += 1
+            return {'written': True}
+
+        self.registry['write.fixture'] = self.m.Operation(
+            'inspect_infrastructure', frozenset({'developer'}), writer, False
+        )
+        await self.admitted()
+        read = {**self.body, 'call_id': 'large-read-001', 'operation': 'context.read'}
+        confirm = {**self.body, 'call_id': 'large-confirm-001', 'operation': 'context.confirm'}
+        write = {**self.body, 'call_id': 'large-write-001', 'operation': 'write.fixture'}
+        return read, confirm, write
+
+    async def paged_planning_session(self, *, large=True, page_count_override=None):
+        from test_agentic_paged_backlog_v2 import PagedBacklog, PagedERP
+
+        packet = self.packet(T, 'project_manager', P)
+        packet['tool_scopes'] = ['read_project']
+        packet['project_execution_policy'] = {'max_concurrency': 1}
+        if large:
+            packet['srs']['content'] = 'Frozen planning source. ' * 2200
+        rows = PagedBacklog.rows(self, 501)
+        next(item for item in rows if item['task_id'] == T)['task_revision'] = packet['task_revision']
+        descriptor = PagedBacklog.descriptor(
+            self, packet, rows, task=T, role='project_manager',
+        )
+        if page_count_override is not None:
+            descriptor['page_count'] = page_count_override
+            descriptor['capture_id'] = self.bridge_module.digest({
+                key: value for key, value in descriptor.items()
+                if key != 'capture_id'
+            })
+        packet['project_backlog'] = descriptor
+        packet['content_sha256'] = self.bridge_module.packet_digest(packet)
+        self.packet = lambda *args: deepcopy(packet)
+        paged = PagedERP(
+            packet, rows, descriptor,
+            PagedBacklog.descriptor(self, packet, rows, task='', role='project_manager'),
+            self.bridge_module.digest,
+        )
+        paged.secret = self.bridge.secret
+        original_request = self.bridge.request
+
+        async def request(method, path, **kwargs):
+            if path.endswith('get_project_backlog_page_v2'):
+                return await paged.request(method, path, **kwargs)
+            return await original_request(method, path, **kwargs)
+
+        self.bridge.request = request
+        operations = self.ops.registry('project_manager')
+        self.registry = {
+            name: operations[name]
+            for name in ('context.read', 'context.confirm', 'context.backlog_page')
+        }
+        await self.admitted(role='project_manager')
+        read = {**self.body, 'call_id': 'paged-full-read-001',
+                'operation': 'context.read', 'arguments': {}}
+        confirm = {**self.body, 'call_id': 'paged-confirm-001',
+                   'operation': 'context.confirm', 'arguments': {}}
+        page = {**self.body, 'call_id': 'paged-page-0000',
+                'operation': 'context.backlog_page',
+                'arguments': {'offset': 0, 'expected_capture_id': descriptor['capture_id']}}
+        return packet, descriptor, paged, read, confirm, page
+
+    @staticmethod
+    def confirmation_arguments(read_body, read_receipt):
+        result = read_receipt['result']
+        return {
+            'read_call_id': read_body['call_id'],
+            'read_nonce': result['read_nonce'],
+            'work_packet_digest': result['work_packet_digest'],
+            'work_packet_sha256': result['work_packet_sha256'],
+            'handoff_context_digest': result['handoff_context_digest'],
+        }
 
     async def test_invalid_artifact_arguments_leave_no_intent_binding_audit_or_artifact(self):
         writer = AsyncMock(wraps=self.ops.artifact_write)
@@ -358,6 +459,465 @@ class Gateway(Fixture):
         after = self.g.find(self.row['invocation_id'], self.path, include_private=True)
         for key in ('work_packet', 'packet_hash', 'automation_run_id', 'lease_fence', 'submitted_at'):
             self.assertEqual(after[key], before[key])
+
+    async def test_small_inline_packet_keeps_original_write_and_replay_without_confirmation(self):
+        packet = self.packet()
+        self.assertLessEqual(
+            len(json.dumps(packet, ensure_ascii=False).encode()) + len('Fixture scope'.encode()), 24_000
+        )
+
+        async def writer(args, **kwargs):
+            self.calls += 1
+            return {'written': True}
+
+        self.registry['write.fixture'] = self.m.Operation(
+            'inspect_infrastructure', frozenset({'developer'}), writer, False
+        )
+        await self.admitted()
+        body = {**self.body, 'operation': 'write.fixture'}
+        first = await self.m.call(body, **self.kwargs())
+        repeated = await self.m.call(body, **self.kwargs())
+        self.assertEqual(first['state'], 'completed')
+        self.assertTrue(repeated['replayed'])
+        self.assertEqual(repeated['result'], first['result'])
+        self.assertEqual(self.calls, 1)
+        with self.m.connect(self.path) as db:
+            operations = [row['operation'] for row in db.execute(
+                'SELECT operation FROM governance_gateway_call ORDER BY created_at'
+            )]
+        self.assertEqual(operations, ['write.fixture'])
+
+    async def test_large_reference_requires_completed_read_and_confirm_before_new_write(self):
+        read, confirm, write = await self.large_context_session()
+        before = self.gateway_state()
+        with self.assertRaises(ValueError):
+            await self.m.call(write, **self.kwargs())
+        self.assertEqual(self.gateway_state(), before)
+        self.assertEqual(self.calls, 0)
+
+        first = await self.m.call(read, **self.kwargs())
+        again = await self.m.call(read, **self.kwargs())
+        self.assertEqual(first['state'], 'completed')
+        self.assertTrue(again['replayed'])
+        self.assertEqual(again['result'], first['result'])
+        self.assertRegex(first['result']['read_nonce'], r'^[a-f0-9]{48}$')
+        self.assertEqual(first['result']['work_packet'], self.packet())
+        self.assertEqual(first['result']['work_packet_sha256'], self.row['packet_hash'])
+        self.assertEqual(first['result']['handoff_context'], 'Fixture scope')
+        self.assertEqual(first['result']['handoff_context_digest'],
+                         self.bridge_module.digest('Fixture scope'))
+
+        before = self.gateway_state()
+        with self.assertRaises(ValueError):
+            await self.m.call(write, **self.kwargs())
+        self.assertEqual(self.gateway_state(), before)
+        self.assertEqual(self.calls, 0)
+
+        confirm['arguments'] = self.confirmation_arguments(read, first)
+        accepted = await self.m.call(confirm, **self.kwargs())
+        repeated = await self.m.call(confirm, **self.kwargs())
+        self.assertEqual(accepted['state'], 'completed')
+        self.assertTrue(repeated['replayed'])
+        self.assertEqual(repeated['result'], accepted['result'])
+        first_write = await self.m.call(write, **self.kwargs())
+        repeated_write = await self.m.call(write, **self.kwargs())
+        self.assertEqual(first_write['state'], 'completed')
+        self.assertTrue(repeated_write['replayed'])
+        self.assertEqual(self.calls, 1)
+
+    async def test_large_reference_rejects_wrong_read_nonce_digests_and_owner_binding(self):
+        read, confirm, write = await self.large_context_session()
+        original = await self.m.call(read, **self.kwargs())
+        correct = self.confirmation_arguments(read, original)
+        def changed(value):
+            return ('0' if value[0] != '0' else '1') + value[1:]
+
+        changes = (
+            {'read_nonce': changed(correct['read_nonce'])},
+            {'work_packet_digest': changed(correct['work_packet_digest'])},
+            {'work_packet_sha256': changed(correct['work_packet_sha256'])},
+            {'handoff_context_digest': changed(correct['handoff_context_digest'])},
+            {'read_call_id': 'other-read-001'},
+        )
+        for index, change in enumerate(changes):
+            candidate = {**confirm, 'call_id': f'invalid-confirm-{index}',
+                         'arguments': {**correct, **change}}
+            before = self.gateway_state()
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                await self.m.call(candidate, **self.kwargs())
+            self.assertEqual(self.gateway_state(), before)
+        for index, change in enumerate((
+            {'connection_hash': 'f' * 64},
+            {'client_session_hash': 'f' * 64},
+        )):
+            candidate = {**confirm, 'call_id': f'wrong-owner-confirm-{index}',
+                         'arguments': correct, **change}
+            before = self.gateway_state()
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                await self.m.call(candidate, **self.kwargs())
+            self.assertEqual(self.gateway_state(), before)
+        with self.assertRaises(ValueError):
+            await self.m.call(write, **self.kwargs())
+        self.assertEqual(self.calls, 0)
+        confirm['arguments'] = correct
+        self.assertEqual((await self.m.call(confirm, **self.kwargs()))['state'], 'completed')
+        self.assertEqual((await self.m.call(write, **self.kwargs()))['state'], 'completed')
+        self.assertEqual(self.calls, 1)
+
+    async def test_large_reference_tampered_read_receipt_cannot_confirm_or_write(self):
+        read, confirm, write = await self.large_context_session()
+        original = await self.m.call(read, **self.kwargs())
+        confirm['arguments'] = self.confirmation_arguments(read, original)
+        with self.m.connect(self.path) as db:
+            saved = db.execute(
+                'SELECT result_json FROM governance_gateway_call WHERE session_id=? AND call_id=?',
+                (read['session_id'], read['call_id']),
+            ).fetchone()
+            tampered = json.loads(saved['result_json'])
+            tampered['work_packet']['objective'] = 'tampered after read'
+            db.execute(
+                'UPDATE governance_gateway_call SET result_json=? WHERE session_id=? AND call_id=?',
+                (self.bridge_module.canonical(tampered), read['session_id'], read['call_id']),
+            )
+            db.commit()
+        before = self.gateway_state()
+        with self.assertRaises(ValueError):
+            await self.m.call(confirm, **self.kwargs())
+        with self.assertRaises(ValueError):
+            await self.m.call(write, **self.kwargs())
+        self.assertEqual(self.gateway_state(), before)
+        self.assertEqual(self.calls, 0)
+
+    async def test_large_reference_tampered_confirm_receipt_cannot_authorize_write(self):
+        read, confirm, write = await self.large_context_session()
+        original = await self.m.call(read, **self.kwargs())
+        confirm['arguments'] = self.confirmation_arguments(read, original)
+        accepted = await self.m.call(confirm, **self.kwargs())
+        self.assertEqual(accepted['state'], 'completed')
+        with self.m.connect(self.path) as db:
+            saved = db.execute(
+                'SELECT result_json FROM governance_gateway_call WHERE session_id=? AND call_id=?',
+                (confirm['session_id'], confirm['call_id']),
+            ).fetchone()
+            tampered = json.loads(saved['result_json'])
+            tampered['work_packet_digest'] = '0' * 64
+            db.execute(
+                'UPDATE governance_gateway_call SET result_json=? WHERE session_id=? AND call_id=?',
+                (self.bridge_module.canonical(tampered), confirm['session_id'], confirm['call_id']),
+            )
+            db.commit()
+        before = self.gateway_state()
+        with self.assertRaises(ValueError):
+            await self.m.call(write, **self.kwargs())
+        self.assertEqual(self.gateway_state(), before)
+        self.assertEqual(self.calls, 0)
+
+    async def test_large_reference_uncertain_read_does_not_authorize_confirm_or_replay(self):
+        read, confirm, write = await self.large_context_session()
+        reader = AsyncMock(wraps=self.ops.context)
+        self.registry['context.read'] = replace(self.registry['context.read'], handler=reader)
+        # The read response was validated before intent; fail after the intent
+        # while generating its durable nonce, then preserve the uncertain call.
+        with patch.object(self.m.secrets, 'token_hex',
+                          side_effect=RuntimeError('lost nonce after intent')):
+            with self.assertRaises(RuntimeError):
+                await self.m.call(read, **self.kwargs())
+        replay = await self.m.call(read, **self.kwargs())
+        self.assertEqual(replay['state'], 'uncertain')
+        self.assertTrue(replay['replayed'])
+        self.assertIsNone(replay['result'])
+        self.assertEqual(reader.await_count, 1)
+        confirm['arguments'] = {
+            'read_call_id': read['call_id'],
+            'read_nonce': 'a' * 48,
+            'work_packet_digest': self.bridge_module.packet_digest(self.packet()),
+            'work_packet_sha256': self.row['packet_hash'],
+            'handoff_context_digest': self.bridge_module.digest('Fixture scope'),
+        }
+        before = self.gateway_state()
+        with self.assertRaises(ValueError):
+            await self.m.call(confirm, **self.kwargs())
+        with self.assertRaises(ValueError):
+            await self.m.call(write, **self.kwargs())
+        self.assertEqual(self.gateway_state(), before)
+        self.assertEqual(self.calls, 0)
+
+    async def test_large_multibyte_context_rejects_before_read_intent(self):
+        packet = self.packet()
+        packet['tool_scopes'].append('read_project')
+        packet['srs']['content'] = 'x' * 125_000
+        packet['content_sha256'] = self.bridge_module.packet_digest(packet)
+        self.assertLess(len(self.bridge_module.canonical(packet).encode()), 200_000)
+        handoff = '😀' * 50_000
+        self.assertEqual(len(handoff), 50_000)
+        self.assertGreater(len(handoff.encode()), 175_000)
+        self.packet = lambda *args: deepcopy(packet)
+
+        def enqueue_large_context():
+            ident = 'invocation-fixture-0001'
+            self.g.enqueue(
+                invocation_id=ident, project=P, task=T,
+                from_role='project_manager', target_role='developer',
+                task_revision=packet['task_revision'], context=handoff,
+                work_packet=packet, gate=self.gate_value,
+                actor='server-fixture', db_path=self.path,
+            )
+            return self.g.find(ident, self.path, include_private=True)
+
+        self.enqueue = enqueue_large_context
+        self.registry['context.read'] = self.ops.registry('developer')['context.read']
+        await self.admitted()
+        body = {**self.body, 'call_id': 'large-multibyte-read',
+                'operation': 'context.read'}
+        before = self.gateway_state()
+        with self.assertRaisesRegex(ValueError, 'bounded response limit'):
+            await self.m.call(body, **self.kwargs())
+        self.assertEqual(self.gateway_state(), before)
+        self.assertEqual(self.calls, 0)
+
+    async def test_large_context_preflight_bounds_entire_owner_edge_response(self):
+        packet = self.packet()
+        packet['tool_scopes'].append('read_project')
+        packet['srs']['content'] = 'x' * 30_000
+        packet['content_sha256'] = self.bridge_module.packet_digest(packet)
+        row = {
+            'context': '',
+            'packet_hash': self.m.ledger.work_packet_digest(packet),
+            'work_packet': self.bridge_module.canonical(packet),
+            'target_role': 'developer',
+            'invocation_id': 'invocation-envelope-001',
+            'automation_run_id': 'run-envelope-001',
+        }
+
+        def returned(context):
+            return {
+                'work_packet': packet,
+                'handoff_context': context,
+                'invocation_id': row['invocation_id'],
+                'run_id': row['automation_run_id'],
+                'work_packet_digest': self.bridge_module.packet_digest(packet),
+                'work_packet_sha256': row['packet_hash'],
+                'handoff_context_digest': self.bridge_module.digest(context),
+            }
+
+        nonce = {'read_nonce': '0' * 48}
+        pad = 300_001 - self.m._gateway_response_bytes(
+            {**returned(''), **nonce}, call_id='x' * 160,
+        )
+        self.assertGreater(pad, 24_000)
+        row['context'] = 'x' * pad
+        result = returned(row['context'])
+        self.assertLessEqual(
+            len(self.bridge_module.canonical({**result, **nonce}).encode()), 300_000,
+        )
+        self.assertEqual(
+            self.m._gateway_response_bytes({**result, **nonce}, call_id='x' * 160),
+            300_001,
+        )
+
+        async def handler(args, **kwargs):
+            return result
+
+        operation = self.m.Operation(
+            'read_project', frozenset({'developer'}), handler,
+        )
+        with self.assertRaisesRegex(ValueError, 'bounded response limit'):
+            await self.m.preflight_large_context_read(
+                row, packet, config={}, operation=operation,
+            )
+        with self.m.connect(self.path) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM governance_gateway_call').fetchone()[0], 0)
+
+    async def test_completed_result_cannot_overrun_owner_edge_envelope(self):
+        await self.admitted()
+        body = {**self.body, 'operation': 'read.fixture'}
+        pad = 300_001 - self.m._gateway_response_bytes(
+            {'blob': ''}, call_id=body['call_id'],
+        )
+        result = {'blob': 'x' * pad}
+        self.assertLess(len(self.bridge_module.canonical(result).encode()), 300_000)
+        self.assertEqual(
+            self.m._gateway_response_bytes(result, call_id=body['call_id']), 300_001,
+        )
+
+        async def handler(args, **kwargs):
+            self.calls += 1
+            return result
+
+        self.registry['read.fixture'] = self.m.Operation(
+            'inspect_infrastructure', frozenset({'developer'}), handler,
+        )
+        with self.assertRaisesRegex(ValueError, 'bounded transport limit'):
+            await self.m.call(body, **self.kwargs())
+        replay = await self.m.call(body, **self.kwargs())
+        self.assertEqual(replay['state'], 'uncertain')
+        self.assertTrue(replay['replayed'])
+        self.assertIsNone(replay['result'])
+        self.assertEqual(self.calls, 1)
+
+    async def test_large_reference_uncertain_confirm_never_releases_new_operations(self):
+        read, confirm, write = await self.large_context_session()
+        original = await self.m.call(read, **self.kwargs())
+        confirm['arguments'] = self.confirmation_arguments(read, original)
+        confirmer = AsyncMock(side_effect=RuntimeError('lost confirmation after intent'))
+        self.registry['context.confirm'] = replace(self.registry['context.confirm'], handler=confirmer)
+        with self.assertRaises(RuntimeError):
+            await self.m.call(confirm, **self.kwargs())
+        replay = await self.m.call(confirm, **self.kwargs())
+        self.assertEqual(replay['state'], 'uncertain')
+        self.assertTrue(replay['replayed'])
+        self.assertIsNone(replay['result'])
+        self.assertEqual(confirmer.await_count, 1)
+        before = self.gateway_state()
+        with self.assertRaises(ValueError):
+            await self.m.call(write, **self.kwargs())
+        self.assertEqual(self.gateway_state(), before)
+        self.assertEqual(self.calls, 0)
+
+    async def test_large_reference_old_call_receipt_replays_before_confirm_gate(self):
+        read, confirm, write = await self.large_context_session()
+        await self.m.call(read, **self.kwargs())
+        historical = {'previous_effect': 'keep original receipt'}
+        with self.m.connect(self.path) as db:
+            db.execute(
+                'INSERT INTO governance_gateway_call('
+                'session_id,call_id,request_hash,operation,state,result_json,created_at,updated_at'
+                ') VALUES(?,?,?,?,?,?,?,?)',
+                (write['session_id'], write['call_id'],
+                 self.bridge_module.digest({'operation': write['operation'],
+                                            'arguments': write['arguments']}),
+                 write['operation'], 'completed', self.bridge_module.canonical(historical),
+                 int(time.time()), int(time.time())),
+            )
+            db.commit()
+        before = self.gateway_state()
+        replay = await self.m.call(write, **self.kwargs())
+        self.assertEqual(replay['state'], 'completed')
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(replay['result'], historical)
+        self.assertEqual(self.gateway_state(), before)
+        self.assertEqual(self.calls, 0)
+        with self.assertRaises(ValueError):
+            await self.m.call({**write, 'call_id': 'new-write-needs-confirm'}, **self.kwargs())
+        self.assertEqual(self.calls, 0)
+
+    async def test_paged_planning_owner_reads_all_501_rows_once_before_result_gate(self):
+        packet, descriptor, paged, read, confirm, page = (
+            await self.paged_planning_session()
+        )
+        self.assertTrue(self.m.large_reference_transport(self.row, packet))
+        with self.assertRaises(self.m.CapabilityUnavailable):
+            self.m.require_paged_backlog_observation(self.row, packet, self.path)
+        with self.assertRaises(self.m.CapabilityUnavailable):
+            await self.m.call(page, **self.kwargs())
+        self.assertEqual(paged.calls, [])
+        read_receipt = await self.m.call(read, **self.kwargs())
+        self.assertEqual(read_receipt['state'], 'completed')
+        with self.assertRaises(self.m.CapabilityUnavailable):
+            self.m.require_paged_backlog_observation(self.row, packet, self.path)
+        with self.assertRaises(self.m.CapabilityUnavailable):
+            await self.m.call(page, **self.kwargs())
+        confirm['arguments'] = self.confirmation_arguments(read, read_receipt)
+        self.assertEqual((await self.m.call(confirm, **self.kwargs()))['state'],
+                         'completed')
+        with self.assertRaises(self.m.CapabilityUnavailable):
+            self.m.require_paged_backlog_observation(self.row, packet, self.path)
+        receipts = []
+        for index, offset in enumerate(range(0, 501, 50)):
+            body = {
+                **page, 'call_id': f'paged-page-{index:04d}',
+                'arguments': {'offset': offset,
+                              'expected_capture_id': descriptor['capture_id']},
+            }
+            receipt = await self.m.call(body, **self.kwargs())
+            self.assertEqual(receipt['state'], 'completed')
+            self.assertEqual(receipt['result']['offset'], offset)
+            receipts.append((body, receipt))
+        self.assertEqual(len(paged.calls), 11)
+        self.assertEqual([params['offset'] for path, params in paged.calls], list(range(0, 501, 50)))
+        self.assertTrue(self.m.require_paged_backlog_observation(
+            self.row, packet, self.path))
+        first_body, first_receipt = receipts[0]
+        replay = await self.m.call(first_body, **self.kwargs())
+        self.assertTrue(replay['replayed'])
+        self.assertEqual(replay['result'], first_receipt['result'])
+        duplicate = {**first_body, 'call_id': 'paged-page-duplicate'}
+        with self.assertRaises(self.m.CapabilityUnavailable):
+            await self.m.call(duplicate, **self.kwargs())
+        self.assertEqual(len(paged.calls), 11)
+        wrong_conversation = {**page, 'call_id': 'paged-page-wrong-owner',
+                              'client_session_hash': 'd' * 64}
+        with self.assertRaises(ValueError):
+            await self.m.call(wrong_conversation, **self.kwargs())
+        self.assertEqual(len(paged.calls), 11)
+
+    async def test_paged_planning_missing_and_tampered_receipts_fail_closed(self):
+        packet, descriptor, paged, read, confirm, page = (
+            await self.paged_planning_session(large=False)
+        )
+        self.assertFalse(self.m.large_reference_transport(self.row, packet))
+        self.assertEqual((await self.m.call(read, **self.kwargs()))['state'],
+                         'completed')
+        with self.assertRaises(self.m.CapabilityUnavailable):
+            self.m.require_paged_backlog_observation(self.row, packet, self.path)
+        for index, offset in enumerate(range(0, 501, 50)):
+            body = {
+                **page, 'call_id': f'paged-page-{index:04d}',
+                'arguments': {'offset': offset,
+                              'expected_capture_id': descriptor['capture_id']},
+            }
+            self.assertEqual((await self.m.call(body, **self.kwargs()))['state'],
+                             'completed')
+        self.assertTrue(self.m.require_paged_backlog_observation(
+            self.row, packet, self.path))
+        with self.m.connect(self.path) as db:
+            receipt = db.execute(
+                "SELECT result_json FROM governance_gateway_call WHERE session_id=? "
+                "AND call_id='paged-page-0001'",
+                (page['session_id'],),
+            ).fetchone()
+            altered = json.loads(receipt['result_json'])
+            altered['tasks'][0]['status'] = 'Working'
+            db.execute(
+                "UPDATE governance_gateway_call SET result_json=? WHERE session_id=? "
+                "AND call_id='paged-page-0001'",
+                (self.bridge_module.canonical(altered), page['session_id']),
+            )
+        with self.assertRaises(self.m.CapabilityUnavailable):
+            self.m.require_paged_backlog_observation(self.row, packet, self.path)
+        self.assertEqual(len(paged.calls), 11)
+
+    async def test_paged_planning_uncertain_page_never_passes_or_replays(self):
+        packet, descriptor, paged, read, confirm, page = (
+            await self.paged_planning_session(large=False)
+        )
+        await self.m.call(read, **self.kwargs())
+
+        async def lost_page(args, **kwargs):
+            raise TimeoutError('Native page response uncertain after intent')
+
+        original = self.registry['context.backlog_page']
+        self.registry['context.backlog_page'] = replace(original, handler=lost_page)
+        with self.assertRaises(TimeoutError):
+            await self.m.call(page, **self.kwargs())
+        replay = await self.m.call(page, **self.kwargs())
+        self.assertEqual(replay['state'], 'uncertain')
+        self.assertIsNone(replay['result'])
+        with self.assertRaises(self.m.CapabilityUnavailable):
+            self.m.require_paged_backlog_observation(self.row, packet, self.path)
+        self.assertEqual(paged.calls, [])
+
+    async def test_paged_planning_overbudget_capture_denied_before_gateway_admission(self):
+        with self.assertRaisesRegex(ValueError, 'descriptor differs'):
+            await self.paged_planning_session(
+                large=False, page_count_override=221,
+            )
+        self.assertEqual(self.g.list_invocations(P, self.path), [])
+        with self.m.connect(self.path) as db:
+            self.assertEqual(
+                db.execute('SELECT count(*) FROM governance_gateway_session').fetchone()[0],
+                0,
+            )
 
     async def test_current_task_human_owner_drift_without_modified_denies_new_gateway_call(self):
         from test_agentic_planning import backlog, task_row

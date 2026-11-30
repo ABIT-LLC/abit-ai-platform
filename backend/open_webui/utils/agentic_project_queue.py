@@ -41,19 +41,20 @@ def _schema(db):
 
 def validate_graph(rows):
     """Validate the complete native dependency/hierarchy graph before pickup."""
-    if not isinstance(rows, list) or len(rows) > 500:
-        raise ValueError('Project dependency graph is missing or exceeds 500 Tasks')
+    if not isinstance(rows, list) or len(rows) > 5000:
+        raise ValueError('Project dependency graph is missing or exceeds 5000 Tasks')
     if any(not isinstance(row, dict) or not isinstance(row.get('task_id'), str) for row in rows):
         raise ValueError('Project dependency graph has an invalid Task identity')
     graph = {row['task_id']: set() for row in rows}
     if len(graph) != len(rows):
         raise ValueError('Project dependency graph has duplicate Task identities')
+    task_ids = set(graph)
     for row in rows:
         ident, dependencies = row['task_id'], row.get('dependencies')
         if (not isinstance(dependencies, list) or any(not isinstance(dep, str) for dep in dependencies)
                 or len(dependencies) != len(set(dependencies))):
             raise ValueError('Project Task has invalid dependency data: ' + ident)
-        missing = set(dependencies) - set(graph)
+        missing = set(dependencies) - task_ids
         if missing:
             raise ValueError('Project dependency is missing or outside this project: ' + sorted(missing)[0])
         graph[ident].update(dependencies)
@@ -62,19 +63,28 @@ def validate_graph(rows):
             raise ValueError('Project parent is missing or outside this project: ' + ident)
         if parent:
             graph[parent].add(ident)  # Parent acceptance waits for every direct child.
+    # An explicit stack supports the full native 5000-Task capture without
+    # crossing Python's recursion limit on a long dependency chain.
     visited, visiting = set(), set()
-    def visit(ident):
-        if ident in visiting:
-            raise ValueError('Project dependency/hierarchy cycle contains Task: ' + ident)
-        if ident in visited:
-            return
-        visiting.add(ident)
-        for dep in sorted(graph[ident]):
-            visit(dep)
-        visiting.remove(ident)
-        visited.add(ident)
     for ident in sorted(graph):
-        visit(ident)
+        if ident in visited:
+            continue
+        visiting.add(ident)
+        stack = [(ident, iter(sorted(graph[ident])))]
+        while stack:
+            current, dependencies = stack[-1]
+            try:
+                dep = next(dependencies)
+            except StopIteration:
+                visiting.remove(current)
+                visited.add(current)
+                stack.pop()
+                continue
+            if dep in visiting:
+                raise ValueError('Project dependency/hierarchy cycle contains Task: ' + dep)
+            if dep not in visited:
+                visiting.add(dep)
+                stack.append((dep, iter(sorted(graph[dep]))))
     return graph
 
 
@@ -175,14 +185,22 @@ def _queued(db, project):
         except ValueError:
             continue
         result.append(row)
-    def order(row):
-        packet = json.loads(row['work_packet'] or '{}')
+    packets = [(row, json.loads(row['work_packet'] or '{}')) for row in result]
+    # A paged packet intentionally contains no inline priority or due date.
+    # In a mixed queue, use the stable persisted enqueue order for every Task.
+    if any(packet.get('project_backlog', {}).get('mode') == 'paged'
+           for _, packet in packets):
+        return sorted(result, key=lambda row: (
+            0 if row['source_invocation_id'] else 1,
+            row['created_at'], row['invocation_id']))
+    def order(item):
+        row, packet = item
         native = next((entry for entry in packet.get('project_backlog', {}).get('tasks', [])
                        if entry.get('task_id') == row['erp_task']), {})
         return (0 if row['source_invocation_id'] else 1,
                 {'Urgent': 0, 'High': 1, 'Medium': 2, 'Low': 3}.get(native.get('priority'), 2),
                 native.get('due_date') or '9999', row['created_at'], row['invocation_id'])
-    return sorted(result, key=order)
+    return [row for row, _ in sorted(packets, key=order)]
 
 
 def admit(db, row):
@@ -238,6 +256,11 @@ async def pickup_next(project, snapshot, *, bridge, db_path, task_done):
     if not developer:
         return None
     by_id = {r['task_id']: r for r in rows}
+    children_by_parent = {}
+    for row in rows:
+        parent = row.get('parent_task')
+        if parent:
+            children_by_parent.setdefault(parent, []).append(row['task_id'])
     priority = {'Urgent': 0, 'High': 1, 'Medium': 2, 'Low': 3}
     candidates = sorted(rows, key=lambda r: (
         priority.get(r.get('priority'), 2), r.get('due_date') or '9999', r['task_id']))
@@ -255,7 +278,7 @@ async def pickup_next(project, snapshot, *, bridge, db_path, task_done):
         dependencies = row.get('dependencies')
         if not isinstance(dependencies, list) or any(dep not in by_id for dep in dependencies):
             continue  # Missing prerequisite data never proves independence.
-        children = [child['task_id'] for child in rows if child.get('parent_task') == ident]
+        children = children_by_parent.get(ident, [])
         if not all([await task_done(bridge, project, dep, db_path)
                     for dep in sorted(set(dependencies + children))]):
             continue

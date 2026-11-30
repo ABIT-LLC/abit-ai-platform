@@ -25,7 +25,7 @@ PROVIDER_REASONS = frozenset({
 })
 CALL_STATES = frozenset({"pending", "running", "completed", "uncertain", "failed", "rejected", "prepared"})
 OPERATIONS = frozenset({
-    "context.read", "artifact.read", "artifact.write", "pm_review.write",
+    "context.read", "context.confirm", "context.backlog_page", "artifact.read", "artifact.write", "pm_review.write",
     "attachment.read", "attachment.present", "repository.prepare", "repository.read",
     "repository.write", "repository.patch", "repository.mkdir", "repository.test",
     "repository.deliver", "repository.delivery_status", "repository.verify_delivery",

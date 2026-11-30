@@ -20,6 +20,9 @@ import httpx
 import test_agentic_relay_scope as scoped
 import test_agentic_governed_task_read as actual
 import test_agentic_planning as plan_fixture
+import test_agentic_gateway_sessions as gateway_fixture
+import test_agentic_paged_backlog_v2 as paged_fixture
+from test_agentic_controls_events import P, T
 
 ROOT=Path(__file__).resolve().parents[1]/'open_webui/utils'
 
@@ -196,6 +199,8 @@ class BoundDispatchContext(unittest.IsolatedAsyncioTestCase):
             'work_packet_sha256': original_row['packet_hash'],
             'handoff_context_digest': self.f.bridge_module.digest(handoff)})
         self.assertIn('FIRST call agentic_governance_action operation=context.read with arguments={}', prompt)
+        self.assertIn('operation=context.confirm', prompt)
+        self.assertIn('read_nonce from that read result', prompt)
         operations = self.f.load('agentic_gateway_operations')
         context = await operations.context({}, row=original_row, packet=packet, config={}, db_path=self.f.path)
         self.assertEqual(context['work_packet'], original_packet)
@@ -214,6 +219,108 @@ class BoundDispatchContext(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(originals[0]['original_run_id'], self.run_id)
         self.f.primary.verify_saved_scope_receipt(originals[0])
         self.no_legacy_context.assert_not_awaited()
+
+    async def test_unreadable_large_context_is_rejected_before_original_dot_submission(self):
+        for variant, emoji_count, source_over_bound in (
+            ('fixed-overhead', 30_000, False),
+            ('multibyte-over-bound', 50_000, True),
+        ):
+            with self.subTest(variant=variant):
+                packet = self.f.packet(task='TASK-large-context-' + variant)
+                packet['tool_scopes'].append('read_project')
+                packet['srs']['content'] = 'Frozen approved source. ' * 7_000
+                packet['content_sha256'] = self.f.bridge_module.packet_digest(packet)
+                handoff = '😀' * emoji_count
+                # Both individual fields are valid. The first case exceeds the
+                # response bound only after fixed schema/catalogue overhead.
+                source_bytes = len(json.dumps(packet, ensure_ascii=False).encode()) + len(handoff.encode())
+                if source_over_bound:
+                    self.assertGreater(source_bytes, 300_000)
+                else:
+                    self.assertLess(source_bytes, 300_000)
+                invocation = 'invocation-large-context-' + variant
+                self.f.g.enqueue(
+                    invocation_id=invocation, project=packet['project_id'], task=packet['task_id'],
+                    from_role='project_manager', target_role='developer',
+                    task_revision=packet['task_revision'], context=handoff,
+                    work_packet=packet, gate=self.f.gate_value,
+                    actor='server-fixture', db_path=self.f.path,
+                )
+                self.packet = packet
+                self.row = self.f.g.find(invocation, self.f.path, include_private=True)
+                self.run_id = self.f.bridge_module.stable_run_id(invocation)
+                self.task.update(name=packet['task_id'])
+                proof = await self.preflight()
+                row = {**self.row, '_relay_scope_preflight': proof}
+                automation = types.SimpleNamespace(id=row['agent_id'], user_id='owner-fixture')
+                bridge = types.SimpleNamespace(erp=self.client, config={})
+                with patch.object(self.execution, 'task_context', self.no_legacy_context), patch.object(
+                        self.f.relay, 'send_via_existing_relay', self.sender):
+                    with self.assertRaisesRegex(ValueError, 'bounded'):
+                        await self.executor.DotAdapter(None).submit(
+                            row, packet, self.run_id, automation, bridge,
+                            before_submit=AsyncMock(return_value=proof),
+                        )
+                self.assertEqual(self.sent, [])
+                self.saved_reply.assert_not_awaited()
+                self.no_legacy_context.assert_not_awaited()
+
+    async def test_paged_planner_over_gateway_call_budget_denies_before_dot_submission(self):
+        packet = self.f.packet(task='TASK-paged-call-budget', role='project_manager')
+        packet['project_execution_policy'] = {'max_concurrency': 1}
+        packet['tool_scopes'] = ['read_project', 'plan_dependencies']
+        rows = paged_fixture.PagedBacklog.rows(self, 501)
+        source = next(item for item in rows if item['task_id'] == T)
+        source.update(task_id=packet['task_id'], task_revision=packet['task_revision'])
+        rows.sort(key=lambda item: item['task_id'])
+        descriptor = paged_fixture.PagedBacklog.descriptor(
+            self.f, packet, rows, task=packet['task_id'], role='project_manager',
+        )
+        descriptor['page_count'] = 221
+        descriptor['capture_id'] = self.f.bridge_module.digest({
+            key: value for key, value in descriptor.items() if key != 'capture_id'
+        })
+        packet['project_backlog'] = descriptor
+        packet['content_sha256'] = self.f.bridge_module.packet_digest(packet)
+        from open_webui.utils.agentic_contracts.validator import validate_work_packet
+        errors = validate_work_packet(packet)
+        self.assertTrue(errors)
+        self.assertTrue(any('project_backlog' in error for error in errors))
+        ident = 'invocation-paged-call-budget-0001'
+        with patch.object(self.f.relay, 'send_via_existing_relay', self.sender):
+            with self.assertRaisesRegex(ValueError, 'Paged Project backlog descriptor'):
+                self.f.g.enqueue(
+                    invocation_id=ident, project=packet['project_id'], task=packet['task_id'],
+                    from_role='erp', target_role='project_manager',
+                    task_revision=packet['task_revision'], context='Frozen planning source',
+                    work_packet=packet, gate=self.f.gate_value,
+                    actor='server-fixture', db_path=self.f.path,
+                )
+        self.assertIsNone(self.f.g.find(ident, self.f.path))
+        self.assertEqual(self.sent, [])
+        self.saved_reply.assert_not_awaited()
+
+    async def test_large_reference_reply_holds_before_result_or_erp_publication_without_confirmation(self):
+        # The transport reply is real input to completion, yet its original
+        # reference alone cannot authorize a model outcome or a new ERP write.
+        row = {**self.row, 'context': 'reference-only handoff ' * 1600}
+        packet = deepcopy(self.packet)
+        adapter = types.SimpleNamespace(requires_governed_gateway=True, record=AsyncMock())
+        bridge = types.SimpleNamespace(erp=types.SimpleNamespace(publish=AsyncMock()))
+        record = {'response_text': 'AGOV RESULT: {"outcome":"blocked"}'}
+        sessions = self.f.load('agentic_gateway_sessions')
+        self.assertTrue(sessions.large_reference_transport(row, packet))
+        with patch.object(self.executor, '_decode_original_result',
+                          side_effect=AssertionError('Unconfirmed reply was parsed')), patch.object(
+                self.executor, 'save_local_result',
+                side_effect=AssertionError('Unconfirmed reply was saved')):
+            with self.assertRaisesRegex(sessions.CapabilityUnavailable, 'did not confirm'):
+                await self.executor.complete_original(
+                    row, packet, record, adapter, None, bridge, {},
+                    AsyncMock(), {}, self.f.path,
+                )
+        adapter.record.assert_not_awaited()
+        bridge.erp.publish.assert_not_awaited()
 
     def prepare_identity_packet(self, role, project):
         task = 'TASK-guidance-' + project + '-' + role.replace('_', '-')
@@ -560,5 +667,185 @@ class BoundDispatchContext(unittest.IsolatedAsyncioTestCase):
         context.assert_awaited_once_with(self.client,task,'qa');self.assertEqual(result['status'],'delegated');self.assertEqual(len(self.sent),1)
         envelope,payload=self.sent[0];self.assertNotIn('governance_scope',envelope);self.assertNotIn('governance_scope',payload)
         self.assertIn('legacy context',envelope['task']['original_prompt']);self.assertIsNone(result['scope_receipt_json'])
+
+class ConfirmedExecutorRecovery(gateway_fixture.Gateway):
+    # Keep this class focused on executor recovery; the gateway suite runs in
+    # its owning module.
+    for _name in tuple(vars(gateway_fixture.Gateway)):
+        if _name.startswith('test_'):
+            locals()[_name] = None
+
+    async def test_saved_large_reply_reaches_result_processing_after_owner_confirmation(self):
+        read_body, confirm_body, _ = await self.large_context_session()
+        read = await self.m.call(read_body, **self.kwargs())
+        self.assertEqual(read['state'], 'completed')
+        confirm_body['arguments'] = self.confirmation_arguments(read_body, read)
+        confirmed = await self.m.call(confirm_body, **self.kwargs())
+        self.assertEqual(confirmed['state'], 'completed')
+        self.assertTrue(confirmed['result']['context_confirmed'])
+
+        # A saved original reply enters completion without a second Dot submit.
+        row = self.g.find(self.row['invocation_id'], self.path, include_private=True)
+        packet = self.packet()
+        executor = self.load('agentic_executor')
+        result = {
+            'schema_version': 1, 'invocation_id': row['invocation_id'],
+            'actor': deepcopy(packet['binding']), 'project_id': packet['project_id'],
+            'task_id': packet['task_id'], 'task_revision': packet['task_revision'],
+            'work_packet_digest': packet['content_sha256'], 'outcome': 'blocked',
+            'summary': 'Frozen fixture needs a human decision.',
+            'test_results': [], 'implementation_invocation_id': None,
+            'implementation_agent_id': None, 'defects': [], 'evidence': [],
+        }
+        record = {'response_text': 'AGOV RESULT: ' + json.dumps(result)}
+        adapter = types.SimpleNamespace(
+            requires_governed_gateway=True, submit=AsyncMock(), record=AsyncMock())
+        bridge = types.SimpleNamespace(erp=types.SimpleNamespace(publish=AsyncMock()))
+
+        class ParsedSavedReply(Exception):
+            pass
+
+        with patch.object(executor, 'save_local_result', side_effect=ParsedSavedReply) as save:
+            with self.assertRaises(ParsedSavedReply):
+                await executor.complete_original(
+                    row, packet, record, adapter, None, bridge, {}, AsyncMock(), {},
+                    self.path,
+                )
+        save.assert_called_once()
+        self.assertEqual(save.call_args.args[2], result)
+        adapter.submit.assert_not_awaited()
+        adapter.record.assert_not_awaited()
+        bridge.erp.publish.assert_not_awaited()
+
+
+class PagedExecutorRecovery(gateway_fixture.Gateway):
+    # Exercise the actual gateway journal and planning page validator without
+    # running the gateway module's unrelated test cases a second time.
+    for _name in tuple(vars(gateway_fixture.Gateway)):
+        if _name.startswith('test_'):
+            locals()[_name] = None
+
+    def enqueue(self, ident='invocation-paged-executor-0001', task=T,
+                role='project_manager', project=P):
+        packet = self.packet()
+        self.g.enqueue(
+            invocation_id=ident, project=project, task=task, from_role='erp',
+            target_role=role, task_revision=packet['task_revision'],
+            context='Frozen Project planning scope', work_packet=packet,
+            gate=self.gate_value, actor='server-fixture', db_path=self.path,
+        )
+        return self.g.find(ident, self.path, include_private=True)
+
+    def scope(self, row):
+        scope = super().scope(row)
+        scope.update(role='project_manager', erp_user=self.users['project_manager'])
+        return scope
+
+    async def paged_session(self):
+        packet = gateway_fixture.Gateway.packet(self, role='project_manager')
+        packet['project_execution_policy'] = {'max_concurrency': 1}
+        packet['tool_scopes'] = ['read_project', 'plan_dependencies']
+        rows = paged_fixture.PagedBacklog.rows(self, 501)
+        next(item for item in rows if item['task_id'] == T)['task_revision'] = packet['task_revision']
+        descriptor = paged_fixture.PagedBacklog.descriptor(
+            self, packet, rows, role='project_manager',
+        )
+        packet['project_backlog'] = descriptor
+        packet['content_sha256'] = self.bridge_module.packet_digest(packet)
+        from open_webui.utils.agentic_contracts.validator import validate_work_packet
+        self.assertEqual(validate_work_packet(packet), [])
+        native = paged_fixture.PagedERP(
+            packet, rows, descriptor, descriptor, self.bridge_module.digest,
+        )
+        self.bridge.erp = native.erp
+        self.bridge.secret = native.secret
+        self.packet = lambda *args: deepcopy(packet)
+        registered = self.ops.registry('project_manager')
+        self.registry = {key: registered[key] for key in
+                         ('context.read', 'context.backlog_page', 'artifact.write')}
+        await self.admitted(role='project_manager')
+        read_body = {
+            **self.body, 'call_id': 'paged-context-read-001',
+            'operation': 'context.read', 'arguments': {},
+        }
+        read = await self.m.call(read_body, **self.kwargs())
+        self.assertEqual(read['state'], 'completed')
+        self.assertEqual(read['result']['work_packet'], packet)
+        return packet, descriptor, native
+
+    def saved_reply(self, packet):
+        row = self.g.find(self.row['invocation_id'], self.path, include_private=True)
+        result = {
+            'schema_version': 1, 'invocation_id': row['invocation_id'],
+            'actor': deepcopy(packet['binding']), 'project_id': packet['project_id'],
+            'task_id': packet['task_id'], 'task_revision': packet['task_revision'],
+            'work_packet_digest': packet['content_sha256'], 'outcome': 'blocked',
+            'summary': 'Frozen planning fixture needs a human decision.',
+            'test_results': [], 'implementation_invocation_id': None,
+            'implementation_agent_id': None, 'defects': [], 'evidence': [],
+        }
+        return row, result, {'response_text': 'AGOV RESULT: ' + json.dumps(result)}
+
+    async def test_paged_pm_reply_holds_before_result_processing_without_page_observation(self):
+        packet, descriptor, native = await self.paged_session()
+        row, result, record = self.saved_reply(packet)
+        executor = self.load('agentic_executor')
+        adapter = types.SimpleNamespace(
+            requires_governed_gateway=True, submit=AsyncMock(), record=AsyncMock())
+        bridge = types.SimpleNamespace(erp=types.SimpleNamespace(publish=AsyncMock()))
+        with patch.object(executor, '_decode_original_result',
+                          side_effect=AssertionError('Unobserved backlog reply was parsed')), patch.object(
+                executor, 'save_local_result',
+                side_effect=AssertionError('Unobserved backlog reply was saved')):
+            with self.assertRaisesRegex(self.m.CapabilityUnavailable, 'every Project backlog page'):
+                await executor.complete_original(
+                    row, packet, record, adapter, None, bridge, {}, AsyncMock(), {},
+                    self.path,
+                )
+        self.assertEqual(native.pages, [])
+        adapter.submit.assert_not_awaited()
+        adapter.record.assert_not_awaited()
+        bridge.erp.publish.assert_not_awaited()
+
+    async def test_saved_paged_pm_reply_reaches_result_processing_after_all_owner_page_reads(self):
+        packet, descriptor, native = await self.paged_session()
+        offset = 0
+        for index in range(descriptor['page_count']):
+            body = {
+                **self.body, 'call_id': 'paged-page-read-' + str(index).zfill(3),
+                'operation': 'context.backlog_page',
+                'arguments': {'offset': offset,
+                              'expected_capture_id': descriptor['capture_id']},
+            }
+            receipt = await self.m.call(body, **self.kwargs())
+            self.assertEqual(receipt['state'], 'completed')
+            page = receipt['result']
+            self.assertEqual(page['offset'], offset)
+            self.assertEqual(page['capture_id'], descriptor['capture_id'])
+            offset = page['next_offset']
+        self.assertIsNone(offset)
+        self.assertEqual(len(native.pages), descriptor['page_count'])
+        row, result, record = self.saved_reply(packet)
+        self.assertTrue(self.m.require_paged_backlog_observation(row, packet, self.path))
+        executor = self.load('agentic_executor')
+        adapter = types.SimpleNamespace(
+            requires_governed_gateway=True, submit=AsyncMock(), record=AsyncMock())
+        bridge = types.SimpleNamespace(erp=types.SimpleNamespace(publish=AsyncMock()))
+
+        class ParsedSavedReply(Exception):
+            pass
+
+        with patch.object(executor, 'save_local_result', side_effect=ParsedSavedReply) as save:
+            with self.assertRaises(ParsedSavedReply):
+                await executor.complete_original(
+                    row, packet, record, adapter, None, bridge, {}, AsyncMock(), {},
+                    self.path,
+                )
+        save.assert_called_once()
+        self.assertEqual(save.call_args.args[2], result)
+        adapter.submit.assert_not_awaited()
+        adapter.record.assert_not_awaited()
+        bridge.erp.publish.assert_not_awaited()
+
 
 if __name__=='__main__':unittest.main()

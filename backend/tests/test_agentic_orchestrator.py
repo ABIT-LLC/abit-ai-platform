@@ -62,6 +62,17 @@ class FakeERP:
                 yield deepcopy(t)
 
     async def request(self, method, url, **kw):
+        if url.endswith('get_project_backlog_capture_v2'):
+            params = kw['params']
+            assert method == 'GET'
+            assert kw['headers'] == {'X-ABIT-Agentic-Bridge': self.test.bridge.secret}
+            assert set(params) == {'project_id', 'task_id', 'role'}
+            assert params['project_id'] == P and params['role'] in USERS
+            assert params['task_id'] == '' or params['task_id'] in self.tasks
+            return {'message': {
+                'schema_version': 2, 'mode': 'inline',
+                'project_id': params['project_id'], 'total_count': len(self.tasks),
+            }}
         if url.endswith('get_project_backlog'):
             rows = [
                 {
@@ -78,19 +89,29 @@ class FakeERP:
                 }
                 for ident, value in sorted(self.tasks.items())
             ]
+            params = kw['params']
+            assert method == 'GET'
+            assert kw['headers'] == {'X-ABIT-Agentic-Bridge': self.test.bridge.secret}
+            assert params['project_id'] == P and params['page_size'] == 50
+            offset = params['offset']
+            assert type(offset) is int and 0 <= offset <= len(rows)
+            next_offset = min(offset + 50, len(rows))
             snap = {
                 'project_id': P,
                 'complete': False,
                 'capture_complete': True,
-                'page_complete': True,
-                'offset': 0,
-                'next_offset': None,
+                'page_complete': next_offset == len(rows),
+                'offset': offset,
+                'next_offset': None if next_offset == len(rows) else next_offset,
                 'total_count': len(rows),
                 'page_size': 50,
-                'tasks': rows,
+                'tasks': rows[offset:next_offset],
                 'context_excluded_task_ids': [],
             }
             snap['snapshot_sha256'] = self.test.b.digest({'project_id': P, 'tasks': rows})
+            if ('expected_snapshot_sha256' in params
+                    and params['expected_snapshot_sha256'] != snap['snapshot_sha256']):
+                raise ValueError('ERP backlog capture changed between pages')
             snap['context_sha256'] = self.test.b.digest(
                 {
                     'project_id': P,

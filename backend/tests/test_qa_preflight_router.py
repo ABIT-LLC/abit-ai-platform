@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from test_qa_preflight_retry import QAPreflightRetry
 
 ROUTER = Path(__file__).resolve().parents[1] / 'open_webui/routers/agentic_governance.py'
+EXECUTOR = ROUTER.parent.parent / 'utils/agentic_executor.py'
 
 
 class QAPreflightRouting(unittest.IsolatedAsyncioTestCase):
@@ -30,9 +31,16 @@ class QAPreflightRouting(unittest.IsolatedAsyncioTestCase):
         ):
             item.start()
             self.addCleanup(item.stop)
+        inline_limit = next(ast.literal_eval(node.value)
+                            for node in ast.parse(EXECUTOR.read_bytes()).body
+                            if isinstance(node, ast.Assign)
+                            and any(isinstance(target, ast.Name)
+                                    and target.id == 'INLINE_WORK_PACKET_MAX_BYTES'
+                                    for target in node.targets))
         modules = {}
         for name, values in {
-            'agentic_executor': {'reconcile_publication': self.publication},
+            'agentic_executor': {'reconcile_publication': self.publication,
+                                 'INLINE_WORK_PACKET_MAX_BYTES': inline_limit},
             'agentic_it_execution': {'resume': AsyncMock(), 'recover_completed': AsyncMock()},
         }.items():
             module = types.ModuleType('open_webui.utils.' + name)

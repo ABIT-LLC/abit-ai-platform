@@ -199,7 +199,7 @@ class ContinuationGuards(base.OriginalDeliveryContinuation):
             'account_id': 'a' * 64, 'dot_id': 'dot-fixture', 'mcp_connection_hash': 'b' * 64}}}
         primary = self.f.load('abitdot_primary')
         scope_owner = SimpleNamespace(
-            packet=lambda: deepcopy(self.current_packet), primary=primary,
+            packet=lambda *_: deepcopy(self.current_packet), primary=primary,
             bridge_module=self.b, users=self.f.users)
         scope = Gateway.scope(scope_owner, self.current)
         bridge = self.f.bridge
@@ -691,11 +691,25 @@ class ContinuationGuards(base.OriginalDeliveryContinuation):
 
     async def test_delivery_successor_rejects_malformed_fresh_backlog_without_consuming_fence(self):
         packet = deepcopy(self.original_packet)
-        empty = self.b.digest({'project_id': packet['project_id'], 'tasks': []})
+        task = {'task_id': packet['task_id'], 'task_revision': 'a' * 64,
+                'source_modified': 'original-readback', 'subject': 'Controlled delivery',
+                'description': 'Frozen fixture scope', 'status': 'Open', 'parent_task': '',
+                'is_group': False, 'dependencies': [], 'assignees': [],
+                'owner_context_sha256': 'b' * 64, 'managed': True, 'dispatch_released': True,
+                'executor_role': 'developer', 'srs_revision': packet['srs']['revision'],
+                'requirement_ids': packet['requirement_ids'], 'acceptance_tests': 'Fixture acceptance',
+                'source_run_id': self.original['automation_run_id'], 'priority': 'Medium',
+                'due_date': ''}
+        semantic = [{key: task[key] for key in
+                     ('task_id', 'task_revision', 'owner_context_sha256')}]
         packet['project_backlog'] = {
-            'project_id': packet['project_id'], 'complete': True, 'total_count': 0, 'page_size': 50,
-            'snapshot_sha256': empty, 'context_sha256': empty, 'context_excluded_task_ids': [], 'tasks': []}
+            'project_id': packet['project_id'], 'complete': True, 'total_count': 1,
+            'page_size': 50, 'tasks': [task], 'context_excluded_task_ids': [],
+            'snapshot_sha256': self.b.digest({'project_id': packet['project_id'], 'tasks': [task]}),
+            'context_sha256': self.b.digest({'project_id': packet['project_id'], 'tasks': semantic})}
         packet['content_sha256'] = self.b.packet_digest(packet)
+        from open_webui.utils.agentic_contracts.validator import validate_work_packet
+        self.assertEqual(validate_work_packet(packet), [])
         with self.g.connect(self.path) as db:
             db.execute('UPDATE governance_invocation SET work_packet=?,packet_hash=? WHERE invocation_id=?',
                        (self.b.canonical(packet), self.b.digest(packet), self.original['invocation_id']))

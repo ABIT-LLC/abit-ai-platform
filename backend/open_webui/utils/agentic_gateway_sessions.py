@@ -64,6 +64,301 @@ def _event(db, session, kind, body):
     )
 
 
+def large_reference_transport(row, packet):
+    """Match the original Dot handoff threshold without widening transport."""
+    from open_webui.utils.agentic_executor import INLINE_WORK_PACKET_MAX_BYTES
+
+    return (
+        len(json.dumps(packet, ensure_ascii=False).encode('utf-8'))
+        + len(row['context'].encode('utf-8'))
+        > INLINE_WORK_PACKET_MAX_BYTES
+    )
+
+
+GATEWAY_WIRE_MAX_BYTES = 300_000
+
+
+def _gateway_response_bytes(result, *, call_id):
+    """Bound the full Core reply consumed by the fixed owner edge, not only result."""
+    return len(canonical({
+        'call_id': call_id, 'state': 'completed',
+        'result': result, 'replayed': False,
+    }).encode('utf-8'))
+
+
+async def preflight_large_context_read(row, packet, *, config, bridge=None, db_path=None,
+                                       operation=None):
+    """Prove the entire read fits its existing response bound before any intent."""
+    if not large_reference_transport(row, packet):
+        return None
+    if (ledger.work_packet_digest(packet) != row['packet_hash']
+            or json.loads(row['work_packet']) != packet):
+        raise CapabilityUnavailable('The original large WorkPacket digest changed')
+    if operation is None:
+        from open_webui.utils.agentic_gateway_operations import registry
+        operation = registry(row['target_role'])['context.read']
+    if not operation.read_only or operation.preflight is not None:
+        raise CapabilityUnavailable('Frozen context preflight requires the trusted read-only handler')
+    active_path = CURRENT_DB.set(db_path)
+    try:
+        result = await operation.handler(
+            {}, row=row, packet=packet, config=config, bridge=bridge,
+            gateway_call_id=None, db_path=db_path,
+        )
+    finally:
+        CURRENT_DB.reset(active_path)
+    if (
+        not isinstance(result, dict)
+        or result.get('work_packet') != packet
+        or result.get('handoff_context') != row['context']
+        or result.get('invocation_id') != row['invocation_id']
+        or result.get('run_id') != row['automation_run_id']
+        or result.get('work_packet_digest') != packet_digest(packet)
+        or result.get('work_packet_sha256') != row['packet_hash']
+        or result.get('handoff_context_digest') != digest(row['context'])
+        or 'read_nonce' in result
+    ):
+        raise CapabilityUnavailable('Full context handler did not return the exact frozen handoff')
+    if _gateway_response_bytes({**result, 'read_nonce': '0' * 48}, call_id='x' * 160) > GATEWAY_WIRE_MAX_BYTES:
+        raise ValueError('Frozen context read exceeds the existing bounded response limit')
+    return result
+
+
+def _verify_full_context_read(db, sid, read_call_id, row, packet):
+    """Read the immutable, same-session full packet receipt, never a task-detail read."""
+    receipt = db.execute(
+        'SELECT * FROM governance_gateway_call WHERE session_id=? AND call_id=?',
+        (sid, read_call_id),
+    ).fetchone()
+    if (not receipt or receipt['operation'] != 'context.read'
+            or receipt['state'] != 'completed'
+            or receipt['request_hash'] != digest({'operation': 'context.read', 'arguments': {}})):
+        raise CapabilityUnavailable('The complete frozen context has not been retrieved')
+    try:
+        result = json.loads(receipt['result_json'])
+    except (TypeError, ValueError):
+        raise CapabilityUnavailable('The frozen context read receipt is invalid') from None
+    if (
+        not isinstance(result, dict)
+        or result.get('work_packet') != packet
+        or result.get('handoff_context') != row['context']
+        or result.get('invocation_id') != row['invocation_id']
+        or result.get('run_id') != row['automation_run_id']
+        or result.get('work_packet_digest') != packet_digest(packet)
+        or result.get('work_packet_sha256') != row['packet_hash']
+        or result.get('handoff_context_digest') != digest(row['context'])
+        or not isinstance(result.get('read_nonce'), str)
+        or not re.fullmatch(r'[a-f0-9]{48}', result['read_nonce'])
+    ):
+        raise CapabilityUnavailable('The frozen context read does not match the exact original handoff')
+    return result
+
+
+def _verify_context_confirm_arguments(db, sid, args, row, packet):
+    read = _verify_full_context_read(db, sid, args['read_call_id'], row, packet)
+    expected = {
+        'read_call_id': args['read_call_id'],
+        'read_nonce': read['read_nonce'],
+        'work_packet_digest': read['work_packet_digest'],
+        'work_packet_sha256': read['work_packet_sha256'],
+        'handoff_context_digest': read['handoff_context_digest'],
+    }
+    if args != expected:
+        raise CapabilityUnavailable('Frozen context confirmation differs from the retrieved packet')
+    return expected
+
+
+def _completed_context_confirmation(db, sid, row, packet):
+    receipts = db.execute(
+        "SELECT * FROM governance_gateway_call WHERE session_id=? AND operation='context.confirm' "
+        "AND state='completed' ORDER BY created_at,call_id",
+        (sid,),
+    ).fetchall()
+    if len(receipts) != 1:
+        raise CapabilityUnavailable('The frozen context requires one exact owner confirmation')
+    for receipt in receipts:
+        try:
+            result = json.loads(receipt['result_json'])
+        except (TypeError, ValueError):
+            raise CapabilityUnavailable('The frozen context confirmation receipt is invalid') from None
+        if not isinstance(result, dict) or set(result) != {
+            'context_confirmed', 'read_call_id', 'read_nonce', 'work_packet_digest',
+            'work_packet_sha256', 'handoff_context_digest',
+        } or result['context_confirmed'] is not True:
+            raise CapabilityUnavailable('The frozen context confirmation receipt is invalid')
+        args = {key: value for key, value in result.items() if key != 'context_confirmed'}
+        if receipt['request_hash'] != digest({'operation': 'context.confirm', 'arguments': args}):
+            raise CapabilityUnavailable('The frozen context confirmation request changed')
+        _verify_context_confirm_arguments(db, sid, args, row, packet)
+        return result
+    raise CapabilityUnavailable('The frozen context has not been confirmed by its owner')
+
+
+def require_large_context_confirmation(row, packet, db_path=None):
+    """Fail closed before accepting a large reference-only AGOV RESULT."""
+    if not large_reference_transport(row, packet):
+        return False
+    if ledger.work_packet_digest(packet) != row['packet_hash']:
+        raise CapabilityUnavailable('The original large WorkPacket digest changed')
+    with connect(db_path) as db:
+        db.execute('BEGIN')
+        session = db.execute(
+            'SELECT * FROM governance_gateway_session WHERE invocation_id=?',
+            (row['invocation_id'],),
+        ).fetchone()
+        if not session or not session['client_session_hash']:
+            raise CapabilityUnavailable('The original owner did not confirm the frozen context')
+        scope = json.loads(session['scope_json'])
+        registered = next(
+            (item for item in ledger.roster(row['erp_project'], db_path)
+             if item['role'] == row['target_role'] and item['agent_id'] == row['agent_id']),
+            None,
+        )
+        if (
+            not registered
+            or scope.get('owner') != registered['owner_id']
+            or scope.get('project_id') != row['erp_project']
+            or scope.get('task_id') != row['erp_task']
+            or scope.get('role') != row['target_role']
+            or scope.get('agent_id') != row['agent_id']
+            or scope.get('erp_user') != registered['erp_user']
+            or scope.get('repository') != packet['repository']
+            or scope.get('environment') != packet['environment']
+            or scope.get('tool_scopes') != sorted(packet['tool_scopes'])
+            or scope.get('invocation_id') != row['invocation_id']
+            or scope.get('run_id') != row['automation_run_id']
+            or scope.get('work_packet_digest') != packet_digest(packet)
+            or not HASH.fullmatch(session['connection_hash'])
+            or not HASH.fullmatch(session['client_session_hash'])
+        ):
+            raise CapabilityUnavailable('Frozen context confirmation belongs to another original owner')
+        _completed_context_confirmation(db, session['session_id'], row, packet)
+    return True
+
+
+def _completed_initial_context_read(db, sid, row, packet):
+    """Require one completed original full read before enumerating native pages."""
+    full_hash = digest({'operation': 'context.read', 'arguments': {}})
+    reads = db.execute(
+        "SELECT * FROM governance_gateway_call WHERE session_id=? AND operation='context.read' "
+        "AND request_hash=?", (sid, full_hash),
+    ).fetchall()
+    if len(reads) != 1 or reads[0]['state'] != 'completed':
+        raise CapabilityUnavailable('The original frozen context read is missing or unsettled')
+    if large_reference_transport(row, packet):
+        return _verify_full_context_read(db, sid, reads[0]['call_id'], row, packet)
+    try:
+        result = json.loads(reads[0]['result_json'])
+    except (TypeError, ValueError):
+        raise CapabilityUnavailable('The original frozen context read receipt is invalid') from None
+    if (
+        not isinstance(result, dict)
+        or result.get('work_packet') != packet
+        or result.get('handoff_context') != row['context']
+        or result.get('invocation_id') != row['invocation_id']
+        or result.get('run_id') != row['automation_run_id']
+        or result.get('work_packet_digest') != packet_digest(packet)
+        or result.get('work_packet_sha256') != row['packet_hash']
+        or result.get('handoff_context_digest') != digest(row['context'])
+        or 'read_nonce' in result
+    ):
+        raise CapabilityUnavailable('The original frozen context read changed')
+    return result
+
+
+def require_paged_backlog_observation(row, packet, db_path=None):
+    """Planning result needs all exact owner-read page receipts, not model assertion."""
+    descriptor = packet.get('project_backlog') or {}
+    if (descriptor.get('schema_version') != 2
+            or row['target_role'] not in {'solution_architect', 'project_manager'}):
+        return False
+    from open_webui.utils.agentic_bridge import validate_paged_backlog_descriptor
+    from open_webui.utils.agentic_planning import verify_paged_backlog_pages
+
+    if ledger.work_packet_digest(packet) != row['packet_hash']:
+        raise CapabilityUnavailable('The original paged WorkPacket digest changed')
+    validate_paged_backlog_descriptor(
+        descriptor, row['erp_project'], row['erp_task'], row['target_role'],
+        project_revision=packet['project_revision'], task_revision=packet['task_revision'],
+        execution_policy=packet['project_execution_policy'],
+    )
+    if descriptor['page_count'] > 220:
+        raise CapabilityUnavailable('Paged backlog exceeds the original gateway operation budget')
+    with connect(db_path) as db:
+        db.execute('BEGIN')
+        session = db.execute(
+            'SELECT * FROM governance_gateway_session WHERE invocation_id=?',
+            (row['invocation_id'],),
+        ).fetchone()
+        if not session or session['state'] != 'admitted' or not session['client_session_hash']:
+            raise CapabilityUnavailable('Original owner has not retrieved the paged backlog')
+        try:
+            scope = json.loads(session['scope_json'])
+            admission = json.loads(session['admission_json'])
+        except (TypeError, ValueError):
+            raise CapabilityUnavailable('Original paged backlog admission is invalid') from None
+        registered = next(
+            (item for item in ledger.roster(row['erp_project'], db_path)
+             if item['role'] == row['target_role'] and item['agent_id'] == row['agent_id']),
+            None,
+        )
+        if (
+            not registered
+            or admission.get('scope') != scope
+            or scope.get('owner') != registered['owner_id']
+            or scope.get('project_id') != row['erp_project']
+            or scope.get('task_id') != row['erp_task']
+            or scope.get('role') != row['target_role']
+            or scope.get('agent_id') != row['agent_id']
+            or scope.get('erp_user') != registered['erp_user']
+            or scope.get('repository') != packet['repository']
+            or scope.get('environment') != packet['environment']
+            or scope.get('tool_scopes') != sorted(packet['tool_scopes'])
+            or scope.get('invocation_id') != row['invocation_id']
+            or scope.get('run_id') != row['automation_run_id']
+            or scope.get('work_packet_digest') != packet_digest(packet)
+            or not HASH.fullmatch(session['connection_hash'])
+            or not HASH.fullmatch(session['client_session_hash'])
+        ):
+            raise CapabilityUnavailable('Paged backlog observation belongs to another owner')
+        sid = session['session_id']
+        _completed_initial_context_read(db, sid, row, packet)
+        if large_reference_transport(row, packet):
+            _completed_context_confirmation(db, sid, row, packet)
+        receipts = db.execute(
+            "SELECT * FROM governance_gateway_call WHERE session_id=? "
+            "AND operation='context.backlog_page'", (sid,),
+        ).fetchall()
+        if len(receipts) != descriptor['page_count']:
+            raise CapabilityUnavailable('Planning owner did not retrieve every Project backlog page')
+        pages = []
+        offsets = set()
+        for receipt in receipts:
+            if receipt['state'] != 'completed':
+                raise CapabilityUnavailable('An original Project backlog page read is unsettled')
+            try:
+                page = json.loads(receipt['result_json'])
+            except (TypeError, ValueError):
+                raise CapabilityUnavailable('An original Project backlog page receipt is invalid') from None
+            if not isinstance(page, dict) or type(page.get('offset')) is not int:
+                raise CapabilityUnavailable('An original Project backlog page receipt is invalid')
+            offset = page['offset']
+            if (offset in offsets or receipt['request_hash'] != digest({
+                    'operation': 'context.backlog_page',
+                    'arguments': {'offset': offset,
+                                  'expected_capture_id': descriptor['capture_id']},
+            })):
+                raise CapabilityUnavailable('Original Project backlog page identity changed')
+            offsets.add(offset)
+            pages.append(page)
+        pages.sort(key=lambda value: value['offset'])
+        try:
+            verify_paged_backlog_pages(descriptor, pages)
+        except (KeyError, TypeError, ValueError) as error:
+            raise CapabilityUnavailable('Original Project backlog page set is incomplete or changed') from error
+    return True
+
+
 def edge_secret():
     """One fixed server-owned transport key, never a model-selected path."""
     try:
@@ -466,6 +761,24 @@ async def _call_locked(body, *, bridge, project_gate, config, registry, db_path=
             if inspect.iscoroutine(validated):
                 validated.close()
             raise ValueError('Gateway argument validation must finish synchronously and return None')
+    if body['operation'] == 'context.backlog_page':
+        from open_webui.utils.agentic_bridge import validate_paged_backlog_descriptor
+
+        descriptor = packet.get('project_backlog')
+        validate_paged_backlog_descriptor(
+            descriptor, row['erp_project'], row['erp_task'], row['target_role'],
+            project_revision=packet['project_revision'], task_revision=packet['task_revision'],
+            execution_policy=packet['project_execution_policy'],
+        )
+        if (body['arguments']['expected_capture_id'] != descriptor['capture_id']
+                or descriptor['page_count'] > 220):
+            raise CapabilityUnavailable('Paged backlog capture differs or exceeds its operation budget')
+    prefetched_full_context = None
+    if (body['operation'] == 'context.read' and body['arguments'] == {}
+            and large_reference_transport(row, packet)):
+        prefetched_full_context = await preflight_large_context_read(
+            row, packet, config=config, bridge=bridge, db_path=db_path, operation=op
+        )
     # Only trusted pure preflight failures establish no-effect evidence. Never
     # classify exceptions from the operation handler this way.
     rejection = None
@@ -484,6 +797,50 @@ async def _call_locked(body, *, bridge, project_gate, config, registry, db_path=
         db.execute('BEGIN IMMEDIATE')
         _owned(db, row['invocation_id'])
         guard_client(db, row['invocation_id'], body['client_session_hash'])
+        if large_reference_transport(row, packet):
+            bound = db.execute(
+                'SELECT client_session_hash FROM governance_gateway_session WHERE session_id=?',
+                (sid,),
+            ).fetchone()
+            full_read = body['operation'] == 'context.read' and body['arguments'] == {}
+            if full_read and db.execute(
+                "SELECT 1 FROM governance_gateway_call WHERE session_id=? AND operation='context.read' "
+                "AND request_hash=? LIMIT 1",
+                (sid, digest({'operation': 'context.read', 'arguments': {}})),
+            ).fetchone():
+                raise CapabilityUnavailable('Replay the original full context read call ID')
+            if not full_read:
+                if not bound or bound['client_session_hash'] != body['client_session_hash']:
+                    raise CapabilityUnavailable('The frozen context belongs to another original conversation')
+                if body['operation'] == 'context.confirm':
+                    _verify_context_confirm_arguments(db, sid, body['arguments'], row, packet)
+                    if db.execute(
+                        "SELECT 1 FROM governance_gateway_call WHERE session_id=? "
+                        "AND operation='context.confirm' LIMIT 1", (sid,),
+                    ).fetchone():
+                        raise CapabilityUnavailable('Replay the original context confirmation call ID')
+                else:
+                    _completed_context_confirmation(db, sid, row, packet)
+        elif body['operation'] == 'context.confirm':
+            raise CapabilityUnavailable('Context confirmation applies only to a large reference handoff')
+        if body['operation'] == 'context.backlog_page':
+            _completed_initial_context_read(db, sid, row, packet)
+            if db.execute(
+                "SELECT 1 FROM governance_gateway_call WHERE session_id=? "
+                "AND operation='context.backlog_page' AND request_hash=? LIMIT 1",
+                (sid, request_hash),
+            ).fetchone():
+                raise CapabilityUnavailable('Replay the original Project backlog page call ID')
+        elif (body['operation'] == 'context.read' and body['arguments'] == {}
+              and not large_reference_transport(row, packet)
+              and (packet.get('project_backlog') or {}).get('schema_version') == 2
+              and row['target_role'] in {'solution_architect', 'project_manager'}
+              and db.execute(
+                  "SELECT 1 FROM governance_gateway_call WHERE session_id=? "
+                  "AND operation='context.read' AND request_hash=? LIMIT 1",
+                  (sid, request_hash),
+              ).fetchone()):
+            raise CapabilityUnavailable('Replay the original full context read call ID')
         # CAS binds the first authenticated conversation without accepting a model identity.
         changed = db.execute(
             'UPDATE governance_gateway_session SET client_session_hash=? WHERE session_id=? AND state=? AND connection_hash=? AND (client_session_hash IS NULL OR client_session_hash=?)',
@@ -535,7 +892,7 @@ async def _call_locked(body, *, bridge, project_gate, config, registry, db_path=
                 )
 
             extra['check_authority'] = check_authority
-        result = await op.handler(
+        result = prefetched_full_context if prefetched_full_context is not None else await op.handler(
             body['arguments'],
             row=row,
             packet=packet,
@@ -547,9 +904,24 @@ async def _call_locked(body, *, bridge, project_gate, config, registry, db_path=
         )
     finally:
         CURRENT_DB.reset(context)
+    if (body['operation'] == 'context.read' and body['arguments'] == {}
+            and large_reference_transport(row, packet)):
+        if (
+            not isinstance(result, dict)
+            or result.get('work_packet') != packet
+            or result.get('handoff_context') != row['context']
+            or result.get('invocation_id') != row['invocation_id']
+            or result.get('run_id') != row['automation_run_id']
+            or result.get('work_packet_digest') != packet_digest(packet)
+            or result.get('work_packet_sha256') != row['packet_hash']
+            or result.get('handoff_context_digest') != digest(row['context'])
+            or 'read_nonce' in result
+        ):
+            raise CapabilityUnavailable('Full context handler did not return the exact frozen handoff')
+        result = {**result, 'read_nonce': secrets.token_hex(24)}
     encoded = canonical(result)
-    if len(encoded.encode()) > 300_000:
-        raise ValueError('Gateway result exceeds its bounded response limit; original intent remains uncertain')
+    if _gateway_response_bytes(result, call_id=cid) > GATEWAY_WIRE_MAX_BYTES:
+        raise ValueError('Gateway response exceeds its bounded transport limit; original intent remains uncertain')
     with connect(db_path) as db:
         db.execute('BEGIN IMMEDIATE')
         changed = db.execute(

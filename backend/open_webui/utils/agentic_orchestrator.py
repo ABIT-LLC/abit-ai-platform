@@ -836,6 +836,13 @@ async def advance(invocation_id, receipt, *, config, project_gate, dispatch, db_
                     packet = await _packet(bridge, row, role, db_path)
                     if {k:v for k,v in packet.items() if k not in {'packet_id','content_sha256','source_modified','attachments','project_backlog'}} != {k:v for k,v in original.items() if k not in {'packet_id','content_sha256','source_modified','attachments','project_backlog'}}:
                         raise ValueError('Task scope changed before original delivery continuation')
+                    from open_webui.utils.agentic_bridge import same_business_context
+
+                    if not same_business_context(
+                        original, packet,
+                        {'packet_id', 'content_sha256', 'source_modified', 'attachments'},
+                    ):
+                        raise ValueError('Original delivery continuation lost its Task owner or backlog context')
                     successor, created = _resume(row, packet, gate, db_path, [], 'delivery', delivery_config=config)
                     if created:
                         await dispatch(successor['invocation_id'])
@@ -924,7 +931,9 @@ async def scan_project(project, *, config, project_gate, dispatch, db_path=None,
         with ledger.connect(db_path) as db:
             ledger._gate(db, project, gate)
         from open_webui.utils.agentic_planning import complete_project_backlog
-        snapshot=await complete_project_backlog(bridge,project)
+        snapshot=await complete_project_backlog(bridge,project,role='project_manager')
+        if snapshot.get('complete') is not True or len(snapshot['tasks']) != snapshot['total_count']:
+            raise ValueError('Project scan requires the complete verified backlog')
         backlog={item['task_id']:item for item in snapshot['tasks']}
         with ledger.connect(db_path) as db:
             original_queued = {r[0] for r in db.execute(

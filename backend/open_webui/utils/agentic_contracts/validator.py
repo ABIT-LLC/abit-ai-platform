@@ -130,6 +130,20 @@ def validate_work_packet(packet: dict, *, registered_bindings: dict | None = Non
         if packet['binding']['role'] not in {'project_manager', 'qa', adoption['executor_role']}:
             errors.append('Atomic adoption permits only PM, the bound executor and independent QA')
     backlog = packet.get('project_backlog')
+    if isinstance(backlog, dict) and backlog.get('schema_version') == 2:
+        try:
+            from open_webui.utils.agentic_bridge import validate_paged_backlog_descriptor
+
+            validate_paged_backlog_descriptor(
+                backlog, packet['project_id'], packet['task_id'],
+                packet['binding']['role'],
+                project_revision=packet.get('project_revision'),
+                task_revision=packet['task_revision'],
+                execution_policy=packet.get('project_execution_policy'),
+            )
+        except ValueError as error:
+            errors.append(str(error))
+        backlog = None  # The native capture has no in-packet Task rows.
     if backlog is not None:
         if backlog.get('project_execution_policy') != packet.get('project_execution_policy'):
             errors.append('Project backlog execution policy differs from the WorkPacket')

@@ -80,11 +80,14 @@ class ReleaseControllerTests(unittest.TestCase):
         for root in (source, live, package / "preimages"):
             root.mkdir(parents=True, exist_ok=True)
         (source / "entry.py").write_bytes(b"candidate\n")
+        (source / "entry.py").chmod(0o640)
         channel = source.parents[1] / release.CHANNEL_CLIENT_SOURCE
         channel.parent.mkdir(parents=True, exist_ok=True)
         channel.write_bytes(b"channel candidate\n")
         (live / "entry.py").write_bytes(b"original\n")
+        (live / "entry.py").chmod(0o640)
         (package / "preimages" / "entry.py").write_bytes(b"original\n")
+        (package / "preimages" / "entry.py").chmod(0o640)
         value = manifest()
         value["runtime_root"] = str(live)
         value["files"] = [{
@@ -92,6 +95,8 @@ class ReleaseControllerTests(unittest.TestCase):
             "before_sha256": hashlib.sha256(b"original\n").hexdigest(),
             "candidate_sha256": hashlib.sha256(b"candidate\n").hexdigest(),
             "candidate_mode": 0o640, "preimage_mode": 0o640,
+            "preimage_uid": os.getuid(), "preimage_gid": os.getgid(),
+            "candidate_uid": os.getuid(), "candidate_gid": os.getgid(),
         }]
         path, digest = self.package(value)
         return value, source, live, package, path, digest
@@ -302,11 +307,7 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertFalse(result["ready"])
         self.assertTrue(any("erp_channel_client.json" in blocker for blocker in result["blockers"]))
 
-    def test_preflight_requires_approval_to_bind_all_exact_signed_envelopes(self):
-        value, source, _, _, path, digest = self.files()
-        receipts = self.root / "receipts"
-        receipts.mkdir()
-        trust, private, pins = self.pinned_trust()
+    def signed_pre_release_receipts(self, value, digest, receipts, private):
         client = value["erp_channel_client"]
         artifacts = {}
         for name in ("webui_db", "webui_db_wal", "webui_db_shm", "uploads",
@@ -373,6 +374,15 @@ class ReleaseControllerTests(unittest.TestCase):
                 sign(kind, approval_fields)
             else:
                 envelope_hashes[kind] = sign(kind, fields_by_kind[kind])
+        return sign, fields_by_kind, envelope_hashes, approval_fields
+
+    def test_preflight_requires_approval_to_bind_all_exact_signed_envelopes(self):
+        value, source, _, _, path, digest = self.files()
+        receipts = self.root / "receipts"
+        receipts.mkdir()
+        trust, private, pins = self.pinned_trust()
+        sign, fields_by_kind, envelope_hashes, approval_fields = (
+            self.signed_pre_release_receipts(value, digest, receipts, private))
         self.assertEqual(set(envelope_hashes), set(release.REQUIRED_RECEIPTS) - {"release_approval"})
         with patch.object(release, "verify_source_identity", return_value="a" * 40), \
              patch.object(release, "APPROVED_TRUST_DIR", trust), \
@@ -443,6 +453,75 @@ class ReleaseControllerTests(unittest.TestCase):
         (source / "entry.py").symlink_to(self.root / "elsewhere")
         with self.assertRaisesRegex(release.ReleaseBlocked, "symlink"):
             applier.validate_plan()
+
+    def test_file_plan_requires_owner_pins_and_rejects_drift_before_stop(self):
+        value, source, live, package, _, _ = self.files()
+        item = value["files"][0]
+        original = dict(item)
+        applier = release.ManifestFileApplier(value, source, package)
+        self.assertEqual(applier.validate_plan(), 1)
+        for field in ("preimage_uid", "preimage_gid", "candidate_uid", "candidate_gid"):
+            for invalid in ("missing", True, -1):
+                with self.subTest(field=field, invalid=invalid):
+                    item.clear()
+                    item.update(original)
+                    if invalid == "missing":
+                        del item[field]
+                    else:
+                        item[field] = invalid
+                    with self.assertRaisesRegex(release.ReleaseBlocked, "owner"):
+                        applier.validate_plan()
+        for field in ("preimage_uid", "preimage_gid", "candidate_uid", "candidate_gid"):
+            with self.subTest(field=field, drift="pinned owner"):
+                item.clear()
+                item.update(original)
+                item[field] += 1
+                with self.assertRaisesRegex(release.ReleaseBlocked, "owner"):
+                    applier.validate_plan()
+        item.clear()
+        item.update(original)
+        self.assertEqual(applier.validate_plan(), 1)
+        self.assertEqual((live / "entry.py").read_bytes(), b"original\n")
+
+    def test_apply_and_rollback_preserve_pinned_ownership(self):
+        value, source, live, package, _, digest = self.files()
+        applier = release.ManifestFileApplier(value, source, package)
+        self.assertEqual(applier.validate_plan(), 1)
+        journal = release.ReleaseJournal(
+            self.root / "ownership.journal.jsonl", digest,
+            value["worktree"]["head"], value["release_id"])
+        self.addCleanup(journal.close)
+        self.assertEqual(applier.apply(journal), 1)
+        installed = live / "entry.py"
+        self.assertEqual(installed.read_bytes(), b"candidate\n")
+        self.assertEqual((installed.stat().st_uid, installed.stat().st_gid),
+                         (value["files"][0]["candidate_uid"],
+                          value["files"][0]["candidate_gid"]))
+        self.assertTrue(applier.verify_installed())
+        self.assertEqual(applier.rollback(), ["entry.py"])
+        self.assertEqual(installed.read_bytes(), b"original\n")
+        self.assertEqual((installed.stat().st_uid, installed.stat().st_gid),
+                         (value["files"][0]["preimage_uid"],
+                          value["files"][0]["preimage_gid"]))
+
+    def test_installed_readback_rejects_owner_drift(self):
+        value, source, live, package, _, _ = self.files()
+        installed = live / "entry.py"
+        installed.write_bytes(b"candidate\n")
+        installed.chmod(0o640)
+        applier = release.ManifestFileApplier(value, source, package)
+        self.assertTrue(applier.verify_installed())
+        original = dict(value["files"][0])
+        for field in ("candidate_uid", "candidate_gid"):
+            with self.subTest(field=field):
+                value["files"][0].clear()
+                value["files"][0].update(original)
+                value["files"][0][field] += 1
+                with self.assertRaisesRegex(release.ReleaseBlocked, "owner"):
+                    applier.verify_installed()
+        value["files"][0].clear()
+        value["files"][0].update(original)
+        self.assertTrue(applier.verify_installed())
 
     def test_file_plan_blocks_missing_live_import_before_a_stop(self):
         value, source, live, package, _, _ = self.files()
@@ -613,65 +692,341 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertIn("file_intent", journal.path.read_text())
         self.assertNotIn("file_confirmed", journal.path.read_text())
 
-    def test_post_release_acceptance_requires_one_erp_result_and_no_duplicate(self):
-        value = manifest()
-        path, digest = self.package(value)
+    def deployed_journal_entries(self, value, digest):
+        identity = {"release_id": value["release_id"],
+                    "commit": value["worktree"]["head"], "manifest_sha256": digest}
+        phases = [
+            ("opened", identity),
+            ("acquire_intent", {"owner_id": "operator@example.invalid",
+                                "maintenance_epoch": 1}),
+            ("acquire_confirmed", {}),
+            ("stop_intent", {"service": release.CORE_SERVICE}),
+            ("stop_confirmed", {"service": release.CORE_SERVICE}),
+        ]
+        for item in value["files"]:
+            fields = {"path": item["path"], "operation": item["operation"]}
+            phases.extend((("file_intent", fields), ("file_confirmed", fields)))
+        phases.extend((
+            ("start_intent", {"service": release.CORE_SERVICE}),
+            ("start_confirmed", {"service": release.CORE_SERVICE}),
+            ("deployment_verified", identity),
+            ("release_intent", {}),
+            ("deployed", {**identity, "applied": len(value["files"])}),
+        ))
+        return [{"phase": phase, "at_ns": index + 1, **fields}
+                for index, (phase, fields) in enumerate(phases)]
+
+    def write_deployed_journal(self, path, entries):
+        path.write_text("".join(json.dumps(item, sort_keys=True) + "\n"
+                                for item in entries))
+        path.chmod(0o600)
+
+    def acceptance_fixture(self, *, expected_absence=None):
+        value, source, live, _, path, digest = self.files()
+        if expected_absence is not None:
+            value["expected_absence"] = expected_absence
+            path, digest = self.package(value)
+        (live / "entry.py").write_bytes(b"candidate\n")
+        (live / "entry.py").chmod(0o640)
         receipts = self.root / "receipts"
         receipts.mkdir()
         trust, private, pins = self.pinned_trust()
-        identity = {"release_id": value["release_id"], "commit": "a" * 40,
-                    "manifest_sha256": digest}
+        sign_pre, pre_fields, evidence_hashes, approval_fields = (
+            self.signed_pre_release_receipts(value, digest, receipts, private))
+        identity = {"release_id": value["release_id"],
+                    "commit": value["worktree"]["head"], "manifest_sha256": digest}
+        entries = self.deployed_journal_entries(value, digest)
+        journal = receipts / (value["release_id"] + ".journal.jsonl")
+        self.write_deployed_journal(journal, entries)
 
-        def sign(kind, fields):
-            signer = private[kind]
+        class Actions:
+            def __init__(self, deployed):
+                self.deployed = deployed
+
+            def read_deployed_identity(self):
+                return self.deployed
+
+        actions = Actions(identity)
+
+        def sign_post(kind, fields):
             receipt = {"schema": "abit.dot-only.release-receipt.v1", "kind": kind,
                        "status": "accepted" if kind == "erp_readback" else "dispatched",
                        "release_id": value["release_id"], "manifest_sha256": digest,
-                       "commit": "a" * 40, "deployed_commit": "a" * 40, **fields}
+                       "commit": identity["commit"], "deployed_commit": identity["commit"],
+                       **fields}
             (receipts / (kind + ".json")).write_text(json.dumps({
                 "receipt": receipt,
-                "signature": base64.b64encode(signer.sign(release.canonical_json(receipt))).decode(),
+                "signature": base64.b64encode(
+                    private[kind].sign(release.canonical_json(receipt))).decode(),
             }))
 
-        valid = {"erp_channel_client_sha256": value["erp_channel_client"]["source_sha256"],
-                 "site_id": value["native_erp_site_id"],
-                 "task_id": "TASK-fixture-canary", "readback_verified": True,
-                 "result_count": 1, "duplicate_count": 0, "original_run_id": "run-fixture"}
-        sign("erp_readback", valid)
-        sign("successor", {})
-        with self.assertRaisesRegex(release.ReleaseBlocked, "not pinned"):
-            release.verify_acceptance(path, digest, receipts, trust, identity)
-        with patch.object(release, "APPROVED_TRUST_DIR", trust), \
-             patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()), \
-             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, pins, clear=True):
-            self.assertTrue(release.verify_acceptance(path, digest, receipts, trust, identity)["accepted"])
-            with self.assertRaisesRegex(release.ReleaseBlocked, "deployed identity"):
-                release.verify_acceptance(path, digest, receipts, trust,
-                                          {**identity, "commit": "b" * 40})
-            invalid_receipts = (
-                ("wrong client", {**valid, "erp_channel_client_sha256": "0" * 64}),
-                ("wrong site", {**valid, "site_id": "another-erp-site"}),
-                ("missing site", {key: item for key, item in valid.items() if key != "site_id"}),
-                ("duplicate result", {**valid, "duplicate_count": 1}),
-                ("boolean result", {**valid, "result_count": True}),
-                ("float result", {**valid, "result_count": 1.0}),
-                ("string result", {**valid, "result_count": "1"}),
-                ("boolean duplicate", {**valid, "duplicate_count": False}),
-                ("float duplicate", {**valid, "duplicate_count": 0.0}),
-                ("string duplicate", {**valid, "duplicate_count": "0"}),
-                ("boolean task", {**valid, "task_id": True}),
-                ("integer task", {**valid, "task_id": 1}),
-                ("boolean run", {**valid, "original_run_id": True}),
-                ("integer run", {**valid, "original_run_id": 1}),
-            )
-            for label, fields in invalid_receipts:
-                with self.subTest(label=label):
-                    sign("erp_readback", fields)
-                    with self.assertRaisesRegex(release.ReleaseBlocked, "ERP canary"):
-                        release.verify_acceptance(path, digest, receipts, trust, identity)
-            sign("erp_readback", valid)
-            self.assertEqual(release.verify_acceptance(path, digest, receipts, trust,
-                                                       identity)["duplicate_count"], 0)
+        canary = {
+            "erp_channel_client_sha256": value["erp_channel_client"]["source_sha256"],
+            "site_id": value["native_erp_site_id"],
+            "task_id": "TASK-fixture-canary", "readback_verified": True,
+            "result_count": 1, "duplicate_count": 0, "original_run_id": "run-fixture",
+        }
+        sign_post("erp_readback", canary)
+        sign_post("successor", {})
+        return {
+            "value": value, "source": source, "live": live, "path": path,
+            "digest": digest, "receipts": receipts, "trust": trust, "pins": pins,
+            "identity": identity, "entries": entries, "journal": journal,
+            "actions": actions, "sign_pre": sign_pre, "pre_fields": pre_fields,
+            "evidence_hashes": evidence_hashes, "approval_fields": approval_fields,
+            "sign_post": sign_post, "canary": canary,
+        }
+
+    def approve_acceptance_fixture(self, fixture):
+        patchers = (
+            patch.object(release, "APPROVED_CORE_ACTIVATION", fixture["actions"]),
+            patch.object(release, "APPROVED_TRUST_DIR", fixture["trust"]),
+            patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()),
+            patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, fixture["pins"], clear=True),
+        )
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def accept_fixture(self, fixture, *, actions=None):
+        return release.verify_acceptance(
+            fixture["path"], fixture["digest"], fixture["receipts"], fixture["trust"],
+            fixture["source"], actions=fixture["actions"] if actions is None else actions)
+
+    def test_post_release_acceptance_requires_one_erp_result_and_no_duplicate(self):
+        fixture = self.acceptance_fixture()
+        with patch.object(release, "APPROVED_CORE_ACTIVATION", fixture["actions"]):
+            with self.assertRaisesRegex(release.ReleaseBlocked, "not pinned"):
+                self.accept_fixture(fixture)
+        self.approve_acceptance_fixture(fixture)
+        accepted = self.accept_fixture(fixture)
+        self.assertTrue(accepted["accepted"])
+        self.assertEqual(accepted["release_id"], fixture["value"]["release_id"])
+        self.assertEqual(accepted["commit"], fixture["identity"]["commit"])
+        self.assertEqual(accepted["manifest_sha256"], fixture["digest"])
+        self.assertEqual(accepted["canary_task_id"], fixture["canary"]["task_id"])
+        self.assertEqual(accepted["original_run_id"], fixture["canary"]["original_run_id"])
+        self.assertEqual(accepted["duplicate_count"], 0)
+
+        valid = fixture["canary"]
+        invalid_receipts = (
+            ("wrong client", {**valid, "erp_channel_client_sha256": "0" * 64}),
+            ("wrong site", {**valid, "site_id": "another-erp-site"}),
+            ("missing site", {key: item for key, item in valid.items() if key != "site_id"}),
+            ("duplicate result", {**valid, "duplicate_count": 1}),
+            ("boolean result", {**valid, "result_count": True}),
+            ("float result", {**valid, "result_count": 1.0}),
+            ("string result", {**valid, "result_count": "1"}),
+            ("boolean duplicate", {**valid, "duplicate_count": False}),
+            ("float duplicate", {**valid, "duplicate_count": 0.0}),
+            ("string duplicate", {**valid, "duplicate_count": "0"}),
+            ("boolean task", {**valid, "task_id": True}),
+            ("integer task", {**valid, "task_id": 1}),
+            ("invalid task", {**valid, "task_id": "../other-task"}),
+            ("boolean run", {**valid, "original_run_id": True}),
+            ("integer run", {**valid, "original_run_id": 1}),
+            ("invalid run", {**valid, "original_run_id": "../other-run"}),
+            ("unverified readback", {**valid, "readback_verified": False}),
+        )
+        for label, fields in invalid_receipts:
+            with self.subTest(label=label):
+                fixture["sign_post"]("erp_readback", fields)
+                with self.assertRaisesRegex(release.ReleaseBlocked, "ERP canary"):
+                    self.accept_fixture(fixture)
+        fixture["sign_post"]("erp_readback", valid)
+        self.assertEqual(self.accept_fixture(fixture)["duplicate_count"], 0)
+
+    def test_acceptance_rejects_missing_partial_held_or_changed_journal(self):
+        fixture = self.acceptance_fixture()
+        self.approve_acceptance_fixture(fixture)
+        self.assertTrue(self.accept_fixture(fixture)["accepted"])
+        path = fixture["journal"]
+        entries = fixture["entries"]
+        path.unlink()
+        with self.assertRaisesRegex(release.ReleaseBlocked, "journal"):
+            self.accept_fixture(fixture)
+        alternate = self.root / "alternate.journal.jsonl"
+        self.write_deployed_journal(alternate, entries)
+        path.symlink_to(alternate)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "journal"):
+            self.accept_fixture(fixture)
+        path.unlink()
+        for label, changed in (
+            ("partial", entries[:-1]),
+            ("held", entries + [{"phase": "held_for_operator_reconciliation",
+                                  "at_ns": len(entries) + 1}]),
+            ("wrong commit", [{**entries[0], "commit": "b" * 40}, *entries[1:]]),
+            ("wrong owner", [entries[0],
+                             {**entries[1], "owner_id": "other-operator"},
+                             *entries[2:]]),
+            ("boolean epoch", [entries[0],
+                               {**entries[1], "maintenance_epoch": True},
+                               *entries[2:]]),
+            ("boolean applied", [*entries[:-1], {**entries[-1], "applied": True}]),
+            ("missing confirmation", [*entries[:4], *entries[5:]]),
+        ):
+            with self.subTest(label=label):
+                self.write_deployed_journal(path, changed)
+                with self.assertRaisesRegex(release.ReleaseBlocked, "journal"):
+                    self.accept_fixture(fixture)
+        self.write_deployed_journal(path, entries)
+        path.write_bytes(path.read_bytes().rstrip(b"\n"))
+        with self.assertRaisesRegex(release.ReleaseBlocked, "journal"):
+            self.accept_fixture(fixture)
+        self.write_deployed_journal(path, entries)
+        self.assertTrue(self.accept_fixture(fixture)["accepted"])
+
+    def test_acceptance_rechecks_approval_adapter_live_identity_and_installed_files(self):
+        fixture = self.acceptance_fixture()
+        self.approve_acceptance_fixture(fixture)
+        self.assertTrue(self.accept_fixture(fixture)["accepted"])
+        with self.assertRaisesRegex(release.ReleaseBlocked, "activation adapter"):
+            self.accept_fixture(fixture, actions=object())
+
+        actions = fixture["actions"]
+        actions.deployed = {**fixture["identity"], "commit": "b" * 40}
+        with self.assertRaisesRegex(release.ReleaseBlocked, "deployed identity"):
+            self.accept_fixture(fixture)
+        actions.deployed = fixture["identity"]
+
+        installed = fixture["live"] / "entry.py"
+        installed.write_bytes(b"drifted\n")
+        with self.assertRaisesRegex(release.ReleaseBlocked, "installed candidate"):
+            self.accept_fixture(fixture)
+        installed.write_bytes(b"candidate\n")
+        installed.chmod(0o644)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "installed candidate"):
+            self.accept_fixture(fixture)
+        installed.chmod(0o640)
+
+        approval = fixture["receipts"] / "release_approval.json"
+        original_approval = approval.read_bytes()
+        approval.unlink()
+        with self.assertRaisesRegex(release.ReleaseBlocked, "release approval evidence"):
+            self.accept_fixture(fixture)
+        approval.write_bytes(original_approval)
+
+        fixture["sign_pre"]("qa", {**fixture["pre_fields"]["qa"],
+                                   "reissued_note": "changed signed evidence"})
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "bind every prior signed evidence envelope"):
+            self.accept_fixture(fixture)
+        fixture["sign_pre"]("qa", fixture["pre_fields"]["qa"])
+        self.assertEqual(release.sha256_file(fixture["receipts"] / "qa.json"),
+                         fixture["evidence_hashes"]["qa"])
+
+        fixture["sign_pre"]("release_approval", {
+            **fixture["approval_fields"],
+            "evidence_envelope_sha256": {
+                kind: digest for kind, digest in fixture["evidence_hashes"].items()
+                if kind != "qa"
+            },
+        })
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "bind every prior signed evidence envelope"):
+            self.accept_fixture(fixture)
+        approval.write_bytes(original_approval)
+        self.assertTrue(self.accept_fixture(fixture)["accepted"])
+
+    def test_acceptance_rejects_expected_absence_restored_behind_symlink(self):
+        fixture = self.acceptance_fixture(expected_absence=[
+            {"expected": "absent", "path": "utils/retired.py"},
+        ])
+        self.approve_acceptance_fixture(fixture)
+        self.assertTrue(self.accept_fixture(fixture)["accepted"])
+        restored = self.root / "outside-retired"
+        restored.mkdir()
+        (restored / "retired.py").write_text("RESTORED = True\n")
+        (fixture["live"] / "utils").symlink_to(restored, target_is_directory=True)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "symlink"):
+            self.accept_fixture(fixture)
+
+    def test_acceptance_rejects_unplanned_symlinked_runtime_directory(self):
+        fixture = self.acceptance_fixture()
+        self.approve_acceptance_fixture(fixture)
+        self.assertTrue(self.accept_fixture(fixture)["accepted"])
+        outside = self.root / "outside-unplanned"
+        outside.mkdir()
+        (outside / "other.py").write_text("UNPLANNED = True\n")
+        (fixture["live"] / "unplanned").symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "symlink"):
+            self.accept_fixture(fixture)
+
+    def deleted_nested_applier(self):
+        value, source, live, package, _, _ = self.files()
+        (source / "entry.py").unlink()
+        live_nested = live / "utils"
+        preimage_nested = package / "preimages" / "utils"
+        live_nested.mkdir()
+        preimage_nested.mkdir()
+        (live / "entry.py").rename(live_nested / "entry.py")
+        (package / "preimages" / "entry.py").rename(preimage_nested / "entry.py")
+        item = value["files"][0]
+        item["path"] = "utils/entry.py"
+        item["operation"] = "delete"
+        for field in ("candidate_sha256", "candidate_mode",
+                      "candidate_uid", "candidate_gid"):
+            item.pop(field, None)
+        _, digest = self.package(value)
+        applier = release.ManifestFileApplier(value, source, package)
+        self.assertEqual(applier.validate_plan(), 1)
+        journal = release.ReleaseJournal(
+            self.root / "delete.journal.jsonl", digest,
+            value["worktree"]["head"], value["release_id"])
+        self.addCleanup(journal.close)
+        self.assertEqual(applier.apply(journal), 1)
+        self.assertFalse((live_nested / "entry.py").exists())
+        return applier, live_nested / "entry.py", preimage_nested / "entry.py"
+
+    def test_delete_rollback_rejects_dangling_final_symlink(self):
+        applier, live_path, preimage = self.deleted_nested_applier()
+        outside = self.root / "outside-dangling.py"
+        live_path.symlink_to(outside)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "symlink"):
+            applier.rollback()
+        self.assertTrue(live_path.is_symlink())
+        self.assertEqual(os.readlink(live_path), str(outside))
+        self.assertFalse(outside.exists())
+        self.assertEqual(len(applier.applied), 1)
+
+    def test_delete_rollback_rejects_symlinked_parent_without_outside_write(self):
+        applier, live_path, preimage = self.deleted_nested_applier()
+        parent = live_path.parent
+        parent.rmdir()
+        outside = self.root / "outside-directory"
+        outside.mkdir()
+        marker = outside / "marker.txt"
+        marker.write_text("unchanged\n")
+        parent.symlink_to(outside, target_is_directory=True)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "symlink"):
+            applier.rollback()
+        self.assertTrue(parent.is_symlink())
+        self.assertEqual(marker.read_text(), "unchanged\n")
+        self.assertFalse((outside / "entry.py").exists())
+        self.assertEqual(len(applier.applied), 1)
+
+    def test_delete_rollback_rejects_symlinked_preimage(self):
+        applier, live_path, preimage = self.deleted_nested_applier()
+        original = preimage.read_bytes()
+        outside = self.root / "outside-preimage.py"
+        outside.write_bytes(original)
+        preimage.unlink()
+        preimage.symlink_to(outside)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "symlink"):
+            applier.rollback()
+        self.assertFalse(live_path.exists())
+        self.assertEqual(outside.read_bytes(), original)
+        self.assertTrue(preimage.is_symlink())
+        self.assertEqual(len(applier.applied), 1)
+
+    def test_delete_rollback_rejects_mutated_preimage(self):
+        applier, live_path, preimage = self.deleted_nested_applier()
+        preimage.write_bytes(b"tampered rollback bytes\n")
+        with self.assertRaisesRegex(release.ReleaseBlocked, "preimage"):
+            applier.rollback()
+        self.assertFalse(live_path.exists())
+        self.assertEqual(preimage.read_bytes(), b"tampered rollback bytes\n")
+        self.assertEqual(len(applier.applied), 1)
 
     def test_rollback_rejects_unknown_operation_without_clearing_state(self):
         value, source, live, package, _, _ = self.files()

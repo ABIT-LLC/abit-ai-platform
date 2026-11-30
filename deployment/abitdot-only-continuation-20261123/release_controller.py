@@ -320,23 +320,17 @@ def verify_source_identity(manifest: dict, source_root: Path) -> str:
     return commit
 
 
-def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, public_key_path: Path,
-              source_root: Path, *, check_services: bool = True) -> dict:
+def _verify_required_receipts(manifest: dict, digest: str, receipts_dir: Path,
+                              trust_dir: Path, commit: str) -> tuple[dict, list[str]]:
+    """Recheck the exact signed approval set without revisiting live preimages."""
     blockers = []
-    try:
-        manifest, digest = load_manifest(manifest_path, expected_sha256)
-        commit = verify_source_identity(manifest, source_root)
-        ManifestFileApplier(manifest, source_root, manifest_path.parent).validate_plan()
-        verify_erp_channel_client_source(manifest, source_root)
-    except Exception as error:
-        return {"ready": False, "manifest_sha256": None, "blockers": [str(error)]}
     receipts = {}
     verified_envelope_sha256 = {}
     for kind in REQUIRED_RECEIPTS:
         path = receipts_dir / (kind + ".json")
         try:
             receipt, envelope_sha256 = verify_signed_receipt(
-                path, _trusted_key(public_key_path, kind), kind=kind,
+                path, _trusted_key(trust_dir, kind), kind=kind,
                 manifest_sha256=digest, commit=commit, include_envelope_sha256=True)
             if receipt.get("release_id") != manifest["release_id"]:
                 raise ValueError(f"{kind}: receipt is not bound to this exact release ID")
@@ -392,11 +386,27 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
     independent = ("operator_recovery", "independent_review", "azure_ci", "erp_dependencies",
                    "erp_channel_client", "qa", "release_approval")
     try:
-        fingerprints = [sha256_file(_trusted_key(public_key_path, kind)) for kind in independent]
+        fingerprints = [sha256_file(_trusted_key(trust_dir, kind)) for kind in independent]
         if len(set(fingerprints)) != len(fingerprints):
             blockers.append("operator, review, CI, ERP dependencies, QA and approval must use distinct trusted signing keys")
     except Exception as error:
         blockers.append(str(error))
+    return receipts, blockers
+
+
+def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, public_key_path: Path,
+              source_root: Path, *, check_services: bool = True) -> dict:
+    blockers = []
+    try:
+        manifest, digest = load_manifest(manifest_path, expected_sha256)
+        commit = verify_source_identity(manifest, source_root)
+        ManifestFileApplier(manifest, source_root, manifest_path.parent).validate_plan()
+        verify_erp_channel_client_source(manifest, source_root)
+    except Exception as error:
+        return {"ready": False, "manifest_sha256": None, "blockers": [str(error)]}
+    receipts, receipt_blockers = _verify_required_receipts(
+        manifest, digest, receipts_dir, public_key_path, commit)
+    blockers.extend(receipt_blockers)
     if APPROVED_CORE_ACTIVATION is None:
         blockers.append("approved authenticated Core-only activation adapter is unavailable")
     if check_services:
@@ -408,11 +418,101 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
             "commit": commit, "receipts": sorted(receipts), "blockers": blockers}
 
 
+def _read_release_journal(path: Path) -> bytes:
+    """Read a private, bounded, regular journal without following a symlink."""
+    if path.parent.is_symlink() or not path.parent.is_dir():
+        raise ReleaseBlocked("release journal directory is unavailable")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), flags)
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_size < 1
+                    or before.st_size > 4 * 1024 * 1024
+                    or before.st_nlink != 1 or before.st_uid != os.geteuid()
+                    or stat.S_IMODE(before.st_mode) != 0o600):
+                raise ReleaseBlocked("release journal is not a bounded private regular file")
+            chunks, remaining = [], before.st_size
+            while remaining:
+                block = os.read(fd, min(8192, remaining))
+                if not block:
+                    break
+                chunks.append(block)
+                remaining -= len(block)
+            after = os.fstat(fd)
+            raw = b"".join(chunks)
+            if (remaining or before.st_size != after.st_size
+                    or before.st_mtime_ns != after.st_mtime_ns
+                    or not raw.endswith(b"\n")):
+                raise ReleaseBlocked("release journal is incomplete or changed during read")
+            return raw
+        finally:
+            os.close(fd)
+    except ReleaseBlocked:
+        raise
+    except OSError as error:
+        raise ReleaseBlocked("release journal is unavailable") from error
+
+
+def verify_deployment_journal(path: Path, manifest: dict, digest: str,
+                              commit: str, owner: str, epoch: int) -> None:
+    """Require the complete successful operation ledger; any unknown outcome blocks."""
+    raw = _read_release_journal(path)
+    expected_identity = {"release_id": manifest["release_id"], "commit": commit,
+                         "manifest_sha256": digest}
+    expected = [
+        ("opened", expected_identity),
+        ("acquire_intent", {"owner_id": owner, "maintenance_epoch": epoch}),
+        ("acquire_confirmed", {}),
+        ("stop_intent", {"service": CORE_SERVICE}),
+        ("stop_confirmed", {"service": CORE_SERVICE}),
+    ]
+    for item in manifest["files"]:
+        fields = {"path": item["path"], "operation": item["operation"]}
+        expected.extend((("file_intent", fields), ("file_confirmed", fields)))
+    expected.extend((
+        ("start_intent", {"service": CORE_SERVICE}),
+        ("start_confirmed", {"service": CORE_SERVICE}),
+        ("deployment_verified", expected_identity),
+        ("release_intent", {}),
+        ("deployed", {**expected_identity, "applied": len(manifest["files"])}),
+    ))
+    lines = raw.splitlines()
+    if len(lines) != len(expected):
+        raise ReleaseBlocked("release journal lacks the exact successful phase sequence")
+    try:
+        entries = [json.loads(line, object_pairs_hook=_unique_object) for line in lines]
+    except (ValueError, UnicodeDecodeError) as error:
+        raise ReleaseBlocked("release journal contains invalid JSON") from error
+    for entry, (phase, fields) in zip(entries, expected):
+        if (not isinstance(entry, dict) or entry.get("phase") != phase
+                or type(entry.get("at_ns")) is not int or entry["at_ns"] <= 0
+                or set(entry) != {"phase", "at_ns", *fields}
+                or any(type(entry.get(key)) is not type(value) or entry.get(key) != value
+                       for key, value in fields.items())):
+            raise ReleaseBlocked("release journal contains an incomplete or changed phase: " + phase)
+
+
 def verify_acceptance(manifest_path: Path, expected_sha256: str, receipts_dir: Path,
-                      trust_dir: Path, deployed_identity: dict) -> dict:
+                      trust_dir: Path, source_root: Path, *, actions) -> dict:
+    """Read live deployment state and signed evidence before accepting one ERP result."""
+    if APPROVED_CORE_ACTIVATION is None or actions is not APPROVED_CORE_ACTIVATION:
+        raise ReleaseBlocked("approved authenticated Core-only activation adapter is unavailable")
     manifest, digest = load_manifest(manifest_path, expected_sha256)
     commit = manifest["worktree"]["head"]
-    if deployed_identity != {"release_id": manifest["release_id"], "commit": commit, "manifest_sha256": digest}:
+    required, blockers = _verify_required_receipts(manifest, digest, receipts_dir, trust_dir, commit)
+    if blockers:
+        raise ReleaseBlocked("release approval evidence is incomplete: " + "; ".join(blockers))
+    owner, epoch = operator_binding(required["operator_recovery"])
+    verify_deployment_journal(
+        receipts_dir / (manifest["release_id"] + ".journal.jsonl"),
+        manifest, digest, commit, owner, epoch)
+    if ManifestFileApplier(manifest, source_root, manifest_path.parent).verify_installed() is not True:
+        raise ReleaseBlocked("installed candidate readback failed")
+    deployed_identity = actions.read_deployed_identity()
+    expected_identity = {"release_id": manifest["release_id"], "commit": commit,
+                         "manifest_sha256": digest}
+    if deployed_identity != expected_identity:
         raise ReleaseBlocked("deployed identity does not match the exact release")
     receipts = {}
     for kind in POST_RELEASE_RECEIPTS:
@@ -447,7 +547,17 @@ class ReleaseJournal:
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         self.fd = os.open(str(path), flags, 0o600)
         self.path = path
-        self.record("opened", manifest_sha256=manifest_sha256, commit=commit, release_id=release_id)
+        try:
+            os.fchmod(self.fd, 0o600)
+            self.record("opened", manifest_sha256=manifest_sha256, commit=commit, release_id=release_id)
+            directory_fd = os.open(str(path.parent), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
+        except Exception:
+            self.close()
+            raise
 
     def record(self, phase: str, **details):
         line = canonical_json({"phase": phase, "at_ns": time.time_ns(), **details}) + b"\n"
@@ -501,8 +611,18 @@ class ManifestFileApplier:
             if operation not in ("replace", "create", "delete"):
                 raise ReleaseBlocked("unknown release operation: " + str(operation))
             if operation in ("replace", "delete"):
-                if not live.is_file() or sha256_file(live) != item.get("before_sha256"):
-                    raise ReleaseBlocked("live preimage drift: " + rel)
+                if (any(type(item.get(key)) is not int or not 0 <= item[key] < 2**31
+                        for key in ("preimage_uid", "preimage_gid"))
+                        or type(item.get("preimage_mode")) is not int
+                        or not 0o400 <= item["preimage_mode"] <= 0o777):
+                    raise ReleaseBlocked("preimage owner or mode is not pinned: " + rel)
+                info = live.lstat()
+                if (not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != item["preimage_uid"]
+                        or info.st_gid != item["preimage_gid"]
+                        or stat.S_IMODE(info.st_mode) != item["preimage_mode"]
+                        or sha256_file(live) != item.get("before_sha256")):
+                    raise ReleaseBlocked("live preimage hash, owner or mode drift: " + rel)
                 if not preimage.is_file() or sha256_file(preimage) != item.get("before_sha256"):
                     raise ReleaseBlocked("sealed rollback preimage missing or changed: " + rel)
             elif live.exists():
@@ -510,9 +630,21 @@ class ManifestFileApplier:
             if operation in ("replace", "create"):
                 if not source.is_file() or sha256_file(source) != item.get("candidate_sha256"):
                     raise ReleaseBlocked("candidate source hash mismatch: " + rel)
-                if (type(item.get("candidate_mode")) is not int or
-                        not 0o400 <= item["candidate_mode"] <= 0o777):
-                    raise ReleaseBlocked("candidate file mode is invalid: " + rel)
+                if (type(item.get("candidate_mode")) is not int
+                        or not 0o400 <= item["candidate_mode"] <= 0o777
+                        or any(type(item.get(key)) is not int or not 0 <= item[key] < 2**31
+                               for key in ("candidate_uid", "candidate_gid"))):
+                    raise ReleaseBlocked("candidate file mode or owner is not pinned: " + rel)
+                if operation == "replace":
+                    if (item["candidate_uid"] != item["preimage_uid"]
+                            or item["candidate_gid"] != item["preimage_gid"]):
+                        raise ReleaseBlocked("replacement changes the pinned file owner: " + rel)
+                else:
+                    parent = live.parent.lstat()
+                    if (not stat.S_ISDIR(parent.st_mode)
+                            or parent.st_uid != item["candidate_uid"]
+                            or parent.st_gid != item["candidate_gid"]):
+                        raise ReleaseBlocked("new file parent owner drift: " + rel)
             elif source.exists():
                 raise ReleaseBlocked("deleted source path still exists: " + rel)
         self.validate_expected_absence()
@@ -572,8 +704,23 @@ class ManifestFileApplier:
                     or info.st_size != item.get("size_bytes")
                     or sha256_file(path) != item.get("sha256")):
                 raise ReleaseBlocked("preserved runtime lineage drift: " + rel)
-        installed = {path.relative_to(self.live_root).as_posix()
-                     for path in self.live_root.rglob("*.py") if path.is_file()}
+        def walk_error(error):
+            raise ReleaseBlocked("runtime inventory walk failed") from error
+
+        installed = set()
+        for directory, dirnames, filenames in os.walk(
+                self.live_root, followlinks=False, onerror=walk_error):
+            for name in dirnames + filenames:
+                path = Path(directory) / name
+                try:
+                    info = path.lstat()
+                except OSError as error:
+                    raise ReleaseBlocked("runtime inventory entry is unavailable") from error
+                if stat.S_ISLNK(info.st_mode):
+                    raise ReleaseBlocked("runtime inventory has a symlink: "
+                                         + path.relative_to(self.live_root).as_posix())
+                if name.endswith(".py") and stat.S_ISREG(info.st_mode):
+                    installed.add(path.relative_to(self.live_root).as_posix())
         if installed - planned != seen:
             raise ReleaseBlocked("unplanned Python runtime inventory drift")
         return len(modules)
@@ -652,14 +799,39 @@ class ManifestFileApplier:
         return True
 
     def verify_installed(self):
+        files = self.manifest.get("files")
+        if not isinstance(files, list) or not files or len(files) > 500:
+            raise ReleaseBlocked("installed release file plan is empty or unbounded")
+        seen = set()
+        for item in files:
+            if not isinstance(item, dict):
+                raise ReleaseBlocked("invalid installed release file operation")
+            rel, operation = item.get("path"), item.get("operation")
+            _safe_release_path(self.live_root, rel)
+            if rel in seen or operation not in ("replace", "create", "delete"):
+                raise ReleaseBlocked("duplicate or unknown installed release operation: " + str(rel))
+            seen.add(rel)
+        self.validate_expected_absence()
         self.validate_preserved_lineage()
-        for item in self.manifest["files"]:
-            live = _safe_release_path(self.live_root, item["path"])
-            if item["operation"] == "delete":
+        for item in files:
+            rel, operation = item["path"], item["operation"]
+            live = _safe_release_path(self.live_root, rel)
+            if operation == "delete":
                 if live.exists():
-                    raise ReleaseBlocked("deleted release path was restored: " + item["path"])
-            elif not live.is_file() or sha256_file(live) != item["candidate_sha256"]:
-                raise ReleaseBlocked("installed candidate hash mismatch: " + item["path"])
+                    raise ReleaseBlocked("deleted release path was restored: " + rel)
+            else:
+                if (type(item.get("candidate_mode")) is not int
+                        or not 0o400 <= item["candidate_mode"] <= 0o777
+                        or any(type(item.get(key)) is not int or not 0 <= item[key] < 2**31
+                               for key in ("candidate_uid", "candidate_gid"))):
+                    raise ReleaseBlocked("installed candidate mode or owner is invalid: " + rel)
+                info = live.lstat()
+                if (not stat.S_ISREG(info.st_mode)
+                        or sha256_file(live) != item.get("candidate_sha256")
+                        or stat.S_IMODE(info.st_mode) != item["candidate_mode"]
+                        or info.st_uid != item.get("candidate_uid")
+                        or info.st_gid != item.get("candidate_gid")):
+                    raise ReleaseBlocked("installed candidate hash, mode or owner mismatch: " + rel)
         return True
 
     def apply(self, journal: ReleaseJournal):
@@ -671,15 +843,24 @@ class ManifestFileApplier:
             preimage = self.package_root / "preimages" / rel
             operation = item["operation"]
             if operation in ("replace", "delete"):
-                if not live.is_file() or sha256_file(live) != item["before_sha256"]:
-                    raise ReleaseBlocked("live preimage drift: " + rel)
+                info = live.lstat()
+                if (not stat.S_ISREG(info.st_mode)
+                        or sha256_file(live) != item["before_sha256"]
+                        or stat.S_IMODE(info.st_mode) != item["preimage_mode"]
+                        or info.st_uid != item["preimage_uid"]
+                        or info.st_gid != item["preimage_gid"]):
+                    raise ReleaseBlocked("live preimage hash, mode or owner drift: " + rel)
                 if not preimage.is_file() or sha256_file(preimage) != item["before_sha256"]:
                     raise ReleaseBlocked("sealed rollback preimage missing or changed: " + rel)
             if operation in ("replace", "create"):
                 if not source.is_file() or sha256_file(source) != item["candidate_sha256"]:
                     raise ReleaseBlocked("candidate source hash mismatch: " + rel)
-            if operation == "create" and live.exists():
-                raise ReleaseBlocked("create target unexpectedly exists: " + rel)
+            if operation == "create":
+                parent = live.parent.lstat()
+                if (live.exists() or not stat.S_ISDIR(parent.st_mode)
+                        or parent.st_uid != item["candidate_uid"]
+                        or parent.st_gid != item["candidate_gid"]):
+                    raise ReleaseBlocked("create target or parent owner drift: " + rel)
             if operation not in ("replace", "create", "delete"):
                 raise ReleaseBlocked("unknown release operation: " + str(operation))
             live.parent.mkdir(parents=True, exist_ok=True)
@@ -688,19 +869,28 @@ class ManifestFileApplier:
                 live.unlink()
             else:
                 fd, temp_name = tempfile.mkstemp(prefix=".abit-release-", dir=str(live.parent))
-                os.close(fd)
                 temp = Path(temp_name)
                 try:
+                    os.fchown(fd, item["candidate_uid"], item["candidate_gid"])
+                    os.close(fd)
+                    fd = -1
                     shutil.copyfile(source, temp)
-                    os.chmod(temp, item.get("candidate_mode", item.get("preimage_mode", 0o640)))
+                    os.chmod(temp, item["candidate_mode"])
                     with temp.open("rb") as stream:
                         os.fsync(stream.fileno())
                     os.replace(temp, live)
                 finally:
+                    if fd >= 0:
+                        os.close(fd)
                     if temp.exists():
                         temp.unlink()
-                if sha256_file(live) != item["candidate_sha256"]:
-                    raise ReleaseBlocked("installed candidate hash mismatch: " + rel)
+                info = live.lstat()
+                if (not stat.S_ISREG(info.st_mode)
+                        or sha256_file(live) != item["candidate_sha256"]
+                        or stat.S_IMODE(info.st_mode) != item["candidate_mode"]
+                        or info.st_uid != item["candidate_uid"]
+                        or info.st_gid != item["candidate_gid"]):
+                    raise ReleaseBlocked("installed candidate hash, mode or owner mismatch: " + rel)
             journal.record("file_confirmed", path=rel, operation=operation)
             self.applied.append(item)
         return len(self.applied)
@@ -709,21 +899,29 @@ class ManifestFileApplier:
         restored = []
         for item in reversed(self.applied):
             rel = item["path"]
-            live = self.live_root / rel
-            preimage = self.package_root / "preimages" / rel
+            live = _safe_release_path(self.live_root, rel)
+            preimage = _safe_release_path(self.package_root / "preimages", rel)
             operation = item["operation"]
-            if operation == "replace":
-                if not live.is_file() or sha256_file(live) != item["candidate_sha256"]:
-                    raise ReleaseBlocked("rollback drift; refusing to overwrite changed file: " + rel)
-                self._restore(preimage, live, item.get("preimage_mode", 0o640))
-            elif operation == "create":
-                if not live.is_file() or sha256_file(live) != item["candidate_sha256"]:
-                    raise ReleaseBlocked("rollback drift; refusing to delete changed file: " + rel)
-                live.unlink()
+            if operation in ("replace", "create"):
+                info = live.lstat()
+                if (not stat.S_ISREG(info.st_mode)
+                        or sha256_file(live) != item["candidate_sha256"]
+                        or stat.S_IMODE(info.st_mode) != item["candidate_mode"]
+                        or info.st_uid != item["candidate_uid"]
+                        or info.st_gid != item["candidate_gid"]):
+                    raise ReleaseBlocked("rollback drift; refusing to change installed file: " + rel)
+                if operation == "replace":
+                    self._restore(preimage, live, item["before_sha256"],
+                                  item["preimage_mode"], item["preimage_uid"],
+                                  item["preimage_gid"])
+                else:
+                    live.unlink()
             elif operation == "delete":
                 if live.exists():
                     raise ReleaseBlocked("rollback drift; deleted path was recreated: " + rel)
-                self._restore(preimage, live, item.get("preimage_mode", 0o640))
+                self._restore(preimage, live, item["before_sha256"],
+                              item["preimage_mode"], item["preimage_uid"],
+                              item["preimage_gid"])
             else:
                 raise ReleaseBlocked("unknown rollback operation: " + str(operation))
             restored.append(rel)
@@ -731,15 +929,28 @@ class ManifestFileApplier:
         return restored
 
     @staticmethod
-    def _restore(source: Path, target: Path, mode):
+    def _restore(source: Path, target: Path, expected_sha256: str,
+                 mode: int, uid: int, gid: int):
+        if (not stat.S_ISREG(source.lstat().st_mode)
+                or sha256_file(source) != expected_sha256):
+            raise ReleaseBlocked("sealed rollback preimage changed")
         fd, temp_name = tempfile.mkstemp(prefix=".abit-rollback-", dir=str(target.parent))
-        os.close(fd)
         temp = Path(temp_name)
         try:
+            os.fchown(fd, uid, gid)
+            os.close(fd)
+            fd = -1
             shutil.copyfile(source, temp)
             os.chmod(temp, mode)
             os.replace(temp, target)
+            info = target.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != uid or info.st_gid != gid
+                    or stat.S_IMODE(info.st_mode) != mode
+                    or sha256_file(target) != expected_sha256):
+                raise ReleaseBlocked("rollback ownership or content readback failed")
         finally:
+            if fd >= 0:
+                os.close(fd)
             if temp.exists():
                 temp.unlink()
 

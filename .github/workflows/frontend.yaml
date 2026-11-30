@@ -30,7 +30,7 @@ jobs:
           node-version: '22'
 
       - name: Install dependencies
-        run: npm install --force
+        run: ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install --force
 
       - name: Verify code formatting
         run: npm run format
@@ -59,7 +59,7 @@ jobs:
           node-version: '22'
 
       - name: Install dependencies (frozen lockfile)
-        run: npm ci --force
+        run: ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm ci --force
 
       - name: Execute test suite
         run: npm run test:frontend

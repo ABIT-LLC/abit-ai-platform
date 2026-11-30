@@ -2,7 +2,7 @@
 
 This controller is intentionally fail-closed. It will not deploy until a fresh
 signed release approval, operator recovery, independent review, Azure CI, Dot
-scope/MCP, namespace, backup, QA and ERP receipts all bind to the exact manifest
+scope/MCP, namespace, native ERP dependency readback, backup, QA and ERP receipts all bind to the exact manifest
 and commit. Relay, browser, Independent QA and historical ledgers are never
 restarted or rewritten by this controller.
 """
@@ -30,6 +30,7 @@ REQUIRED_RECEIPTS = {
     "dot_scope": {"accepted"},
     "mcp_action": {"accepted"},
     "namespace_canary": {"passed"},
+    "erp_dependencies": {"verified"},
     "qa": {"accepted"},
     "release_approval": {"approved"},
 }
@@ -143,6 +144,12 @@ def load_manifest(path: Path, expected_sha256: str) -> tuple[dict, str]:
             or auth.get("previous_codex_release_approval_reused") is not False
             or "approved" in auth or "manifest_sha256" in auth):
         raise ReleaseBlocked("authorization must come from a fresh detached signed release receipt")
+    for name in ("native_governance_pr20_head", "native_governance_pr22_head"):
+        if not re.fullmatch(r"[0-9a-f]{40}", str(manifest.get(name, ""))):
+            raise ReleaseBlocked("exact ERPNext dependency head is missing: " + name)
+    site_id = manifest.get("native_erp_site_id")
+    if not isinstance(site_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{3,200}", site_id):
+        raise ReleaseBlocked("exact ERPNext site ID is missing from release manifest")
     architecture = manifest.get("execution_architecture") or {}
     if architecture.get("AI_executor") != "ABiTdot only" or architecture.get("fallback_cli") is not None:
         raise ReleaseBlocked("manifest does not describe the approved Dot-only execution architecture")
@@ -153,6 +160,22 @@ def _trusted_key(trust_dir: Path, kind: str) -> Path:
     if not trust_dir.is_dir() or trust_dir.is_symlink():
         raise ReleaseBlocked("approved per-role release trust directory is missing")
     return trust_dir / (kind + ".pem")
+
+
+def verify_erp_dependency_readback(receipt: dict, manifest: dict) -> None:
+    """Require independent site readback of the two exact native dependency heads."""
+    if (receipt.get("pr20_head") != manifest["native_governance_pr20_head"]
+            or receipt.get("pr22_head") != manifest["native_governance_pr22_head"]):
+        raise ValueError("ERPNext dependency readback does not match exact PR heads")
+    if (receipt.get("pr20_deployed") is not True
+            or receipt.get("pr22_deployed") is not True
+            or receipt.get("migration_readback_verified") is not True):
+        raise ValueError("ERPNext dependency deployment and migration readback are incomplete")
+    if receipt.get("site_id") != manifest["native_erp_site_id"]:
+        raise ValueError("ERPNext dependency readback is for a different site")
+    if (not re.fullmatch(r"[0-9a-f]{40}", str(receipt.get("deployed_app_commit", "")))
+            or not re.fullmatch(r"[0-9a-f]{64}", str(receipt.get("deployment_readback_sha256", "")))):
+        raise ValueError("ERPNext dependency readback lacks deployed commit or evidence digest")
 
 
 def verify_source_identity(manifest: dict, source_root: Path) -> str:
@@ -216,6 +239,8 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
             elif kind == "namespace_canary":
                 if receipt.get("network_isolation_passed") is not True or receipt.get("attachment_isolation_passed") is not True:
                     raise ValueError("both approved delegated namespace isolation canaries must pass")
+            elif kind == "erp_dependencies":
+                verify_erp_dependency_readback(receipt, manifest)
             elif kind == "qa":
                 if receipt.get("decision") != "ACCEPTED" or not re.fullmatch(r"[0-9a-f]{64}", str(receipt.get("artifact_sha256", ""))):
                     raise ValueError("independent QA must accept the exact artifact")
@@ -231,11 +256,11 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
         receipts["dot_scope"][key] != receipts["mcp_action"][key] for key in ("job_id", "invocation_id")
     ):
         blockers.append("Dot scope and MCP action do not bind the same original job")
-    independent = ("operator_recovery", "independent_review", "azure_ci", "qa", "release_approval")
+    independent = ("operator_recovery", "independent_review", "azure_ci", "erp_dependencies", "qa", "release_approval")
     try:
         fingerprints = [sha256_file(_trusted_key(public_key_path, kind)) for kind in independent]
         if len(set(fingerprints)) != len(fingerprints):
-            blockers.append("operator, review, CI, QA and approval must use distinct trusted signing keys")
+            blockers.append("operator, review, CI, ERP dependencies, QA and approval must use distinct trusted signing keys")
     except Exception as error:
         blockers.append(str(error))
     if check_services:

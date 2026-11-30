@@ -30,6 +30,9 @@ def manifest(commit="a" * 40):
             "previous_codex_release_approval_reused": False,
         },
         "execution_architecture": {"AI_executor": "ABiTdot only", "fallback_cli": None},
+        "native_governance_pr20_head": "2" * 40,
+        "native_governance_pr22_head": "3" * 40,
+        "native_erp_site_id": "erp-fixture",
         "files": [], "preserved_runtime_lineage": {"schema_version": 1, "modules": []},
     }
 
@@ -101,6 +104,41 @@ class ReleaseControllerTests(unittest.TestCase):
         value["worktree"]["dirty"] = True
         path, digest = self.package(value)
         with self.assertRaises(release.ReleaseBlocked):
+            release.load_manifest(path, digest)
+
+    def test_native_erp_dependency_receipt_requires_exact_deployment_readback(self):
+        value = manifest()
+        self.assertIn("erp_dependencies", release.REQUIRED_RECEIPTS)
+        receipt = {
+            "pr20_head": value["native_governance_pr20_head"],
+            "pr22_head": value["native_governance_pr22_head"],
+            "pr20_deployed": True, "pr22_deployed": True,
+            "migration_readback_verified": True, "site_id": "erp-fixture",
+            "deployed_app_commit": "4" * 40,
+            "deployment_readback_sha256": "5" * 64,
+        }
+        release.verify_erp_dependency_readback(receipt, value)
+        for change in (
+            {"pr20_head": "6" * 40},
+            {"pr22_head": "7" * 40},
+            {"pr20_deployed": False},
+            {"pr22_deployed": False},
+            {"migration_readback_verified": False},
+            {"site_id": ""},
+            {"site_id": "another-erp-site"},
+            {"deployed_app_commit": "bad"},
+            {"deployment_readback_sha256": "bad"},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                release.verify_erp_dependency_readback({**receipt, **change}, value)
+        del value["native_governance_pr20_head"]
+        path, digest = self.package(value)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "dependency head"):
+            release.load_manifest(path, digest)
+        value = manifest()
+        value["native_erp_site_id"] = None
+        path, digest = self.package(value)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "site ID"):
             release.load_manifest(path, digest)
 
     def test_source_identity_requires_exact_clean_commit(self):

@@ -32,7 +32,7 @@ def plan():
         raise RuntimeError('Unexpected source path')
     if git('branch', '--show-current').decode().strip() != 'abit-projects':
         raise RuntimeError('Unexpected branch')
-    if git('remote', 'get-url', 'abit-origin').decode().strip() != 'https://github.com/ABiT-Consulting/abit-ai-platform.git':
+    if git('remote', 'get-url', 'abit-origin').decode().strip() != 'https://github.com/ABIT-LLC/abit-ai-platform.git':
         raise RuntimeError('Unexpected project remote')
     spec = importlib.util.spec_from_file_location('scoped_deploy', ROOT/'deployment/windows/deploy-chatgpt-project-controls.py')
     helper = importlib.util.module_from_spec(spec)

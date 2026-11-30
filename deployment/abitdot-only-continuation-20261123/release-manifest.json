@@ -715,6 +715,7 @@
   },
   "native_governance_pr20_head": "c479b8bb3ea560f2e078b63cdf5c8528f136ae34",
   "native_governance_pr22_head": "6504cd4eba94572e3cd9411f65b9e55d3858cedf",
+  "native_erp_site_id": null,
   "post_acceptance_cleanup": [
     {
       "action": "delete only after successful Dot-only live acceptance and backup verification",
@@ -3660,7 +3661,7 @@
   },
   "runtime_root": "/srv/abit-dev-linux/abit-ai/releases/20261031-live-0.11.4/runtime/open_webui",
   "schema_version": 2,
-  "source_repository": "ABiT-Consulting/abit-ai-platform",
+  "source_repository": "ABIT-LLC/abit-ai-platform",
   "systemd_units": {
     "abit-ai.service": "a0a131613d2094a5728a3e66f8a54791dc220e782861c890b95384a16da94a03",
     "aibit-linux-relay-watchdog.service": "f937b84611249ea1ae26854a0e3f1547790bf1d6a1bfb38155c34ee1638bd0f7"

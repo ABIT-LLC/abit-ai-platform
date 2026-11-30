@@ -35,5 +35,7 @@ jobs:
           print('\n'.join(found.values()))
           PY
           python -m pip install -r "${RUNNER_TEMP}/governance-test-requirements.txt"
+      - name: Prepare isolated approved workspace fixture
+        run: sudo install -d -o "$(id -un)" -g "$(id -gn)" /srv/abit-dev-linux/abit-ai/deployment
       - name: Verify isolated authorization, lifecycle and original-run recovery
         run: python -m unittest discover -s backend/tests -p 'test_agentic*.py' -v

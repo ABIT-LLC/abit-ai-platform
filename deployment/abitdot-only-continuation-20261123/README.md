@@ -39,7 +39,7 @@ Do not install until all are true:
 3. The approved delegated service controller passes a fresh namespace canary. This dev shell lacks that delegated cgroup, so its actual `bwrap` test is explicitly skipped and cannot supply this receipt.
 4. A supported authenticated operator recovery/handoff is established; no owner JSON edits or lease clearing.
 5. An approved Core-only maintenance operator adapter is bound to this exact manifest, independently reviewed, and able to read back deployed identity. The CLI `--apply` remains disabled until that route exists.
-6. Independent review and required CI are green; the material Dot-only scope receives fresh release authorization.
+6. The detached manifest pins the approved ERP site ID. Signed native ERP dependency readback proves the exact pinned PR #20/#22 heads are deployed and migrations verified on that site. Independent review and required CI are green; the material Dot-only scope receives fresh release authorization.
 7. Exact preimages, database backup (including WAL/SHM), rollback material and service health are verified.
 
 The controller pins a clean source commit and checks the entire file plan before a Core stop. Detached, role-specific Ed25519 receipts bind the raw manifest digest, release ID and commit; an embedded manifest self-hash cannot authorize release. Every operator action and file change records a durable intent. An uncertain acknowledgement holds maintenance and requires approved operator reconciliation, with no automatic second stop, start, rollback or provider replay. Post-deployment acceptance requires a separate signed ERP readback for exactly one canary result and zero duplicate work.

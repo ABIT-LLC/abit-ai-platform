@@ -57,7 +57,7 @@ Do not add or rewrite automated tests unless a maintainer explicitly requests th
 
 ## ABiT API maintenance
 
-For ABiT-Consulting/abit-ai-platform product changes, target `abit-projects` and complete these checks.
+For ABIT-LLC/abit-ai-platform product changes, target `abit-projects` and complete these checks.
 
 - [ ] New or changed business actions have API coverage, or this is a presentation-only change.
 - [ ] Request/response schemas, permissions, errors and descriptions match the implementation.

@@ -721,13 +721,14 @@ class ReleaseControllerTests(unittest.TestCase):
                                 for item in entries))
         path.chmod(0o600)
 
-    def acceptance_fixture(self, *, expected_absence=None):
+    def acceptance_fixture(self, *, expected_absence=None, prepare_for_apply=False):
         value, source, live, _, path, digest = self.files()
         if expected_absence is not None:
             value["expected_absence"] = expected_absence
             path, digest = self.package(value)
-        (live / "entry.py").write_bytes(b"candidate\n")
-        (live / "entry.py").chmod(0o640)
+        if not prepare_for_apply:
+            (live / "entry.py").write_bytes(b"candidate\n")
+            (live / "entry.py").chmod(0o640)
         receipts = self.root / "receipts"
         receipts.mkdir()
         trust, private, pins = self.pinned_trust()
@@ -737,7 +738,8 @@ class ReleaseControllerTests(unittest.TestCase):
                     "commit": value["worktree"]["head"], "manifest_sha256": digest}
         entries = self.deployed_journal_entries(value, digest)
         journal = receipts / (value["release_id"] + ".journal.jsonl")
-        self.write_deployed_journal(journal, entries)
+        if not prepare_for_apply:
+            self.write_deployed_journal(journal, entries)
 
         class Actions:
             def __init__(self, deployed):
@@ -766,8 +768,9 @@ class ReleaseControllerTests(unittest.TestCase):
             "task_id": "TASK-fixture-canary", "readback_verified": True,
             "result_count": 1, "duplicate_count": 0, "original_run_id": "run-fixture",
         }
-        sign_post("erp_readback", canary)
-        sign_post("successor", {})
+        if not prepare_for_apply:
+            sign_post("erp_readback", canary)
+            sign_post("successor", {})
         return {
             "value": value, "source": source, "live": live, "path": path,
             "digest": digest, "receipts": receipts, "trust": trust, "pins": pins,
@@ -835,6 +838,111 @@ class ReleaseControllerTests(unittest.TestCase):
                     self.accept_fixture(fixture)
         fixture["sign_post"]("erp_readback", valid)
         self.assertEqual(self.accept_fixture(fixture)["duplicate_count"], 0)
+
+    def test_isolated_apply_then_signed_one_result_acceptance_without_replay(self):
+        fixture = self.acceptance_fixture(prepare_for_apply=True)
+        value, digest = fixture["value"], fixture["digest"]
+        owner, epoch = "operator@example.invalid", 1
+        identity = fixture["identity"]
+        self.assertFalse(fixture["journal"].exists())
+        self.assertFalse((fixture["receipts"] / "erp_readback.json").exists())
+
+        class Actions:
+            def __init__(self):
+                self.calls = []
+                self.deployed = None
+
+            def acquire_core_only(self, owner_id, maintenance_epoch, manifest_sha256):
+                self.calls.append(("acquire", owner_id, maintenance_epoch, manifest_sha256))
+                return True
+
+            def stop_core_only(self, service):
+                self.calls.append(("stop", service))
+                return True
+
+            def start_core_only(self, service):
+                self.calls.append(("start", service))
+                self.deployed = dict(identity)
+                return True
+
+            def wait_core_health(self):
+                self.calls.append(("health",))
+                return True
+
+            def read_deployed_identity(self):
+                self.calls.append(("identity",))
+                return self.deployed
+
+            def restore_admission(self, owner_id, maintenance_epoch, manifest_sha256):
+                self.calls.append(("restore_admission", owner_id, maintenance_epoch,
+                                   manifest_sha256))
+                return True
+
+            def verify_admission(self, owner_id, maintenance_epoch, manifest_sha256):
+                self.calls.append(("verify_admission", owner_id, maintenance_epoch,
+                                   manifest_sha256))
+                return True
+
+            def verify_protected_services(self, services):
+                self.calls.append(("verify_protected_services", services))
+                return True
+
+            def release_core_only(self, owner_id, maintenance_epoch, manifest_sha256):
+                self.calls.append(("release", owner_id, maintenance_epoch,
+                                   manifest_sha256))
+                return True
+
+        actions = Actions()
+        fixture["actions"] = actions
+        self.approve_acceptance_fixture(fixture)
+        with patch.object(release, "verify_source_identity",
+                          return_value=identity["commit"]):
+            applied = release.apply_release(
+                fixture["path"], digest, fixture["receipts"], fixture["trust"],
+                fixture["source"], actions=actions, check_services=False)
+            self.assertEqual(applied["applied"], 1)
+            self.assertTrue(applied["acceptance_pending"])
+            self.assertEqual(applied["journal"], str(fixture["journal"]))
+            self.assertEqual((fixture["live"] / "entry.py").read_bytes(), b"candidate\n")
+            self.assertTrue(fixture["journal"].is_file())
+            journal_bytes = fixture["journal"].read_bytes()
+            journal_entries = [json.loads(line) for line in journal_bytes.splitlines()]
+            self.assertEqual([entry["phase"] for entry in journal_entries],
+                             [entry["phase"] for entry in fixture["entries"]])
+            release.verify_deployment_journal(
+                fixture["journal"], value, digest, identity["commit"], owner, epoch)
+
+            expected_calls = [
+                ("acquire", owner, epoch, digest),
+                ("stop", release.CORE_SERVICE),
+                ("start", release.CORE_SERVICE),
+                ("health",),
+                ("identity",),
+                ("restore_admission", owner, epoch, digest),
+                ("verify_admission", owner, epoch, digest),
+                ("verify_protected_services", release.PROTECTED_SERVICES),
+                ("release", owner, epoch, digest),
+            ]
+            self.assertEqual(actions.calls, expected_calls)
+
+            fixture["sign_post"]("erp_readback", fixture["canary"])
+            fixture["sign_post"]("successor", {})
+            accepted = self.accept_fixture(fixture)
+            self.assertTrue(accepted["accepted"])
+            self.assertEqual(accepted["release_id"], identity["release_id"])
+            self.assertEqual(accepted["commit"], identity["commit"])
+            self.assertEqual(accepted["canary_task_id"], fixture["canary"]["task_id"])
+            self.assertEqual(accepted["original_run_id"],
+                             fixture["canary"]["original_run_id"])
+            self.assertEqual(accepted["duplicate_count"], 0)
+            self.assertEqual(actions.calls, expected_calls + [("identity",)])
+
+            with self.assertRaisesRegex(release.ReleaseBlocked, "preflight blocked"):
+                release.apply_release(
+                    fixture["path"], digest, fixture["receipts"], fixture["trust"],
+                    fixture["source"], actions=actions, check_services=False)
+            self.assertEqual(fixture["journal"].read_bytes(), journal_bytes)
+            self.assertEqual(actions.calls, expected_calls + [("identity",)])
 
     def test_acceptance_rejects_missing_partial_held_or_changed_journal(self):
         fixture = self.acceptance_fixture()

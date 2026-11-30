@@ -302,6 +302,111 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertFalse(result["ready"])
         self.assertTrue(any("erp_channel_client.json" in blocker for blocker in result["blockers"]))
 
+    def test_preflight_requires_approval_to_bind_all_exact_signed_envelopes(self):
+        value, source, _, _, path, digest = self.files()
+        receipts = self.root / "receipts"
+        receipts.mkdir()
+        trust, private, pins = self.pinned_trust()
+        client = value["erp_channel_client"]
+        artifacts = {}
+        for name in ("webui_db", "webui_db_wal", "webui_db_shm", "uploads",
+                     "vector_db", "configuration", "code_preimages"):
+            artifact = self.root / ("backup-" + name)
+            artifact.write_bytes(name.encode())
+            artifacts[name] = {"path": str(artifact), "sha256": release.sha256_file(artifact)}
+        fields_by_kind = {
+            "operator_recovery": {"owner_id": "operator@example.invalid",
+                                  "maintenance_epoch": 1, "original_request_replayed": False},
+            "backup": {"artifacts": artifacts},
+            "independent_review": {"reviewer_id": "reviewer", "implementer_id": "implementer"},
+            "azure_ci": {"pipeline_run_id": "fixture-azure-run", "agent_id": "fixture-agent",
+                         "artifact_sha256": "a" * 64, "tests_passed": True},
+            "dot_scope": {"job_id": "job-fixture", "invocation_id": "inv-fixture",
+                          "receipt_id": "dot-fixture"},
+            "mcp_action": {"job_id": "job-fixture", "invocation_id": "inv-fixture",
+                           "receipt_id": "mcp-fixture"},
+            "namespace_canary": {"network_isolation_passed": True,
+                                 "attachment_isolation_passed": True},
+            "erp_dependencies": {
+                "pr20_head": value["native_governance_pr20_head"],
+                "pr22_head": value["native_governance_pr22_head"],
+                "pr20_deployed": True, "pr22_deployed": True,
+                "migration_readback_verified": True,
+                "site_id": value["native_erp_site_id"],
+                "deployed_app_commit": "4" * 40,
+                "deployment_readback_sha256": "5" * 64,
+            },
+            "erp_channel_client": {
+                "site_id": value["native_erp_site_id"],
+                "host_id": client["remote_host_id"], "unit": client["remote_unit"],
+                "path": client["remote_path"], "owner_uid": client["remote_owner_uid"],
+                "owner_gid": client["remote_owner_gid"],
+                "preimage_sha256": client["preimage_sha256"],
+                "deployed_sha256": client["source_sha256"],
+                "rollback_artifact_path": client["rollback_artifact_path"],
+                "rollback_artifact_sha256": client["rollback_artifact_sha256"],
+                "deployment_readback_verified": True,
+                "rollback_readback_verified": True,
+                "channel_connected": True, "v2_rpc_parity_verified": True,
+                "uncertain_actions": 0,
+            },
+            "qa": {"decision": "ACCEPTED", "artifact_sha256": "a" * 64},
+        }
+
+        def sign(kind, fields):
+            receipt = {"schema": "abit.dot-only.release-receipt.v1", "kind": kind,
+                       "status": next(iter(release.REQUIRED_RECEIPTS[kind])),
+                       "release_id": value["release_id"], "manifest_sha256": digest,
+                       "commit": "a" * 40, **fields}
+            signature = private[kind].sign(release.canonical_json(receipt))
+            envelope = {"receipt": receipt, "signature": base64.b64encode(signature).decode()}
+            raw = json.dumps(envelope, sort_keys=True).encode()
+            (receipts / (kind + ".json")).write_bytes(raw)
+            return release.sha256_bytes(raw)
+
+        envelope_hashes = {}
+        for kind in release.REQUIRED_RECEIPTS:
+            if kind == "release_approval":
+                approval_fields = {"approved_by": "release-owner",
+                                   "approved_at": "2026-11-30T09:00:00Z",
+                                   "evidence_envelope_sha256": dict(envelope_hashes)}
+                sign(kind, approval_fields)
+            else:
+                envelope_hashes[kind] = sign(kind, fields_by_kind[kind])
+        self.assertEqual(set(envelope_hashes), set(release.REQUIRED_RECEIPTS) - {"release_approval"})
+        with patch.object(release, "verify_source_identity", return_value="a" * 40), \
+             patch.object(release, "APPROVED_TRUST_DIR", trust), \
+             patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, pins, clear=True), \
+             patch.object(release, "APPROVED_CORE_ACTIVATION", object()):
+            def preflight():
+                return release.preflight(path, digest, receipts, trust, source,
+                                         check_services=False)
+
+            ready = preflight()
+            self.assertTrue(ready["ready"], ready["blockers"])
+            self.assertEqual(set(ready["receipts"]), set(release.REQUIRED_RECEIPTS))
+
+            sign("qa", {**fields_by_kind["qa"], "reissued_note": "new signed envelope"})
+            changed = preflight()
+            self.assertFalse(changed["ready"])
+            self.assertTrue(any("bind every prior signed evidence envelope" in item
+                                for item in changed["blockers"]), changed["blockers"])
+
+            self.assertEqual(sign("qa", fields_by_kind["qa"]), envelope_hashes["qa"])
+            sign("release_approval", {**approval_fields,
+                                      "evidence_envelope_sha256": {
+                                          key: item for key, item in envelope_hashes.items()
+                                          if key != "qa"}})
+            missing = preflight()
+            self.assertFalse(missing["ready"])
+            self.assertTrue(any("bind every prior signed evidence envelope" in item
+                                for item in missing["blockers"]), missing["blockers"])
+
+            sign("release_approval", approval_fields)
+            restored = preflight()
+            self.assertTrue(restored["ready"], restored["blockers"])
+
     def test_source_identity_requires_exact_clean_commit(self):
         repo = self.root / "repo"
         source = repo / "backend" / "open_webui"
@@ -516,6 +621,7 @@ class ReleaseControllerTests(unittest.TestCase):
         trust, private, pins = self.pinned_trust()
         identity = {"release_id": value["release_id"], "commit": "a" * 40,
                     "manifest_sha256": digest}
+
         def sign(kind, fields):
             signer = private[kind]
             receipt = {"schema": "abit.dot-only.release-receipt.v1", "kind": kind,
@@ -526,29 +632,46 @@ class ReleaseControllerTests(unittest.TestCase):
                 "receipt": receipt,
                 "signature": base64.b64encode(signer.sign(release.canonical_json(receipt))).decode(),
             }))
-        sign("erp_readback", {"erp_channel_client_sha256": value["erp_channel_client"]["source_sha256"],
-                              "task_id": "TASK-fixture-canary", "readback_verified": True,
-                              "result_count": 1, "duplicate_count": 0, "original_run_id": "run-fixture"})
+
+        valid = {"erp_channel_client_sha256": value["erp_channel_client"]["source_sha256"],
+                 "site_id": value["native_erp_site_id"],
+                 "task_id": "TASK-fixture-canary", "readback_verified": True,
+                 "result_count": 1, "duplicate_count": 0, "original_run_id": "run-fixture"}
+        sign("erp_readback", valid)
         sign("successor", {})
         with self.assertRaisesRegex(release.ReleaseBlocked, "not pinned"):
             release.verify_acceptance(path, digest, receipts, trust, identity)
         with patch.object(release, "APPROVED_TRUST_DIR", trust), \
              patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()), \
              patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, pins, clear=True):
-            self.assertEqual(release.verify_acceptance(path, digest, receipts, trust, identity)["duplicate_count"], 0)
+            self.assertTrue(release.verify_acceptance(path, digest, receipts, trust, identity)["accepted"])
             with self.assertRaisesRegex(release.ReleaseBlocked, "deployed identity"):
                 release.verify_acceptance(path, digest, receipts, trust,
                                           {**identity, "commit": "b" * 40})
-            sign("erp_readback", {"erp_channel_client_sha256": "0" * 64,
-                                  "task_id": "TASK-fixture-canary", "readback_verified": True,
-                                  "result_count": 1, "duplicate_count": 0, "original_run_id": "run-fixture"})
-            with self.assertRaisesRegex(release.ReleaseBlocked, "ERP canary"):
-                release.verify_acceptance(path, digest, receipts, trust, identity)
-            sign("erp_readback", {"erp_channel_client_sha256": value["erp_channel_client"]["source_sha256"],
-                                  "task_id": "TASK-fixture-canary", "readback_verified": True,
-                                  "result_count": 1, "duplicate_count": 1, "original_run_id": "run-fixture"})
-            with self.assertRaisesRegex(release.ReleaseBlocked, "zero duplicate"):
-                release.verify_acceptance(path, digest, receipts, trust, identity)
+            invalid_receipts = (
+                ("wrong client", {**valid, "erp_channel_client_sha256": "0" * 64}),
+                ("wrong site", {**valid, "site_id": "another-erp-site"}),
+                ("missing site", {key: item for key, item in valid.items() if key != "site_id"}),
+                ("duplicate result", {**valid, "duplicate_count": 1}),
+                ("boolean result", {**valid, "result_count": True}),
+                ("float result", {**valid, "result_count": 1.0}),
+                ("string result", {**valid, "result_count": "1"}),
+                ("boolean duplicate", {**valid, "duplicate_count": False}),
+                ("float duplicate", {**valid, "duplicate_count": 0.0}),
+                ("string duplicate", {**valid, "duplicate_count": "0"}),
+                ("boolean task", {**valid, "task_id": True}),
+                ("integer task", {**valid, "task_id": 1}),
+                ("boolean run", {**valid, "original_run_id": True}),
+                ("integer run", {**valid, "original_run_id": 1}),
+            )
+            for label, fields in invalid_receipts:
+                with self.subTest(label=label):
+                    sign("erp_readback", fields)
+                    with self.assertRaisesRegex(release.ReleaseBlocked, "ERP canary"):
+                        release.verify_acceptance(path, digest, receipts, trust, identity)
+            sign("erp_readback", valid)
+            self.assertEqual(release.verify_acceptance(path, digest, receipts, trust,
+                                                       identity)["duplicate_count"], 0)
 
     def test_rollback_rejects_unknown_operation_without_clearing_state(self):
         value, source, live, package, _, _ = self.files()

@@ -96,12 +96,14 @@ def _read_regular(path: Path, limit: int = 65536) -> bytes:
         os.close(fd)
 
 
-def verify_signed_receipt(path: Path, public_key_path: Path, *, kind: str, manifest_sha256: str, commit: str) -> dict:
+def verify_signed_receipt(path: Path, public_key_path: Path, *, kind: str, manifest_sha256: str, commit: str,
+                          include_envelope_sha256: bool = False) -> dict | tuple[dict, str]:
     from cryptography.exceptions import InvalidSignature
     from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
     from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
-    envelope = json.loads(_read_regular(path), object_pairs_hook=_unique_object)
+    raw_envelope = _read_regular(path)
+    envelope = json.loads(raw_envelope, object_pairs_hook=_unique_object)
     if not isinstance(envelope, dict) or set(envelope) != {"receipt", "signature"}:
         raise ValueError(f"{kind}: invalid signed receipt envelope")
     receipt = envelope["receipt"]
@@ -119,6 +121,8 @@ def verify_signed_receipt(path: Path, public_key_path: Path, *, kind: str, manif
         raise ValueError(f"{kind}: invalid signature") from error
     if receipt.get("status") not in ALL_RECEIPTS[kind]:
         raise ValueError(f"{kind}: receipt status is not accepted")
+    if include_envelope_sha256:
+        return receipt, sha256_bytes(raw_envelope)
     return receipt
 
 
@@ -327,11 +331,13 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
     except Exception as error:
         return {"ready": False, "manifest_sha256": None, "blockers": [str(error)]}
     receipts = {}
+    verified_envelope_sha256 = {}
     for kind in REQUIRED_RECEIPTS:
         path = receipts_dir / (kind + ".json")
         try:
-            receipt = verify_signed_receipt(path, _trusted_key(public_key_path, kind), kind=kind,
-                                            manifest_sha256=digest, commit=commit)
+            receipt, envelope_sha256 = verify_signed_receipt(
+                path, _trusted_key(public_key_path, kind), kind=kind,
+                manifest_sha256=digest, commit=commit, include_envelope_sha256=True)
             if receipt.get("release_id") != manifest["release_id"]:
                 raise ValueError(f"{kind}: receipt is not bound to this exact release ID")
             if kind == "operator_recovery":
@@ -369,7 +375,12 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
             elif kind == "release_approval":
                 if not receipt.get("approved_by") or not receipt.get("approved_at"):
                     raise ValueError("release approval must identify the approver and timestamp")
+                expected_evidence = set(REQUIRED_RECEIPTS) - {"release_approval"}
+                if (set(verified_envelope_sha256) != expected_evidence
+                        or receipt.get("evidence_envelope_sha256") != verified_envelope_sha256):
+                    raise ValueError("release approval must bind every prior signed evidence envelope")
             receipts[kind] = receipt
+            verified_envelope_sha256[kind] = envelope_sha256
         except Exception as error:
             blockers.append(str(error))
     if {"azure_ci", "qa"} <= receipts.keys() and receipts["azure_ci"]["artifact_sha256"] != receipts["qa"]["artifact_sha256"]:
@@ -412,9 +423,14 @@ def verify_acceptance(manifest_path: Path, expected_sha256: str, receipts_dir: P
         receipts[kind] = receipt
     erp = receipts["erp_readback"]
     if (erp.get("erp_channel_client_sha256") != verify_erp_channel_client_manifest(manifest)["source_sha256"]
-            or not erp.get("task_id") or erp.get("readback_verified") is not True
-            or erp.get("result_count") != 1 or erp.get("duplicate_count") != 0
-            or not erp.get("original_run_id")):
+            or erp.get("site_id") != manifest["native_erp_site_id"]
+            or not isinstance(erp.get("task_id"), str)
+            or not re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", erp["task_id"])
+            or erp.get("readback_verified") is not True
+            or type(erp.get("result_count")) is not int or erp["result_count"] != 1
+            or type(erp.get("duplicate_count")) is not int or erp["duplicate_count"] != 0
+            or not isinstance(erp.get("original_run_id"), str)
+            or not re.fullmatch(r"[A-Za-z0-9._:-]{1,160}", erp["original_run_id"])):
         raise ReleaseBlocked("ERP canary requires one read-back result and zero duplicate work")
     successor = receipts["successor"]
     if successor["status"] == "idle_verified" and not successor.get("idle_reason"):

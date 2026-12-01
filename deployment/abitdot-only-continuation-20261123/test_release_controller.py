@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -44,6 +45,22 @@ def manifest(commit="a" * 40):
             "rollback_artifact_sha256": "6" * 64,
         },
         "files": [], "preserved_runtime_lineage": {"schema_version": 1, "modules": []},
+    }
+
+
+def governance_queue_readback(site_id="erp-fixture", deployed_commit="4" * 40):
+    return {
+        "site_id": site_id,
+        "deployed_app_commit": deployed_commit,
+        "queue_name": release.ERP_GOVERNANCE_QUEUE,
+        "queue_timeout_seconds": 600,
+        "request_queue_registered": True,
+        "worker_count": 1,
+        "worker_subscription_verified": True,
+        "worker_heartbeat_verified": True,
+        "worker_observed_at_unix": int(time.time()),
+        "queue_config_sha256": "6" * 64,
+        "worker_readback_sha256": "7" * 64,
     }
 
 
@@ -191,6 +208,7 @@ class ReleaseControllerTests(unittest.TestCase):
             "migration_readback_verified": True, "site_id": "erp-fixture",
             "deployed_app_commit": "4" * 40,
             "deployment_readback_sha256": "5" * 64,
+            "governance_queue_readback": governance_queue_readback(),
         }
         release.verify_erp_dependency_readback(receipt, value)
         for change in (
@@ -202,10 +220,51 @@ class ReleaseControllerTests(unittest.TestCase):
             {"site_id": ""},
             {"site_id": "another-erp-site"},
             {"deployed_app_commit": "bad"},
+            {"deployed_app_commit": int("4" * 40)},
             {"deployment_readback_sha256": "bad"},
+            {"deployment_readback_sha256": int("5" * 64)},
         ):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 release.verify_erp_dependency_readback({**receipt, **change}, value)
+        with self.assertRaisesRegex(ValueError, "governance request queue"):
+            release.verify_erp_dependency_readback(
+                {key: item for key, item in receipt.items()
+                 if key != "governance_queue_readback"}, value)
+        queue = receipt["governance_queue_readback"]
+        for change in (
+            {"site_id": "other-site"},
+            {"deployed_app_commit": "8" * 40},
+            {"queue_name": "default"},
+            {"queue_timeout_seconds": True},
+            {"queue_timeout_seconds": 0},
+            {"queue_timeout_seconds": 1},
+            {"queue_timeout_seconds": 599},
+            {"request_queue_registered": False},
+            {"worker_count": True},
+            {"worker_count": 0},
+            {"worker_subscription_verified": False},
+            {"worker_heartbeat_verified": False},
+            {"worker_observed_at_unix": True},
+            {"worker_observed_at_unix": 0},
+            {"worker_observed_at_unix": "2026-12-01"},
+            {"queue_config_sha256": "bad"},
+            {"queue_config_sha256": int("1" * 64)},
+            {"worker_readback_sha256": "bad"},
+            {"worker_readback_sha256": int("2" * 64)},
+            {"unexpected": "extra"},
+        ):
+            with self.subTest(queue_change=change), self.assertRaisesRegex(
+                    ValueError, "governance request queue"):
+                release.verify_erp_dependency_readback(
+                    {**receipt, "governance_queue_readback": {**queue, **change}}, value)
+        observed = queue["worker_observed_at_unix"]
+        release.verify_erp_governance_worker_freshness(
+            receipt, now_unix=observed + 300)
+        release.verify_erp_governance_worker_freshness(
+            receipt, now_unix=observed - 30)
+        for now in (observed + 301, observed - 31):
+            with self.subTest(now=now), self.assertRaisesRegex(ValueError, "stale"):
+                release.verify_erp_governance_worker_freshness(receipt, now_unix=now)
         del value["native_governance_pr20_head"]
         path, digest = self.package(value)
         with self.assertRaisesRegex(release.ReleaseBlocked, "dependency head"):
@@ -336,6 +395,8 @@ class ReleaseControllerTests(unittest.TestCase):
                 "site_id": value["native_erp_site_id"],
                 "deployed_app_commit": "4" * 40,
                 "deployment_readback_sha256": "5" * 64,
+                "governance_queue_readback": governance_queue_readback(
+                    value["native_erp_site_id"]),
             },
             "erp_channel_client": {
                 "site_id": value["native_erp_site_id"],
@@ -396,6 +457,33 @@ class ReleaseControllerTests(unittest.TestCase):
             ready = preflight()
             self.assertTrue(ready["ready"], ready["blockers"])
             self.assertEqual(set(ready["receipts"]), set(release.REQUIRED_RECEIPTS))
+
+            dependency = fields_by_kind["erp_dependencies"]
+            sign("erp_dependencies", {key: item for key, item in dependency.items()
+                                      if key != "governance_queue_readback"})
+            missing_queue = preflight()
+            self.assertFalse(missing_queue["ready"])
+            self.assertTrue(any("governance request queue" in item
+                                for item in missing_queue["blockers"]), missing_queue["blockers"])
+            sign("erp_dependencies", dependency)
+            self.assertTrue(preflight()["ready"])
+
+            queue = dependency["governance_queue_readback"]
+            for observed in (int(time.time()) - 1000, int(time.time()) + 1000):
+                with self.subTest(worker_observed_at_unix=observed):
+                    sign("erp_dependencies", {
+                        **dependency,
+                        "governance_queue_readback": {
+                            **queue, "worker_observed_at_unix": observed,
+                        },
+                    })
+                    stale_worker = preflight()
+                    self.assertFalse(stale_worker["ready"])
+                    self.assertTrue(any("serving worker readback is stale" in item
+                                        for item in stale_worker["blockers"]),
+                                    stale_worker["blockers"])
+            sign("erp_dependencies", dependency)
+            self.assertTrue(preflight()["ready"])
 
             sign("qa", {**fields_by_kind["qa"], "reissued_note": "new signed envelope"})
             changed = preflight()
@@ -859,6 +947,14 @@ class ReleaseControllerTests(unittest.TestCase):
                     self.accept_fixture(fixture)
         fixture["sign_post"]("erp_readback", valid)
         self.assertEqual(self.accept_fixture(fixture)["duplicate_count"], 0)
+
+    def test_acceptance_keeps_signed_worker_receipt_after_activation_window(self):
+        fixture = self.acceptance_fixture()
+        self.approve_acceptance_fixture(fixture)
+        observed = fixture["pre_fields"]["erp_dependencies"][
+            "governance_queue_readback"]["worker_observed_at_unix"]
+        with patch.object(release.time, "time", return_value=observed + 301):
+            self.assertTrue(self.accept_fixture(fixture)["accepted"])
 
     def test_signed_operator_deployment_receipt_binds_exact_journal(self):
         fixture = self.acceptance_fixture()

@@ -43,6 +43,10 @@ ALL_RECEIPTS = {**REQUIRED_RECEIPTS, **POST_RELEASE_RECEIPTS}
 CORE_SERVICE = "abit-ai.service"
 PROTECTED_SERVICES = ("aibit-linux-relay-watchdog.service", "abit-ai-erp-review-qa.service")
 CHANNEL_CLIENT_SOURCE = "deployment/linux/abit-ai/agentic-gateway/erp_channel_client.py"
+ERP_GOVERNANCE_QUEUE = "agentic-governance"
+ERP_GOVERNANCE_QUEUE_MIN_TIMEOUT = 600
+ERP_WORKER_READBACK_MAX_AGE_SECONDS = 300
+ERP_WORKER_READBACK_FUTURE_SKEW_SECONDS = 30
 
 # IT must pin the operator-owned trust location and every role key fingerprint
 # in reviewed source. A caller-selected directory or environment variable is
@@ -286,6 +290,53 @@ def verify_erp_channel_client_readback(receipt: dict, manifest: dict) -> None:
         raise ValueError("remote ERP channel client install/readback/rollback is incomplete or changed")
 
 
+def verify_erp_governance_queue_readback(receipt: dict, manifest: dict) -> None:
+    """Require a signed site/request/worker readback before Core activation.
+
+    A migrated app without the custom request queue rejects run.started before
+    the original can be submitted. A worker must also subscribe to that queue
+    before release; the later one-result canary remains a separate proof.
+    """
+    queue = receipt.get("governance_queue_readback")
+    expected_keys = {
+        "site_id", "deployed_app_commit", "queue_name", "queue_timeout_seconds",
+        "request_queue_registered", "worker_count", "worker_subscription_verified",
+        "worker_heartbeat_verified", "worker_observed_at_unix",
+        "queue_config_sha256", "worker_readback_sha256",
+    }
+    if (type(queue) is not dict or set(queue) != expected_keys
+            or queue["site_id"] != manifest["native_erp_site_id"]
+            or queue["deployed_app_commit"] != receipt.get("deployed_app_commit")
+            or queue["queue_name"] != ERP_GOVERNANCE_QUEUE
+            or type(queue["queue_timeout_seconds"]) is not int
+            or queue["queue_timeout_seconds"] < ERP_GOVERNANCE_QUEUE_MIN_TIMEOUT
+            or queue["request_queue_registered"] is not True
+            or type(queue["worker_count"]) is not int or queue["worker_count"] <= 0
+            or queue["worker_subscription_verified"] is not True
+            or queue["worker_heartbeat_verified"] is not True
+            or type(queue["worker_observed_at_unix"]) is not int
+            or queue["worker_observed_at_unix"] <= 0
+            or type(queue["queue_config_sha256"]) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", queue["queue_config_sha256"])
+            or type(queue["worker_readback_sha256"]) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", queue["worker_readback_sha256"])):
+        raise ValueError("ERPNext governance request queue and serving worker readback are incomplete or changed")
+
+
+def verify_erp_governance_worker_freshness(receipt: dict, *, now_unix: int | None = None) -> None:
+    """Require a recent signed worker observation immediately before activation.
+
+    Acceptance rechecks the original signed receipt without aging it out after
+    deployment; the post-release ERP result remains the live end-to-end proof.
+    """
+    now = int(time.time()) if now_unix is None else now_unix
+    observed = receipt["governance_queue_readback"]["worker_observed_at_unix"]
+    if (type(now) is not int
+            or observed < now - ERP_WORKER_READBACK_MAX_AGE_SECONDS
+            or observed > now + ERP_WORKER_READBACK_FUTURE_SKEW_SECONDS):
+        raise ValueError("ERPNext governance serving worker readback is stale or future-dated")
+
+
 def verify_erp_dependency_readback(receipt: dict, manifest: dict) -> None:
     """Require independent site readback of the two exact native dependency heads."""
     if (receipt.get("pr20_head") != manifest["native_governance_pr20_head"]
@@ -297,9 +348,12 @@ def verify_erp_dependency_readback(receipt: dict, manifest: dict) -> None:
         raise ValueError("ERPNext dependency deployment and migration readback are incomplete")
     if receipt.get("site_id") != manifest["native_erp_site_id"]:
         raise ValueError("ERPNext dependency readback is for a different site")
-    if (not re.fullmatch(r"[0-9a-f]{40}", str(receipt.get("deployed_app_commit", "")))
-            or not re.fullmatch(r"[0-9a-f]{64}", str(receipt.get("deployment_readback_sha256", "")))):
+    if (type(receipt.get("deployed_app_commit")) is not str
+            or not re.fullmatch(r"[0-9a-f]{40}", receipt["deployed_app_commit"])
+            or type(receipt.get("deployment_readback_sha256")) is not str
+            or not re.fullmatch(r"[0-9a-f]{64}", receipt["deployment_readback_sha256"])):
         raise ValueError("ERPNext dependency readback lacks deployed commit or evidence digest")
+    verify_erp_governance_queue_readback(receipt, manifest)
 
 
 def verify_source_identity(manifest: dict, source_root: Path) -> str:
@@ -407,6 +461,11 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
     receipts, receipt_blockers = _verify_required_receipts(
         manifest, digest, receipts_dir, public_key_path, commit)
     blockers.extend(receipt_blockers)
+    if "erp_dependencies" in receipts:
+        try:
+            verify_erp_governance_worker_freshness(receipts["erp_dependencies"])
+        except Exception as error:
+            blockers.append(str(error))
     if APPROVED_CORE_ACTIVATION is None:
         blockers.append("approved authenticated Core-only activation adapter is unavailable")
     if check_services:

@@ -209,7 +209,7 @@ jobs:
           }
           assert summary['tests'] >= 484 and summary['passed'] and skips == allowed, summary
           assert summary['node_tests'] == summary['node_passed'] == 3 and summary['node_failed'] == 0, summary
-          assert all(marker in node for marker in ('PASS 4 approval/UI cases', 'PASS 27 dashboard UI cases', '12 renderer cases PASS')), summary
+          assert all(marker in node for marker in ('PASS 4 approval/UI cases', 'PASS 36 dashboard UI cases', '12 renderer cases PASS')), summary
           assert summary['commit'] == os.environ['EXPECTED_ERP22_COMMIT']
           target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21' / 'erpnext-pr22-summary.json'
           target.parent.mkdir(parents=True, exist_ok=True)

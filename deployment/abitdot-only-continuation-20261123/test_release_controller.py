@@ -762,6 +762,25 @@ class ReleaseControllerTests(unittest.TestCase):
                     private[kind].sign(release.canonical_json(receipt))).decode(),
             }))
 
+        def sign_operator_deployment(**overrides):
+            receipt = {
+                "schema": "abit.dot-only.release-receipt.v1",
+                "kind": "operator_recovery", "status": "accepted",
+                "attestation_type": "deployment_journal",
+                "release_id": value["release_id"], "manifest_sha256": digest,
+                "commit": identity["commit"], "deployed_commit": identity["commit"],
+                "owner_id": "operator@example.invalid", "maintenance_epoch": 1,
+                "original_request_replayed": False,
+                "journal_sha256": hashlib.sha256(journal.read_bytes()).hexdigest(),
+                **overrides,
+            }
+            (receipts / "operator_deployment.json").write_text(json.dumps({
+                "receipt": receipt,
+                "signature": base64.b64encode(
+                    private["operator_recovery"].sign(release.canonical_json(receipt))).decode(),
+            }))
+            return receipt
+
         canary = {
             "erp_channel_client_sha256": value["erp_channel_client"]["source_sha256"],
             "site_id": value["native_erp_site_id"],
@@ -769,6 +788,7 @@ class ReleaseControllerTests(unittest.TestCase):
             "result_count": 1, "duplicate_count": 0, "original_run_id": "run-fixture",
         }
         if not prepare_for_apply:
+            sign_operator_deployment()
             sign_post("erp_readback", canary)
             sign_post("successor", {})
         return {
@@ -777,7 +797,8 @@ class ReleaseControllerTests(unittest.TestCase):
             "identity": identity, "entries": entries, "journal": journal,
             "actions": actions, "sign_pre": sign_pre, "pre_fields": pre_fields,
             "evidence_hashes": evidence_hashes, "approval_fields": approval_fields,
-            "sign_post": sign_post, "canary": canary,
+            "sign_post": sign_post, "sign_operator_deployment": sign_operator_deployment,
+            "canary": canary,
         }
 
     def approve_acceptance_fixture(self, fixture):
@@ -839,6 +860,40 @@ class ReleaseControllerTests(unittest.TestCase):
         fixture["sign_post"]("erp_readback", valid)
         self.assertEqual(self.accept_fixture(fixture)["duplicate_count"], 0)
 
+    def test_signed_operator_deployment_receipt_binds_exact_journal(self):
+        fixture = self.acceptance_fixture()
+        self.approve_acceptance_fixture(fixture)
+        receipt_path = fixture["receipts"] / "operator_deployment.json"
+        original = receipt_path.read_bytes()
+        self.assertTrue(self.accept_fixture(fixture)["accepted"])
+
+        receipt_path.unlink()
+        with self.assertRaisesRegex(release.ReleaseBlocked, "signed operator deployment journal"):
+            self.accept_fixture(fixture)
+        envelope = json.loads(original)
+        envelope["signature"] = base64.b64encode(b"invalid signature").decode()
+        receipt_path.write_text(json.dumps(envelope))
+        with self.assertRaisesRegex(release.ReleaseBlocked, "signed operator deployment journal"):
+            self.accept_fixture(fixture)
+
+        for label, fields in (
+            ("wrong digest", {"journal_sha256": "0" * 64}),
+            ("missing digest", {"journal_sha256": None}),
+            ("wrong owner", {"owner_id": "other-operator"}),
+            ("wrong epoch", {"maintenance_epoch": 2}),
+            ("wrong release", {"release_id": "ABIT-ORCH-21-other-12345678"}),
+            ("wrong deployed commit", {"deployed_commit": "b" * 40}),
+            ("wrong type", {"attestation_type": "other"}),
+            ("replay allowed", {"original_request_replayed": True}),
+        ):
+            with self.subTest(label=label):
+                fixture["sign_operator_deployment"](**fields)
+                with self.assertRaisesRegex(release.ReleaseBlocked,
+                                            "signed operator deployment journal"):
+                    self.accept_fixture(fixture)
+        fixture["sign_operator_deployment"]()
+        self.assertTrue(self.accept_fixture(fixture)["accepted"])
+
     def test_isolated_apply_then_signed_one_result_acceptance_without_replay(self):
         fixture = self.acceptance_fixture(prepare_for_apply=True)
         value, digest = fixture["value"], fixture["digest"]
@@ -846,6 +901,7 @@ class ReleaseControllerTests(unittest.TestCase):
         identity = fixture["identity"]
         self.assertFalse(fixture["journal"].exists())
         self.assertFalse((fixture["receipts"] / "erp_readback.json").exists())
+        self.assertFalse((fixture["receipts"] / "operator_deployment.json").exists())
 
         class Actions:
             def __init__(self):
@@ -925,6 +981,7 @@ class ReleaseControllerTests(unittest.TestCase):
             ]
             self.assertEqual(actions.calls, expected_calls)
 
+            fixture["sign_operator_deployment"]()
             fixture["sign_post"]("erp_readback", fixture["canary"])
             fixture["sign_post"]("successor", {})
             accepted = self.accept_fixture(fixture)
@@ -977,12 +1034,41 @@ class ReleaseControllerTests(unittest.TestCase):
                 self.write_deployed_journal(path, changed)
                 with self.assertRaisesRegex(release.ReleaseBlocked, "journal"):
                     self.accept_fixture(fixture)
+        timestamp_changed = [dict(entry) for entry in entries]
+        timestamp_changed[-1]["at_ns"] += 1000
+        self.write_deployed_journal(path, timestamp_changed)
+        self.assertEqual(release.verify_deployment_journal(
+            path, fixture["value"], fixture["digest"], fixture["identity"]["commit"],
+            "operator@example.invalid", 1), hashlib.sha256(path.read_bytes()).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked, "signed operator deployment journal"):
+            self.accept_fixture(fixture)
         self.write_deployed_journal(path, entries)
         path.write_bytes(path.read_bytes().rstrip(b"\n"))
         with self.assertRaisesRegex(release.ReleaseBlocked, "journal"):
             self.accept_fixture(fixture)
         self.write_deployed_journal(path, entries)
         self.assertTrue(self.accept_fixture(fixture)["accepted"])
+
+    def test_acceptance_rechecks_signed_journal_after_adapter_readback(self):
+        fixture = self.acceptance_fixture()
+        self.approve_acceptance_fixture(fixture)
+        original_identity = fixture["actions"].read_deployed_identity
+
+        def change_valid_timestamp():
+            changed = [dict(entry) for entry in fixture["entries"]]
+            changed[-1]["at_ns"] += 1000
+            self.write_deployed_journal(fixture["journal"], changed)
+            return original_identity()
+
+        with patch.object(fixture["actions"], "read_deployed_identity",
+                          side_effect=change_valid_timestamp):
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "journal changed after signed attestation"):
+                self.accept_fixture(fixture)
+        self.assertEqual(release.verify_deployment_journal(
+            fixture["journal"], fixture["value"], fixture["digest"],
+            fixture["identity"]["commit"], "operator@example.invalid", 1),
+            hashlib.sha256(fixture["journal"].read_bytes()).hexdigest())
 
     def test_acceptance_rechecks_approval_adapter_live_identity_and_installed_files(self):
         fixture = self.acceptance_fixture()

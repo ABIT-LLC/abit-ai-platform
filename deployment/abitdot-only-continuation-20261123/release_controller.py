@@ -455,7 +455,7 @@ def _read_release_journal(path: Path) -> bytes:
 
 
 def verify_deployment_journal(path: Path, manifest: dict, digest: str,
-                              commit: str, owner: str, epoch: int) -> None:
+                              commit: str, owner: str, epoch: int) -> str:
     """Require the complete successful operation ledger; any unknown outcome blocks."""
     raw = _read_release_journal(path)
     expected_identity = {"release_id": manifest["release_id"], "commit": commit,
@@ -491,6 +491,7 @@ def verify_deployment_journal(path: Path, manifest: dict, digest: str,
                 or any(type(entry.get(key)) is not type(value) or entry.get(key) != value
                        for key, value in fields.items())):
             raise ReleaseBlocked("release journal contains an incomplete or changed phase: " + phase)
+    return sha256_bytes(raw)
 
 
 def verify_acceptance(manifest_path: Path, expected_sha256: str, receipts_dir: Path,
@@ -504,9 +505,24 @@ def verify_acceptance(manifest_path: Path, expected_sha256: str, receipts_dir: P
     if blockers:
         raise ReleaseBlocked("release approval evidence is incomplete: " + "; ".join(blockers))
     owner, epoch = operator_binding(required["operator_recovery"])
-    verify_deployment_journal(
-        receipts_dir / (manifest["release_id"] + ".journal.jsonl"),
-        manifest, digest, commit, owner, epoch)
+    journal_path = receipts_dir / (manifest["release_id"] + ".journal.jsonl")
+    journal_sha256 = verify_deployment_journal(
+        journal_path, manifest, digest, commit, owner, epoch)
+    # The pinned recovery operator attests the final bytes after apply closes the journal.
+    try:
+        operator_deployment = verify_signed_receipt(
+            receipts_dir / "operator_deployment.json",
+            _trusted_key(trust_dir, "operator_recovery"), kind="operator_recovery",
+            manifest_sha256=digest, commit=commit)
+        attested_owner, attested_epoch = operator_binding(operator_deployment)
+    except Exception as error:
+        raise ReleaseBlocked("signed operator deployment journal receipt is unavailable or invalid") from error
+    if (operator_deployment.get("attestation_type") != "deployment_journal"
+            or operator_deployment.get("release_id") != manifest["release_id"]
+            or operator_deployment.get("deployed_commit") != commit
+            or operator_deployment.get("journal_sha256") != journal_sha256
+            or (attested_owner, attested_epoch) != (owner, epoch)):
+        raise ReleaseBlocked("signed operator deployment journal identity or digest differs")
     if ManifestFileApplier(manifest, source_root, manifest_path.parent).verify_installed() is not True:
         raise ReleaseBlocked("installed candidate readback failed")
     deployed_identity = actions.read_deployed_identity()
@@ -535,6 +551,8 @@ def verify_acceptance(manifest_path: Path, expected_sha256: str, receipts_dir: P
     successor = receipts["successor"]
     if successor["status"] == "idle_verified" and not successor.get("idle_reason"):
         raise ReleaseBlocked("truthful idle receipt must state why no successor is eligible")
+    if sha256_bytes(_read_release_journal(journal_path)) != journal_sha256:
+        raise ReleaseBlocked("release journal changed after signed attestation")
     return {"accepted": True, **deployed_identity, "canary_task_id": erp["task_id"],
             "original_run_id": erp["original_run_id"], "duplicate_count": 0}
 

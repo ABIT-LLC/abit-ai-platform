@@ -672,6 +672,11 @@ def _recovery_invocation_pages(project, db_path=None, *, task=None, explicit=Fal
     with connect(db_path) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='governance_result'").fetchone():
             actionable += " OR (i.state='running' AND EXISTS(SELECT 1 FROM governance_result r WHERE r.invocation_id=i.invocation_id AND r.phase IN ('pending','uncertain')))"
+        # The primary reconciler must never publish or resume a new owner-routed
+        # original. Filter before the watermark so pinned rows consume no page.
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_route_invocation'").fetchone():
+            scope += (' AND NOT EXISTS (SELECT 1 FROM owner_route_invocation p '
+                      'WHERE p.invocation_id=i.invocation_id)')
         where = scope + ' AND (' + actionable + ')'
         ceiling = db.execute('SELECT COALESCE(MAX(i.rowid),0) FROM governance_invocation i WHERE ' + where,
                              params).fetchone()[0]

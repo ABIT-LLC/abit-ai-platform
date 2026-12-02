@@ -76,6 +76,37 @@ class RecoveryPagination(unittest.IsolatedAsyncioTestCase):
         with g.connect(self.db) as db:
             return [tuple(row) for row in db.execute('SELECT * FROM governance_task_lease ORDER BY erp_task')]
 
+    async def test_direct_primary_delivery_skips_pinned_row_before_config_or_model(self):
+        from open_webui.utils.agentic_owner_route_protocol import ensure_route_schema
+
+        old = self.add(0, state='queued')
+        routed = self.add(1, state='queued')
+        with g.connect(self.db) as db:
+            ensure_route_schema(db)
+            db.execute(
+                'INSERT INTO owner_route_invocation VALUES(?,?,?,?,?,?,?)',
+                (routed['invocation_id'], fixture.OWNER, 'a' * 64,
+                 'owner-target-2', 2, 'b' * 64, 1),
+            )
+        router = fixture.ROOT.parent / 'routers/agentic_governance.py'
+        node = next(node for node in ast.parse(router.read_bytes()).body
+                    if isinstance(node, ast.AsyncFunctionDef) and node.name == '_deliver')
+        config = Mock(return_value={})
+        executor = sys.modules['open_webui.utils.agentic_executor']
+        submit = AsyncMock(return_value=None)
+        with patch.object(executor, 'execute', submit, create=True), \
+             patch.object(executor, 'DotAdapter', return_value=object(), create=True):
+            namespace = {'_config': config, '_gate': Mock(),
+                         '_reconciliation_wakeup': lambda app: types.SimpleNamespace(set=Mock())}
+            exec(compile(ast.Module(body=[node], type_ignores=[]), str(router), 'exec'), namespace)
+            deliver = namespace['_deliver']
+            self.assertIsNone(await deliver(object(), routed['invocation_id']))
+            config.assert_not_called()
+            submit.assert_not_awaited()
+            self.assertIsNone(await deliver(object(), old['invocation_id']))
+            submit.assert_awaited_once()
+            self.assertEqual(submit.await_args.args[0], old['invocation_id'])
+
     async def test_old_uncertain_original_is_recovered_behind_more_than_100_terminal_rows(self):
         old = self.add(0)
         for index in range(1, 126):

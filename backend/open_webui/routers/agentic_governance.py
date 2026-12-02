@@ -688,6 +688,10 @@ async def _deliver(app, invocation_id: str, task=None, context=None):
     from open_webui.utils.agentic_executor import DotAdapter
     from open_webui.utils.agentic_governance import find
 
+    from open_webui.utils import agentic_governance as ledger
+    with ledger.connect() as db:
+        if ledger._owner_invocation_pinned(db, invocation_id):
+            return None
     cfg = _config()
     row = find(invocation_id, include_private=True)
     if row and row['target_role'] == 'it_manager':

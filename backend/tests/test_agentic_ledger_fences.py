@@ -13,6 +13,11 @@ from pathlib import Path
 from threading import Barrier
 from unittest.mock import patch
 
+# The per-test sys.modules fixture restores its import snapshot. Import this
+# Rust-backed dependency once before that snapshot so later route tests do
+# not try to initialize its CPython extension a second time.
+from cryptography.exceptions import InvalidSignature  # noqa: F401
+
 ROOT = Path(__file__).resolve().parents[1] / 'open_webui/utils'
 env = types.ModuleType('open_webui.env')
 env.DATA_DIR = '/tmp/unused-agov-fences'
@@ -190,6 +195,60 @@ class DurableLedger(unittest.TestCase):
             ).fetchone())
         self.assertEqual(g.recoverable(self.db)['stale_marked_uncertain'], 1)
         self.assertEqual(g.find(queued['invocation_id'], self.db, include_private=True)['state'], 'uncertain')
+
+    def test_mixed_owner_primary_reconciliation_keeps_old_original_only(self):
+        from open_webui.utils.agentic_owner_route_protocol import ensure_route_schema
+
+        old, created = self.enqueue('old-owner-original-0001')
+        self.assertTrue(created)
+        with g.connect(self.db) as db:
+            ensure_route_schema(db)
+            # Isolated same-owner fixture: live CAS rightly forbids enabling
+            # this route while the old original is unresolved.
+            db.execute(
+                "INSERT INTO owner_route VALUES(?,?,?,?,?,?)",
+                (OWNER, 'a' * 64, 'owner-target-2', 2, 'enabled', 'b' * 64),
+            )
+        new_task = 'TASK-2026-06075'
+        new, created = self.enqueue(
+            'new-owner-original-0001', task=new_task,
+            work_packet=self.packet(task=new_task),
+        )
+        self.assertTrue(created)
+        duplicate, created = self.enqueue(
+            'new-owner-original-0001', task=new_task,
+            work_packet=self.packet(task=new_task),
+        )
+        self.assertFalse(created)
+        self.assertEqual(duplicate, new)
+        with g.connect(self.db) as db:
+            pin = db.execute(
+                'SELECT owner,target_id,route_epoch FROM owner_route_invocation '
+                'WHERE invocation_id=?', (new['invocation_id'],),
+            ).fetchone()
+            self.assertEqual(tuple(pin), (OWNER, 'owner-target-2', 2))
+            self.assertIsNone(db.execute(
+                'SELECT 1 FROM owner_route_invocation WHERE invocation_id=?',
+                (old['invocation_id'],),
+            ).fetchone())
+        pages = list(g._recovery_invocation_pages(P, self.db, page_size=1))
+        self.assertEqual(
+            [row['invocation_id'] for page in pages for row in page],
+            [old['invocation_id']],
+        )
+        self.assertEqual(g.recoverable(self.db)['queued_for_reconciliation'],
+                         [old['invocation_id']])
+        self.assertIsNone(g.claim_invocation(new['invocation_id'], 'new-run',
+                                              gate=GATE, db_path=self.db))
+        claimed = g.claim_invocation(old['invocation_id'], 'old-run',
+                                     gate=GATE, db_path=self.db)
+        self.assertIsNotNone(claimed)
+        with g.connect(self.db) as db:
+            db.execute("UPDATE owner_route SET state='held',epoch=3 WHERE owner=?", (OWNER,))
+        with self.assertRaisesRegex(ValueError, 'Owner route is held'):
+            self.enqueue('held-owner-original-0001', task='TASK-2026-06076',
+                         work_packet=self.packet(task='TASK-2026-06076'))
+        self.assertEqual(g.find(new['invocation_id'], self.db)['state'], 'queued')
 
     def test_held_owner_route_refuses_new_work_before_task_lease(self):
         from open_webui.utils.agentic_owner_route_protocol import ensure_route_schema

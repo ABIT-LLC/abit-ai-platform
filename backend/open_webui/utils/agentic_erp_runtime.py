@@ -5,9 +5,13 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import stat
 
 _CHANNEL = None
 _FINGERPRINT = None
+_CHANNEL_V2 = None
+_FINGERPRINT_V2 = None
+V2_CONTROL_FILE = Path('/srv/abit-dev-linux/abit-ai/config/erp-assignment/control-token-v2')
 
 
 def configured_channel():
@@ -51,17 +55,84 @@ def configured_channel():
     return _CHANNEL
 
 
+def _private_v2_control_secret():
+    # Source-pinned file only. A caller or job cannot choose this credential.
+    directory = os.open(V2_CONTROL_FILE.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parent = os.fstat(directory)
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+                or stat.S_IMODE(parent.st_mode) != 0o700):
+            raise ValueError('Private ERP channel v2 credential directory is unavailable')
+        fd = os.open(V2_CONTROL_FILE.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or info.st_size > 256):
+                raise ValueError('Private ERP channel v2 credential is unavailable')
+            value = os.read(fd, 257).decode('ascii').strip()
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+    if len(value) < 32:
+        raise ValueError('Private ERP channel v2 credential is unavailable')
+    return value
+
+
+def configured_channel_v2():
+    """Require one fixed native v2 channel in the route-only Core process."""
+    global _CHANNEL_V2, _FINGERPRINT_V2
+    source = os.getenv('ABIT_ERP_TASK_RESOLUTION_CONFIG')
+    if not source:
+        raise ValueError('Route-only Core requires its private ERP channel v2 configuration')
+    path = Path(source)
+    if not path.is_absolute() or path.is_symlink():
+        raise ValueError('Route-only ERP configuration path is not approved')
+    info = path.stat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) & 0o077):
+        raise ValueError('Route-only ERP configuration is not private')
+    config = json.loads(path.read_text())
+    if not isinstance(config, dict):
+        raise ValueError('Route-only ERP configuration must be an object')
+    value = config.get('agentic_erp_channel_v2')
+    if (not isinstance(value, dict)
+            or set(value) != {'enabled', 'bridge_id', 'site', 'service_user',
+                              'protocol_version', 'target_id'}
+            or value.get('enabled') is not True
+            or type(value.get('protocol_version')) is not int
+            or value['protocol_version'] != 2):
+        raise ValueError('Route-only Core requires its exact enabled ERP channel v2 identity')
+    from open_webui.routers.agentic_owner_gateway import v2_public_trust
+    from open_webui.utils.agentic_erp_channel import ChannelProfile, ReverseERPChannel
+    from open_webui.utils.agentic_bridge import digest
+
+    if value['target_id'] != v2_public_trust()['target_id']:
+        raise ValueError('Native ERP channel target differs from fixed Core route')
+    legacy = config.get('agentic_erp_channel')
+    if isinstance(legacy, dict) and legacy.get('enabled') is True and legacy.get('bridge_id') == value['bridge_id']:
+        raise ValueError('Native ERP channel v2 requires a distinct bridge identity')
+    profile = ChannelProfile(**value)
+    secret = _private_v2_control_secret()
+    signature = digest([value, secret])
+    if _CHANNEL_V2 is not None:
+        if _FINGERPRINT_V2 != signature:
+            raise ValueError('Private ERP channel v2 identity changed; controlled service reload is required')
+        return _CHANNEL_V2
+    _CHANNEL_V2 = ReverseERPChannel(profile, secret, request_timeout=8)
+    _FINGERPRINT_V2 = signature
+    return _CHANNEL_V2
+
+
 def configured_transport():
     channel = configured_channel()
     return channel.transport() if channel is not None else None
 
 
-def governed_client(token_file):
-    """Select the private channel only for fixed governed RPC consumers."""
+def _governed_client(token_file, transport):
     import httpx
-    from open_webui.utils.erp_task_resolution import ERPClient
-
     from urllib.parse import quote
+    from open_webui.utils.erp_task_resolution import ERPClient, ERP
 
     class GovernedERPClient(ERPClient):
         async def get(self, dt, name):
@@ -72,15 +143,25 @@ def governed_client(token_file):
                 return (await self.request('GET', path))['data']
             return await super().get(dt, name)
 
-    transport = configured_transport()
     if transport is None:
         return GovernedERPClient(token_file)
-    from open_webui.utils.erp_task_resolution import ERP
-
-    # Preserve ERPClient response/error semantics without loading a local ERP
-    # API credential. The native receiving client supplies its existing token.
+    # The native receiver supplies its credential. This process never loads a
+    # guest ERP API key for an authenticated reverse-channel request.
     client = GovernedERPClient.__new__(GovernedERPClient)
     client.client = httpx.AsyncClient(
         base_url=ERP, timeout=8, follow_redirects=False, transport=transport, trust_env=False
     )
     return client
+
+
+def governed_client_v2(token_file):
+    """Route-only Core never falls back to direct ERP HTTP, including outage."""
+    channel = configured_channel_v2()
+    return _governed_client(token_file, channel.transport())
+
+
+def governed_client(token_file):
+    """Preserve v1 selection except in the isolated route-only Core profile."""
+    if os.getenv('ABIT_CORE_STARTUP_PROFILE') == 'owner_route_only':
+        return governed_client_v2(token_file)
+    return _governed_client(token_file, configured_transport())

@@ -174,11 +174,17 @@ def proof_for_packet(proof, row, packet, owner_id, run_id, *, fresh=False):
     from open_webui.utils.abitdot_primary import primary_dot_for_owner
 
     try:
-        scope = proof['scope']
+        from open_webui.utils.agentic_relay_scope_v2 import checked_pair
+
+        version2 = isinstance(proof, dict) and proof.get('protocol_version') == 2
+        original = proof['proof'] if version2 else proof
+        scope = original['scope']
         dot_id = primary_dot_for_owner(owner_id)
         if not dot_id or not re.fullmatch(r'[0-9a-f]{64}', scope['account_id']):
             raise _unavailable()
         expected = scope_for_packet(row, packet, owner_id, scope['account_id'], dot_id, run_id)
+        if version2:
+            return checked_pair(proof, expected, fresh=fresh)
         return _proof(proof, expected, now=int(time.time()), fresh=fresh)
     except CapabilityUnavailable:
         raise
@@ -192,6 +198,10 @@ def handoff_scope(envelope, account_id, *, fresh=True):
 
     try:
         value = envelope['governance_scope']
+        if isinstance(value, dict) and type(value.get('protocol_version')) is int and value['protocol_version'] == 2:
+            from open_webui.utils.agentic_relay_scope_v2 import handoff_scope as handoff_v2
+
+            return handoff_v2(envelope, account_id, fresh=fresh)
         if (
             set(value) != {'protocol_version', 'scope', 'preflight_proof', 'submission_proof'}
             or type(value['protocol_version']) is not int
@@ -247,6 +257,10 @@ def handoff_scope(envelope, account_id, *, fresh=True):
 def scope_receipt(envelope, account_id, value):
     """Accept only an authenticated relay receipt for the exact admitted job."""
     try:
+        if envelope.get('governance_scope', {}).get('protocol_version') == 2:
+            from open_webui.utils.agentic_relay_scope_v2 import scope_receipt as receipt_v2
+
+            return receipt_v2(envelope, account_id, value)
         binding = handoff_scope(envelope, account_id, fresh=False)
         scope = binding['scope']
         expected = {
@@ -375,7 +389,10 @@ async def require_relay_scope(row, packet, owner_id, *, run_id=None, db_path=Non
         if not isinstance(token, str) or not token:
             raise _unavailable()
         scope = scope_for_packet(row, packet, owner_id, account, dot_id, actual_run)
-        body = {'protocol_version': PROTOCOL_VERSION, 'scope': scope, 'scope_digest': digest(scope)}
+        from open_webui.utils.agentic_relay_scope_v2 import configured_protocol
+
+        version = configured_protocol()
+        body = {'protocol_version': version, 'scope': scope, 'scope_digest': digest(scope)}
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10), trust_env=False) as client:
             async with client.post(
                 base + '/dot/scope', json=body, headers={'Authorization': 'Bearer ' + token}, allow_redirects=False
@@ -386,6 +403,10 @@ async def require_relay_scope(row, packet, owner_id, *, run_id=None, db_path=Non
                 if len(raw) > MAX_PROOF_BYTES:
                     raise _unavailable()
                 proof = json.loads(raw)
+        if version == 2:
+            from open_webui.utils.agentic_relay_scope_v2 import checked_pair
+
+            return checked_pair(proof, scope)
         return _proof(proof, scope, now=int(time.time()))
     except asyncio.CancelledError:
         raise

@@ -287,6 +287,13 @@ def claim(db, envelope: dict):
             from open_webui.utils.agentic_bridge import canonical, digest
 
             binding = handoff_scope(envelope, envelope['governance_scope']['scope']['account_id'])
+            if binding.get('protocol_version') == 2:
+                original_scope = stored.get('governance_scope')
+                if (not isinstance(original_scope, dict)
+                        or original_scope.get('protocol_version') != 2
+                        or original_scope.get('preflight_proof') != binding['preflight_proof']
+                        or original_scope.get('preflight_offer') != binding['preflight_offer']):
+                    raise PermissionError('Original signed owner route preflight is immutable')
             # A verified busy-before-submit response may renew admission proof,
             # but cannot change any business context or the bound gateway job.
             if {k: v for k, v in stored.items() if k != 'governance_scope'} != {

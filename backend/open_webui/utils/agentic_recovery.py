@@ -598,9 +598,22 @@ def _format_authority(db, row, proof, packet, original):
     scope = envelope.get('governance_scope', {}).get('scope', {})
     from open_webui.utils.agentic_relay_scope import scope_receipt
     from open_webui.utils.agentic_gateway_sessions import receipt as gateway_receipt
-    if admission != envelope.get('governance_scope'):
+    provider_scope = envelope.get('governance_scope')
+    if isinstance(provider_scope, dict) and provider_scope.get('protocol_version') == 2:
+        from open_webui.utils.agentic_relay_scope_v2 import inner_admission
+
+        expected_admission = inner_admission(provider_scope)
+        # The signed route is part of the original persisted provider receipt.
+        # Reconstructing a v1 receipt would erase its target and epoch.
+        retained_receipt = json.loads(original['scope_receipt_json'])
+    else:
+        expected_admission = provider_scope
+        retained_receipt = None
+    if admission != expected_admission:
         raise ValueError('Original gateway admission differs from its provider scope')
-    scope_receipt(envelope, scope.get('account_id'), gateway_receipt(admission))
+    if retained_receipt is None:
+        retained_receipt = gateway_receipt(admission)
+    scope_receipt(envelope, scope.get('account_id'), retained_receipt)
     expected = {
         'schema_version': 2, 'purpose': FORMAT_POLICY,
         'invocation_id': row['invocation_id'], 'run_id': row['automation_run_id'],

@@ -253,6 +253,8 @@ class ChannelProfile:
     bridge_id: str = ''
     site: str = SITE
     service_user: str = SERVICE_USER
+    protocol_version: int = 1
+    target_id: str | None = None
 
     def __post_init__(self):
         if (
@@ -264,6 +266,13 @@ class ChannelProfile:
                 or self.site != SITE
                 or self.service_user != SERVICE_USER
             )
+            or type(self.protocol_version) is not int
+            or self.protocol_version not in {1, 2}
+            or (self.protocol_version == 1 and self.target_id is not None)
+            or (self.protocol_version == 2 and (
+                not isinstance(self.target_id, str)
+                or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}', self.target_id) is None
+            ))
         ):
             raise ValueError('Reverse ERP channel requires its exact configured native identity')
 
@@ -297,6 +306,8 @@ class ReverseERPChannel:
             'site': self.profile.site,
             'service_user': self.profile.service_user,
             'inflight': len(self._connection.pending) if self._connection else 0,
+            **({'protocol_version': 2, 'target_id': self.profile.target_id}
+               if self.profile.protocol_version == 2 else {}),
         }
 
     async def endpoint(self, websocket: WebSocket, *, on_ready=None):
@@ -313,10 +324,12 @@ class ReverseERPChannel:
             hello = json.loads(raw)
             expected = {
                 'type': 'hello',
-                'protocol_version': 1,
+                'protocol_version': self.profile.protocol_version,
                 'bridge_id': self.profile.bridge_id,
                 'site': self.profile.site,
                 'service_user': self.profile.service_user,
+                **({'target_id': self.profile.target_id}
+                   if self.profile.protocol_version == 2 else {}),
             }
             if not isinstance(hello, dict) or type(hello.get('protocol_version')) is not int or hello != expected:
                 raise ValueError('ERP channel native identity differs')
@@ -325,7 +338,11 @@ class ReverseERPChannel:
                     raise ValueError('An authenticated ERP channel is already active')
                 connection = _Connection(websocket)
                 self._connection = connection
-            await websocket.send_text(_json({'type': 'ready', 'protocol_version': 1}))
+            await websocket.send_text(_json({
+                'type': 'ready', 'protocol_version': self.profile.protocol_version,
+                **({'target_id': self.profile.target_id}
+                   if self.profile.protocol_version == 2 else {}),
+            }))
             if on_ready is not None:
                 on_ready()  # Coalesce into the existing reconciliation loop.
             while True:

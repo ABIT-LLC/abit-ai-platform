@@ -87,8 +87,15 @@ def _governed_packet_context(task, role, owner, automation_id, run_id, dot_id, p
 
     if before_submit is None or not isinstance(preflight, dict):
         raise ValueError('Governed Dot dispatch requires its exact verified scope preflight')
-    initial = _proof(preflight, preflight['scope'], now=int(time.time()), fresh=False)
-    scope = initial['scope']
+    version2 = preflight.get('protocol_version') == 2
+    if version2:
+        from open_webui.utils.agentic_relay_scope_v2 import checked_pair
+
+        initial = checked_pair(preflight, preflight['proof']['scope'], fresh=False)
+        scope = initial['proof']['scope']
+    else:
+        initial = _proof(preflight, preflight['scope'], now=int(time.time()), fresh=False)
+        scope = initial['scope']
     identity = {'owner': owner, 'agent_id': automation_id, 'run_id': run_id,
                 'task_id': task['name'], 'project_id': task['project'], 'role': role, 'dot_id': dot_id}
     if any(scope.get(key) != value for key, value in identity.items()):
@@ -199,11 +206,16 @@ async def dispatch_task_dot(
             governance_scope_digest=digest(scope),
         )
         envelope['governance_scope'] = {
-            'protocol_version': 1,
+            'protocol_version': 2 if initial.get('protocol_version') == 2 else 1,
             'scope': deepcopy(scope),
-            'preflight_proof': initial,
+            'preflight_proof': initial['proof'] if initial.get('protocol_version') == 2 else initial,
             'submission_proof': None,
         }
+        if initial.get('protocol_version') == 2:
+            envelope['governance_scope'].update(
+                preflight_offer=initial['route_offer'],
+                submission_offer=None,
+            )
     path = Path(STATE_DIR or DATA_DIR) / 'abitdot-primary.sqlite'
 
     async def send_original(value):
@@ -234,7 +246,13 @@ async def dispatch_task_dot(
                 if policy is not None:
                     from open_webui.utils.agentic_relay_scope import handoff_scope
 
-                    envelope['governance_scope']['submission_proof'] = proof
+                    if envelope['governance_scope']['protocol_version'] == 2:
+                        if not isinstance(proof, dict) or proof.get('protocol_version') != 2:
+                            raise ValueError('The original signed owner route changed before submission')
+                        envelope['governance_scope']['submission_proof'] = proof['proof']
+                        envelope['governance_scope']['submission_offer'] = proof['route_offer']
+                    else:
+                        envelope['governance_scope']['submission_proof'] = proof
                     envelope['governance_scope'] = handoff_scope(envelope, scope['account_id'])
             result = await deliver(envelope, send_original, path, timeout_seconds=3620)
             if result.get('state') != 'prepared':

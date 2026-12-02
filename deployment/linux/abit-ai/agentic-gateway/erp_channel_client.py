@@ -265,6 +265,8 @@ class ClientConfig:
     control_token_file: str
     site: str = SITE
     service_user: str = SERVICE_USER
+    protocol_version: int = 1
+    target_id: str | None = None
 
     def __post_init__(self):
         local = urlsplit(self.local_base)
@@ -272,6 +274,13 @@ class ClientConfig:
             not IDENTITY.fullmatch(self.bridge_id)
             or self.site != SITE
             or self.service_user != SERVICE_USER
+            or type(self.protocol_version) is not int
+            or self.protocol_version not in {1, 2}
+            or (self.protocol_version == 1 and self.target_id is not None)
+            or (self.protocol_version == 2 and (
+                not isinstance(self.target_id, str)
+                or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}', self.target_id) is None
+            ))
             or local.scheme != 'http'
             or local.hostname != '127.0.0.1'
             or not local.port
@@ -287,14 +296,24 @@ class ClientConfig:
 class NativeERPChannelClient:
     def __init__(self, config: ClientConfig, *, _test_channel_url=None):
         self.config = config
-        self.channel_url = 'wss://abit.ai/api/v1/agentic/erp-channel'
+        self.channel_url = (
+            'wss://abit.ai/api/v1/agentic/erp-channel/v2'
+            if config.protocol_version == 2
+            else 'wss://abit.ai/api/v1/agentic/erp-channel'
+        )
         if _test_channel_url is not None:
             parsed = urlsplit(_test_channel_url)
             if (
                 parsed.scheme != 'ws'
                 or parsed.hostname != '127.0.0.1'
                 or not parsed.port
-                or parsed.path != '/api/v1/agentic/erp-channel'
+                or parsed.path != (
+                    '/api/v1/agentic/erp-channel/v2'
+                    if config.protocol_version == 2
+                    else '/api/v1/agentic/erp-channel'
+                )
+                or parsed.query
+                or parsed.fragment
             ):
                 raise ValueError('Controlled protocol tests require a loopback channel')
             self.channel_url = _test_channel_url
@@ -395,16 +414,20 @@ class NativeERPChannelClient:
                         _json(
                             {
                                 'type': 'hello',
-                                'protocol_version': 1,
+                                'protocol_version': self.config.protocol_version,
                                 'bridge_id': self.config.bridge_id,
                                 'site': self.config.site,
                                 'service_user': self.config.service_user,
+                                **({'target_id': self.config.target_id}
+                                   if self.config.protocol_version == 2 else {}),
                             }
                         )
                     )
                     if json.loads(await asyncio.wait_for(channel.recv(), 5)) != {
                         'type': 'ready',
-                        'protocol_version': 1,
+                        'protocol_version': self.config.protocol_version,
+                        **({'target_id': self.config.target_id}
+                           if self.config.protocol_version == 2 else {}),
                     }:
                         raise ValueError('Core did not accept the exact native ERP identity')
                     send_lock = asyncio.Lock()

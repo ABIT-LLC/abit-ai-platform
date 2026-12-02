@@ -20,7 +20,9 @@ async def observe_original(envelope):
         raise HTTPException(409, 'The configured Dot relay credential path is not approved.')
     token, _ = _credentials(Path(token_path) if token_path else MESSAGE_TOKEN_FILE)
     account = await relay_account_for_owner(envelope['owner_id'])
-    payload = verified_dot_payload(envelope, account)
+    # Observation reads the persisted original after proof expiry; it never
+    # admits or sends another browser message.
+    payload = verified_dot_payload(envelope, account, admission=False)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=35), trust_env=False) as client:
         async with client.post(base + '/dot/observe', json=payload,
                                headers={'Authorization': 'Bearer ' + token}, allow_redirects=False) as response:

@@ -120,8 +120,13 @@ def hold_contract_rejection(row, packet, record, automation, error, db_path=None
             'SELECT scope_json,admission_json FROM governance_gateway_session WHERE invocation_id=?',
             (row['invocation_id'],),
         ).fetchall()
+        admission = envelope['governance_scope']
+        if admission.get('protocol_version') == 2:
+            from open_webui.utils.agentic_relay_scope_v2 import inner_admission
+
+            admission = inner_admission(admission)
         if (len(sessions) != 1 or json.loads(sessions[0]['scope_json']) != scope
-                or json.loads(sessions[0]['admission_json']) != envelope['governance_scope']):
+                or json.loads(sessions[0]['admission_json']) != admission):
             raise ValueError('Contract rejection requires the exact original gateway admission')
         prior = db.execute(
             'SELECT payload FROM governance_event WHERE invocation_id=? AND kind=?',

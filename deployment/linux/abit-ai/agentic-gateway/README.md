@@ -104,3 +104,37 @@ live provider execution, live GitHub entitlement, actual connected-client
 metadata availability, production ERP permissions, or live activation. A real
 authorized nonproduction end-to-end run remains necessary after the reviewed
 release procedure and native source/permission checks.
+
+## Owner route protocol 2 candidate
+
+With `ABIT_ORCH21_OWNER_ROUTE_PROTOCOL=2`, the Core ERP Dot client requests
+two Core-signed proof and route-offer pairs through the authenticated local
+`/dot/scope` relay. It retains one 16-field original scope and sends the exact
+six-field `governance_scope` with the original handoff. Primary Core checks a
+public-only Ed25519 pin, owner, target, connection hash, epoch, session, packet
+and admission digests. It reads the persisted original admission receipt from
+fixed loopback `/api/v1/agentic/gateway/v2/original-receipt`, authenticated by
+a distinct read-only token; the target secret and signer stay in the separate
+route-only process. Missing trust or receipt preserves an unknown outcome;
+it never authorizes another Send. Protocol 1 remains the default.
+
+The route-only Core process also requires a distinct authenticated native ERP
+reverse channel. Its guest client uses the fixed
+`wss://abit.ai/api/v1/agentic/erp-channel/v2` path and exact version 2
+target-bound hello/ready. Core requires the private
+`agentic_erp_channel_v2` identity in its server config and its source-pinned
+`/srv/abit-dev-linux/abit-ai/config/erp-assignment/control-token-v2`.
+`ABIT_CORE_STARTUP_PROFILE=owner_route_only` selects that channel for
+governed ERP calls and fails closed when it is unavailable; it cannot switch
+to direct ERP HTTP. Existing primary Core and guest channel continue using
+protocol 1. The governed action wire limit stays 300000 bytes; the separate
+native ERP reverse channel retains its existing 3 MB body bound.
+
+This is source only. The primary public trust file and read-only receipt
+token are source-fixed under `config/erp-assignment/` with root:mcpdev
+`0640` files in a root:mcpdev `2750` directory. Expected public target,
+public key SHA256 and receipt token SHA256 are deliberately unset. The fixed
+Core trust pins, localhost Core route, external proxy route, guest v2 client
+installation, exact native image and rollback identity need release review
+before activation. The primary Core service also needs a controlled rollout;
+the route-only process alone cannot activate Dot protocol 2.

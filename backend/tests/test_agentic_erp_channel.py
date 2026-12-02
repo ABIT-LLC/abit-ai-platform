@@ -481,5 +481,127 @@ class Channel(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.http.requests), before)
 
 
+    async def test_opt_in_v2_uses_distinct_target_bound_websocket_and_no_http_fallback(self):
+        from unittest.mock import patch
+        import os
+
+        target = 'fixture-core-target'
+        profile = core.ChannelProfile(
+            enabled=True, bridge_id=BRIDGE + '-v2', protocol_version=2,
+            target_id=target,
+        )
+        v2channel = core.ReverseERPChannel(profile, SECRET, request_timeout=1)
+        app = FastAPI()
+        app.add_api_websocket_route('/api/v1/agentic/erp-channel/v2', v2channel.endpoint)
+        sock = socket.socket()
+        sock.bind(('127.0.0.1', 0))
+        sock.listen(8)
+        url = 'ws://127.0.0.1:' + str(sock.getsockname()[1]) + '/api/v1/agentic/erp-channel/v2'
+        server = uvicorn.Server(uvicorn.Config(
+            app, log_level='critical', ws_max_size=core.MAX_FRAME, lifespan='off',
+        ))
+        server_task = asyncio.create_task(server.serve(sockets=[sock]))
+        client_task = None
+        transport_client = None
+        try:
+            for _ in range(200):
+                if server.started:
+                    break
+                await asyncio.sleep(0.01)
+            self.assertTrue(server.started)
+            config = replace(
+                self.config, bridge_id=BRIDGE + '-v2',
+                protocol_version=2, target_id=target,
+            )
+            self.assertEqual(
+                native.NativeERPChannelClient(config).channel_url,
+                'wss://abit.ai/api/v1/agentic/erp-channel/v2',
+            )
+            with self.assertRaises(ValueError):
+                native.NativeERPChannelClient(config, _test_channel_url=self.url)
+            client_task = asyncio.create_task(
+                native.NativeERPChannelClient(config, _test_channel_url=url).run_once()
+            )
+            for _ in range(200):
+                if v2channel.status()['connected']:
+                    break
+                if client_task.done():
+                    await client_task
+                await asyncio.sleep(0.01)
+            self.assertTrue(v2channel.status()['connected'])
+            self.assertEqual(v2channel.status()['target_id'], target)
+            transport_client = httpx.AsyncClient(
+                transport=v2channel.transport(), base_url='https://erp.abit.ai', timeout=2,
+            )
+            response = await transport_client.get('/api/resource/Task/SYNTHETIC-TASK')
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['data']['name'], 'SYNTHETIC-TASK')
+            with self.assertRaises(Exception):
+                await native.NativeERPChannelClient(
+                    replace(config, target_id='wrong-target'), _test_channel_url=url,
+                ).run_once()
+            runtime = load(
+                'controlled_erp_runtime_v2', ROOT / 'backend/open_webui/utils/agentic_erp_runtime.py'
+            )
+            with patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}):
+                with patch.object(runtime, 'configured_channel_v2',
+                                  side_effect=ValueError('native v2 unavailable')):
+                    with self.assertRaisesRegex(ValueError, 'native v2 unavailable'):
+                        runtime.governed_client('/unused-guest-token')
+        finally:
+            if transport_client is not None:
+                await transport_client.aclose()
+            if client_task is not None:
+                client_task.cancel()
+                await asyncio.gather(client_task, return_exceptions=True)
+            server.should_exit = True
+            await asyncio.wait_for(server_task, 3)
+
+
+    async def test_route_only_v2_config_requires_private_exact_target_and_identity(self):
+        from unittest.mock import patch
+        import hashlib
+        import os
+        import types
+
+        runtime = load(
+            'controlled_erp_runtime_config_v2', ROOT / 'backend/open_webui/utils/agentic_erp_runtime.py'
+        )
+        root = Path(self.temp.name)
+        config_path = root / 'server-config'
+        value = {
+            'enabled': True, 'bridge_id': BRIDGE + '-v2',
+            'site': core.SITE, 'service_user': core.SERVICE_USER,
+            'protocol_version': 2, 'target_id': 'fixture-core-target',
+        }
+        config_path.write_text(json.dumps({'agentic_erp_channel_v2': value}))
+        config_path.chmod(0o600)
+        bridge = types.ModuleType('open_webui.utils.agentic_bridge')
+        bridge.digest = lambda item: hashlib.sha256(
+            json.dumps(item, sort_keys=True, separators=(',', ':')).encode()
+        ).hexdigest()
+        owner_route = types.ModuleType('open_webui.routers.agentic_owner_gateway')
+        owner_route.v2_public_trust = lambda: {'target_id': value['target_id']}
+        modules = {
+            'open_webui.utils.agentic_erp_channel': core,
+            'open_webui.utils.agentic_bridge': bridge,
+            'open_webui.routers.agentic_owner_gateway': owner_route,
+        }
+        with patch.dict(sys.modules, modules):
+            with patch.dict(os.environ, {'ABIT_ERP_TASK_RESOLUTION_CONFIG': str(config_path)}):
+                with patch.object(runtime, 'V2_CONTROL_FILE', root / 'control-token'):
+                    configured = runtime.configured_channel_v2()
+                    self.assertEqual(configured.profile.protocol_version, 2)
+                    self.assertEqual(configured.profile.target_id, value['target_id'])
+                    self.assertIs(runtime.configured_channel_v2(), configured)
+                    owner_route.v2_public_trust = lambda: {'target_id': 'other-target'}
+                    with self.assertRaisesRegex(ValueError, 'differs from fixed Core route'):
+                        runtime.configured_channel_v2()
+                    owner_route.v2_public_trust = lambda: {'target_id': value['target_id']}
+                    config_path.chmod(0o644)
+                    with self.assertRaisesRegex(ValueError, 'not private'):
+                        runtime.configured_channel_v2()
+
+
 if __name__ == '__main__':
     unittest.main()

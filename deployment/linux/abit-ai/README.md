@@ -166,9 +166,12 @@ reconciliation and an ERP site backup/restore probe. It performs no action.
 
 The controller's `owner_route_v2` plan must pin every source hash, separate
 guest module/config/token, three image roles, eight container identities,
-same owner/target/epoch, and signed independent readbacks. The Core-side v2 WSS control-token file is separately source-pinned in
-`agentic_erp_runtime.py`. Its signed byte-hash readback must equal the
-guest-local control-token digest. The primary Core receipt-read token path
+same owner/target/epoch, and signed independent readbacks. The Core-side v2 WSS control-token file is source-pinned to
+`/srv/abit-dev-linux/abit-ai/data/owner-route-v2/control-token-v2` under
+the same separate 0700 Core-owned private ledger directory. Its file is
+Core-owned 0600 and its signed stripped-byte digest must equal the
+guest-local control-token digest. The public root:mcpdev 2750 trust directory
+remains separate. The primary Core receipt-read token path
 and digest are separate source pins. The Relay scope source must reject
 protocol 1 in the route-only profile before credentials or network use.
 The ERP event source holds one new
@@ -215,8 +218,8 @@ application images from exact artifacts, and preserve old Core/v1 channel,
 data containers and historical records.
 
 The release provenance pins the merged `ABIT-LLC/AI_ERPNEXT` main commit
-`24ffa4daa5fa19dceb2337805524408cf39b85ef` and tree
-`56edbb7626baaa6c67cf41e979e00708da08ed4f`, plus the exact deployed
+`56701d2bb128e5f71153908ab88c1f9d7213c91b` and tree
+`21c74856a965645d4b3112e2ddb0cc9852ec0c9e`, plus the exact deployed
 app commit/tree and signed build ancestry. The existing stop/start `apply_release` and acceptance path reject protocol
 2. The separate controller has a source-held final activation path: it checks
 the already staged private route, Core/WebUI DB and guest journal, writes one

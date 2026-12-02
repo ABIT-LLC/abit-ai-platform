@@ -135,6 +135,7 @@ V2_EVENT_HTTP_PROXY_CONTRACT = {
 V2_RELAY_CONTROL_FILE = "/srv/abit-dev-linux/abit-ai/config/erp-assignment/owner-route-control-token-v2"
 V2_PRIVATE_CORE_DATA_DIR = "/srv/abit-dev-linux/abit-ai/data/owner-route-v2"
 V2_WSS_CONTROL_FILE = V2_PRIVATE_CORE_DATA_DIR + "/control-token-v2"
+V2_GUEST_JOURNAL_SCHEMA_SHA256 = "4aa320ef038837fe8c60fe1172d6a6a3fef845f9cbcf5209b0781cde4e569411"
 V2_EVENT_CLIENT_CA_SHA256 = "5609796520e77e4ffe29979b6a879528d5e9f98c65565f5655199df7fba0ed77"
 V2_EVENT_CLIENT_CERT_SHA256 = "308258bbe21f9cdb8ecd325d957478757d73feb880b566d515080574c5d65ae1"
 V2_EVENT_CLIENT_KEY_SHA256 = "544ab64a9d3349e3b5421ec792de6ef33af2abc7ec8a4098438f97e1a7bb705b"
@@ -153,8 +154,8 @@ ERP_WORKER_READBACK_MAX_AGE_SECONDS = 300
 ERP_WORKER_READBACK_FUTURE_SKEW_SECONDS = 30
 CANONICAL_ERP_REPOSITORY = "ABIT-LLC/AI_ERPNEXT"
 CANONICAL_ERP_REPOSITORY_ID = 1480614709
-CANONICAL_ERP_MERGED_MAIN_COMMIT = "24ffa4daa5fa19dceb2337805524408cf39b85ef"
-CANONICAL_ERP_MERGED_MAIN_TREE = "56edbb7626baaa6c67cf41e979e00708da08ed4f"
+CANONICAL_ERP_MERGED_MAIN_COMMIT = "56701d2bb128e5f71153908ab88c1f9d7213c91b"
+CANONICAL_ERP_MERGED_MAIN_TREE = "21c74856a965645d4b3112e2ddb0cc9852ec0c9e"
 
 
 def canonical_erp_source(manifest: dict) -> dict:
@@ -690,6 +691,7 @@ def verify_v2_release_plan(manifest: dict) -> dict:
                   "launcher_path", "stop_path", "unit_path", "config_path",
                   "control_token_path", "post_journal_path",
                   "operator_path", "operator_sha256",
+                  "operator_manifest_path", "operator_manifest_sha256",
                   "service_uid", "service_gid", "journal_state_dir",
                   "post_journal_backup_sha256",
                   "event_tls_client_ca_sha256", "event_tls_client_certificate_sha256",
@@ -716,6 +718,9 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or guest["post_journal_path"] != guest["journal_state_dir"] + "/post.sqlite"
             or guest["operator_path"] != "/root/erp_eight_service_operator.py"
             or guest["operator_sha256"] != source_hashes["erp_eight_operator"]
+            or guest["operator_manifest_path"] !=
+               "/root/orch21-erp-" + manifest["release_id"] + ".json"
+            or not _v2_hash(guest["operator_manifest_sha256"])
             or guest["endpoint"] != "/api/v1/agentic/erp-channel/v2"
             or guest["proxy_http_denied"] is not True
             or not _v2_hash(guest["post_journal_backup_sha256"])
@@ -736,11 +741,11 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or any(not _remote_absolute_path(guest[key]) for key in (
                 "module_path", "launcher_path", "stop_path", "unit_path",
                 "config_path", "control_token_path", "post_journal_path",
-                "operator_path", "proxy_path"))
+                "operator_path", "operator_manifest_path", "proxy_path"))
             or len({guest[key] for key in (
                 "module_path", "launcher_path", "stop_path", "unit_path",
                 "config_path", "control_token_path", "post_journal_path",
-                "operator_path", "proxy_path")}) != 9
+                "operator_path", "operator_manifest_path", "proxy_path")}) != 10
             or PurePosixPath(guest["module_path"]).name != "erp_channel_client_v2.py"
             or PurePosixPath(guest["launcher_path"]).name != "run_client_v2.py"
             or PurePosixPath(guest["stop_path"]).name != "stop_client_v2.py"
@@ -828,7 +833,7 @@ def verify_v2_release_plan(manifest: dict) -> dict:
     v2_paths = {guest[key] for key in (
         "module_path", "launcher_path", "stop_path", "unit_path",
         "config_path", "control_token_path", "post_journal_path",
-        "proxy_path")}
+        "operator_path", "operator_manifest_path", "proxy_path")}
     legacy = manifest["erp_channel_client"]
     legacy_paths = {legacy[key] for key in (
         "remote_path", "launcher_path", "stop_script_path", "unit_path",
@@ -1492,6 +1497,9 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                               "operator_installed_sha256",
                               "operator_file_uid",
                               "operator_file_mode",
+                              "operator_manifest_readback_sha256",
+                              "operator_manifest_file_uid",
+                              "operator_manifest_file_mode",
                               "journal_state_dir_owner_uid",
                               "journal_state_dir_owner_gid",
                               "journal_state_dir_mode",
@@ -1541,13 +1549,19 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
             or guest["operator_file_uid"] != 0
             or type(guest["operator_file_mode"]) is not int
             or guest["operator_file_mode"] != 0o600
+            or guest["operator_manifest_readback_sha256"] !=
+               plan["guest"]["operator_manifest_sha256"]
+            or type(guest["operator_manifest_file_uid"]) is not int
+            or guest["operator_manifest_file_uid"] != 0
+            or type(guest["operator_manifest_file_mode"]) is not int
+            or guest["operator_manifest_file_mode"] != 0o600
             or type(guest["journal_state_dir_owner_uid"]) is not int
             or type(guest["journal_state_dir_owner_gid"]) is not int
             or guest["journal_state_dir_owner_uid"] != plan["guest"]["service_uid"]
             or guest["journal_state_dir_owner_gid"] != plan["guest"]["service_gid"]
             or type(guest["journal_state_dir_mode"]) is not int
             or guest["journal_state_dir_mode"] != 0o700
-            or not _v2_hash(guest["post_journal_schema_sha256"])
+            or guest["post_journal_schema_sha256"] != V2_GUEST_JOURNAL_SCHEMA_SHA256
             or guest["post_journal_backup_readback_sha256"] !=
                plan["guest"]["post_journal_backup_sha256"]
             or any(type(guest[key]) is not int or guest[key] != 0

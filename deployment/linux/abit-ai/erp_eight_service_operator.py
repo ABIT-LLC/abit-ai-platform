@@ -40,6 +40,7 @@ IMAGE_ROLE = {
 }
 NETWORK = "erpnext-abit_default"
 JOURNAL = Path("/var/lib/abit-erp-agentic-channel-v2/post.sqlite")
+EXPECTED_JOURNAL_SCHEMA_SHA256 = "4aa320ef038837fe8c60fe1172d6a6a3fef845f9cbcf5209b0781cde4e569411"
 MTLS_FILES = {
     "cert": ("/root/orch21-erp-v2-client-cert.pem", "/run/secrets/orch21-erp-v2-client-cert.pem"),
     "key": ("/root/orch21-erp-v2-client-key.pem", "/run/secrets/orch21-erp-v2-client-key.pem"),
@@ -148,6 +149,55 @@ def inventory(api):
     return result
 
 
+def mount_identity(item):
+    return sorted((m["Type"], m.get("Name") or m.get("Source"),
+                   m["Destination"], m["RW"]) for m in item["Mounts"])
+
+
+def validate_original_mount_sources(item):
+    """Every live volume must have an exact reusable HostConfig source."""
+    configured = []
+    for mount in item["HostConfig"].get("Mounts") or []:
+        require(mount.get("Type") in {"volume", "bind"}
+                and isinstance(mount.get("Source"), str)
+                and isinstance(mount.get("Target"), str),
+                "Original Docker HostConfig mount cannot be reconstructed")
+        configured.append((mount["Type"], mount["Source"], mount["Target"],
+                           not mount.get("ReadOnly", False)))
+    for bind in item["HostConfig"].get("Binds") or []:
+        parts = bind.split(":")
+        require(len(parts) == 3 and parts[2] in {"rw", "ro"},
+                "Original Docker bind option cannot be reconstructed")
+        source, target, mode = parts
+        configured.append(("bind" if source.startswith("/") else "volume",
+                           source, target, mode == "rw"))
+    require(sorted(configured) == mount_identity(item),
+            "Original live mounts differ from reusable HostConfig sources")
+    require(set(item["Config"].get("Volumes") or {}) <=
+            {mount[2] for mount in configured},
+            "Image-declared volume lacks explicit original source")
+
+
+def verify_staged_mounts(role, old, staged, mtls, image_id, release_id):
+    """Check exact old volume names before starting any replacement process."""
+    require(staged["State"]["Running"] is False and staged["Image"] == image_id,
+            "Staged replacement identity changed: " + role)
+    require(staged["Config"].get("Labels", {}).get("org.abit.orch21.erp.release_id") == release_id,
+            "Staged replacement release custody changed: " + role)
+    expected = mount_identity(old)
+    if role in ("backend", "agentic_governance_worker"):
+        expected += [("bind", source, target, False) for source, target in mtls]
+        expected_binds = [source + ":" + target + ":ro" for source, target in mtls]
+    else:
+        expected_binds = old["HostConfig"].get("Binds")
+    require(mount_identity(staged) == sorted(expected),
+            "Staged replacement volume name or mTLS bind changed: " + role)
+    require(staged["HostConfig"].get("Mounts") == old["HostConfig"].get("Mounts")
+            and staged["HostConfig"].get("Binds") == expected_binds
+            and staged["Config"].get("Volumes") == old["Config"].get("Volumes"),
+            "Staged replacement volume config changed: " + role)
+
+
 def check_preimage(manifest, actual):
     expected = manifest["containers"]
     for role in NAMES:
@@ -216,12 +266,13 @@ def check_mtls_files(manifest):
     return result
 
 
-def replacement_payload(old, image_id, image_labels, role, mtls):
+def replacement_payload(old, image_id, image_labels, role, mtls, release_id):
     config = copy.deepcopy(old["Config"])
     config["Image"] = image_id
     old_labels = config.get("Labels") or {}
     labels = {k: v for k, v in old_labels.items() if not k.startswith("org.abit.orch21.erp.")}
     labels.update({k: v for k, v in (image_labels or {}).items() if k.startswith("org.abit.orch21.erp.")})
+    labels["org.abit.orch21.erp.release_id"] = release_id
     if "com.docker.compose.image" in labels:
         labels["com.docker.compose.image"] = image_id
     config["Labels"] = labels
@@ -243,12 +294,14 @@ def replacement_payload(old, image_id, image_labels, role, mtls):
 NAMES_BY_NAME = {v: k for k, v in NAMES.items()}
 
 
-def verify_replacements(api, originals, images, result, mtls):
+def verify_replacements(api, originals, images, result, mtls, release_id):
     for role in APP_ROLES:
         new = api.inspect_container(NAMES[role])
         old = originals[role]
         require(new["Id"] != old["Id"] and new["State"]["Running"] is True, "Replacement not running: " + role)
         require(new["Image"] == images[IMAGE_ROLE[role]]["guest_image_id"], "Replacement image changed: " + role)
+        require(new["Config"].get("Labels", {}).get("org.abit.orch21.erp.release_id") == release_id,
+                "Replacement release custody changed: " + role)
         for field in set(new["Config"]) | set(old["Config"]):
             if field not in {"Image", "Labels"}:
                 require(new["Config"].get(field) == old["Config"].get(field),
@@ -286,6 +339,8 @@ def install(api, manifest, manifest_sha, command_sha):
     images = check_images(api, manifest)
     mtls = check_mtls_files(manifest)
     originals = {role: api.inspect_container(NAMES[role]) for role in NAMES}
+    for role in APP_ROLES:
+        validate_original_mount_sources(originals[role])
     release_id = manifest["release_id"]
     intent_path = Path("/root/orch21-erp-" + release_id + "-install.intent.json")
     intent = {"schema": SCHEMA, "mode": "install", "release_id": release_id,
@@ -302,16 +357,19 @@ def install(api, manifest, manifest_sha, command_sha):
     for role in APP_ROLES:
         image = images[IMAGE_ROLE[role]]
         image_labels = api.inspect_image(manifest["images"][IMAGE_ROLE[role]]["tag"])["Config"].get("Labels")
-        payload = replacement_payload(originals[role], image["guest_image_id"], image_labels, role, mtls)
+        payload = replacement_payload(originals[role], image["guest_image_id"], image_labels, role, mtls, release_id)
         created = action(api, intent_path, intent, "create:" + role,
                          lambda p=payload, r=role: api.create_container_from_config(p, name=NAMES[r]))
         intent["new_ids"][role] = created["Id"]
         atomic_intent(intent_path, intent)
+        verify_staged_mounts(role, originals[role],
+                             api.inspect_container(created["Id"]), mtls,
+                             image["guest_image_id"], release_id)
     for role in START_ROLES:
         action(api, intent_path, intent, "start:" + role,
                lambda r=role: api.start(intent["new_ids"][r]))
     after = inventory(api)
-    verify_replacements(api, originals, images, after, mtls)
+    verify_replacements(api, originals, images, after, mtls, release_id)
     intent["phase"] = "confirmed"
     intent["result_sha256"] = digest(after)
     atomic_intent(intent_path, intent)
@@ -333,21 +391,17 @@ def optional_container(api, name):
         return None
 
 
-def verify_partial_candidate(role, current, old, images):
+def verify_partial_candidate(role, current, old, images, release_id):
     require(current["Image"] == images[IMAGE_ROLE[role]]["guest_image_id"],
             "Partial replacement image changed: " + role)
+    require(current["Config"].get("Labels", {}).get("org.abit.orch21.erp.release_id") == release_id,
+            "Partial replacement release custody changed: " + role)
     for field in ("Env", "Cmd", "Entrypoint", "User", "WorkingDir", "Volumes",
                   "ExposedPorts", "Healthcheck"):
         require(current["Config"].get(field) == old["Config"].get(field),
                 "Partial replacement runtime Config changed: " + role + ":" + field)
-    old_mounts = sorted((m["Type"], m.get("Name") or m.get("Source"), m["Destination"], m["RW"])
-                        for m in old["Mounts"])
-    new_mounts = sorted((m["Type"], m.get("Name") or m.get("Source"), m["Destination"], m["RW"])
-                        for m in current["Mounts"])
-    added = [("bind", source, target, False) for source, target in MTLS_FILES.values()]
-    require(new_mounts == sorted(old_mounts + (added if role in
-            ("backend", "agentic_governance_worker") else [])),
-            "Partial replacement mounts changed: " + role)
+    # A failed staged-mount check must not prevent explicit rollback. The new
+    # container is stopped and retained without deleting its volumes.
     require(NETWORK in current["NetworkSettings"]["Networks"],
             "Partial replacement network changed: " + role)
 
@@ -393,7 +447,7 @@ def rollback(api, manifest, manifest_sha, command_sha):
             recorded = installed.get("new_ids", {}).get(role)
             require(recorded is None or current["Id"] == recorded,
                     "Original replacement identity changed: " + role)
-            verify_partial_candidate(role, current, old, images)
+            verify_partial_candidate(role, current, old, images, release_id)
             require(optional_container(api, name + ".orch21-postrollback-" + release_id) is None,
                     "Postrollback retention name already exists: " + role)
         else:
@@ -401,7 +455,8 @@ def rollback(api, manifest, manifest_sha, command_sha):
                     "Original name occupied by unknown container: " + role)
         observed[role] = {"original_id": old_id, "original_name": old["Name"],
                           "current_id": current["Id"] if current else None,
-                          "current_running": current["State"]["Running"] if current else None}
+                          "current_running": current["State"]["Running"] if current else None,
+                          "current_mounts_sha256": digest(mount_identity(current)) if current else None}
     before_sha = digest(observed)
     intent_path = Path("/root/orch21-erp-" + release_id + "-rollback.intent.json")
     intent = {"schema": SCHEMA, "mode": "rollback", "release_id": release_id,
@@ -438,6 +493,72 @@ def rollback(api, manifest, manifest_sha, command_sha):
     atomic_intent(intent_path, intent)
     return receipt("rollback", manifest, manifest_sha, command_sha,
                    before_sha, after, images)
+
+
+
+def private_journal_file(manifest):
+    path = JOURNAL
+    parent = path.parent
+    require(parent.is_dir() and not parent.is_symlink(), "Private journal parent unavailable")
+    parent_stat = parent.stat()
+    require(stat.S_IMODE(parent_stat.st_mode) == 0o700 and
+            parent_stat.st_uid == manifest.get("journal_owner_uid"),
+            "Private journal parent custody changed")
+    require(path.is_file() and not path.is_symlink(), "Private journal file unavailable")
+    file_stat = path.stat()
+    require(stat.S_IMODE(file_stat.st_mode) == 0o600 and
+            file_stat.st_uid == parent_stat.st_uid,
+            "Private journal file custody changed")
+    return path
+
+
+def journal_read(manifest, manifest_sha, command_sha):
+    """Read a consistent committed snapshot while the channel writer may be active."""
+    path = private_journal_file(manifest)
+    initial_parent = path.parent.stat()
+    initial_file = path.stat()
+    db = sqlite3.connect("file:" + str(path) + "?mode=ro", uri=True, timeout=5)
+    try:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        schema_rows = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_master ORDER BY type,name").fetchall()
+        require(len(schema_rows) == 2 and schema_rows[0][0] == "index" and
+                schema_rows[0][1] == "sqlite_autoindex_guest_post_v2_1" and
+                schema_rows[0][2] == "guest_post_v2" and schema_rows[0][3] is None and
+                schema_rows[1][:3] == ("table", "guest_post_v2", "guest_post_v2"),
+                "Guest journal schema objects changed")
+        schema_sha = hashlib.sha256(schema_rows[1][3].encode()).hexdigest()
+        require(schema_sha == EXPECTED_JOURNAL_SCHEMA_SHA256,
+                "Guest journal SQL schema changed")
+        columns = [row[1] for row in db.execute("PRAGMA table_info(guest_post_v2)")]
+        require(columns == ["request_id", "target_id", "route_epoch", "owner_id",
+                            "fingerprint", "body_sha256", "phase", "status",
+                            "response_headers", "response_body"],
+                "Guest journal columns changed")
+        counts = {key: 0 for key in ("prepared", "sent", "confirmed", "uncertain")}
+        rows_hash = hashlib.sha256()
+        for row in db.execute("SELECT request_id,target_id,route_epoch,owner_id,fingerprint,"
+                              "body_sha256,phase,status,response_headers,hex(response_body) "
+                              "FROM guest_post_v2 ORDER BY request_id"):
+            require(row[6] in counts, "Guest journal phase changed")
+            counts[row[6]] += 1
+            rows_hash.update(canonical(row) + b"\n")
+        db.execute("COMMIT")
+    finally:
+        db.close()
+    private_journal_file(manifest)
+    final_parent = path.parent.stat()
+    final_file = path.stat()
+    require((initial_parent.st_dev, initial_parent.st_ino) ==
+            (final_parent.st_dev, final_parent.st_ino) and
+            (initial_file.st_dev, initial_file.st_ino) ==
+            (final_file.st_dev, final_file.st_ino),
+            "Guest journal inode changed during readback")
+    detail = {"path": str(path), "rows_sha256": rows_hash.hexdigest(),
+              "row_counts": counts, "private_verified": True,
+              "schema_sha256": schema_sha}
+    return receipt("journal-read", manifest, manifest_sha, command_sha,
+                   digest(manifest["containers"]), {}, {}, journal=detail)
 
 
 def snapshot_journal(manifest, manifest_sha, command_sha):
@@ -520,7 +641,7 @@ def snapshot_journal(manifest, manifest_sha, command_sha):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("preflight", "install", "rollback", "readback", "snapshot-journal"))
+    parser.add_argument("mode", choices=("preflight", "install", "rollback", "readback", "snapshot-journal", "journal-read"))
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--manifest-sha256", required=True)
     args = parser.parse_args()
@@ -528,6 +649,9 @@ def main():
     manifest, manifest_sha, command_sha = load_manifest(args)
     if args.mode == "snapshot-journal":
         snapshot_journal(manifest, manifest_sha, command_sha)
+        return
+    if args.mode == "journal-read":
+        print(json.dumps(journal_read(manifest, manifest_sha, command_sha), sort_keys=True))
         return
     api = api_client()
     if args.mode == "preflight":

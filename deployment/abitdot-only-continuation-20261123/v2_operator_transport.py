@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 
@@ -22,6 +23,18 @@ SSH_HOST = "orch21-laldin-erp-guest"
 SSH_KNOWN_HOSTS = Path("/srv/abit-dev-linux/abit-ai/deployment/agentic-orchestration-recovery-20261123/PROMPT_22_PRESERVATION_20261128T165901Z/ORCH21_LALDIN_GUEST_DISCOVERY_20261202/known_hosts")
 APPROVED_SSH_KNOWN_HOSTS_SHA256 = "0941f9e7cb2bf4cb4a93fef2a9acd23f23bede29dab21842cfb4d359b141d38b"
 APPROVED_SSH_CONFIG_SHA256 = "fc10802b61a46aca46083b870af43d84f98678dc3bfc4ee1e15bdca5a44e5cb9"
+GUEST_OPERATOR_PATH = "/root/erp_eight_service_operator.py"
+GUEST_OPERATOR_SCHEMA = "abit.orch21.erp-eight-service-operator.v1"
+GUEST_OPERATOR_MODES = frozenset(("preflight", "install", "readback", "rollback", "journal-read"))
+GUEST_JOURNAL_PATH = "/var/lib/abit-erp-agentic-channel-v2/post.sqlite"
+GUEST_JOURNAL_SCHEMA_SHA256 = "4aa320ef038837fe8c60fe1172d6a6a3fef845f9cbcf5209b0781cde4e569411"
+GUEST_IMAGE_ROLES = frozenset(("backend_worker", "scheduler", "frontend"))
+GUEST_CONTAINER_ROLES = frozenset((
+    "backend", "agentic_governance_worker", "scheduler", "frontend",
+    "db", "redis_cache", "redis_queue", "websocket",
+))
+_RELEASE_ID = re.compile(r"ABIT-ORCH-21-[A-Za-z0-9-]{8,80}\Z")
+_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class OperatorRouteDenied(RuntimeError):
@@ -50,6 +63,15 @@ def _sha(path: Path) -> str:
 def _canonical(value) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def _unique(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise OperatorRouteDenied("duplicate guest operator receipt field")
+        value[key] = item
+    return value
 
 
 class FixedV2OperatorCommandRoute:
@@ -128,3 +150,81 @@ class FixedV2OperatorCommandRoute:
                 or int(fields["MainPID"]) < 2):
             raise OperatorRouteDenied("legacy ERP channel is not proven active")
         return "active"
+
+
+    def guest_operator(self, mode: str, *, release_id: str,
+                       manifest_sha256: str, operator_sha256: str) -> dict:
+        """One fixed Laldin operator call; timeout or malformed receipt is unknown.
+
+        The guest source performs its own O_EXCL intent fencing for install and
+        rollback. This transport never retries a command after ambiguity.
+        """
+        if (type(mode) is not str or mode not in GUEST_OPERATOR_MODES
+                or type(release_id) is not str or _RELEASE_ID.fullmatch(release_id) is None
+                or type(manifest_sha256) is not str or _SHA256.fullmatch(manifest_sha256) is None
+                or type(operator_sha256) is not str or _SHA256.fullmatch(operator_sha256) is None):
+            raise OperatorRouteDenied("unreviewed guest operator command identity")
+        if (_sha(SSH_CONFIG) != self.ssh_config_sha256
+                or _sha(SSH_KNOWN_HOSTS) != APPROVED_SSH_KNOWN_HOSTS_SHA256):
+            raise OperatorRouteDenied("guest SSH route changed")
+        for path in (SSH_CONFIG, SSH_KNOWN_HOSTS):
+            info = path.lstat()
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise OperatorRouteDenied("guest SSH trust file custody changed")
+        guest_manifest = "/root/orch21-erp-" + release_id + ".json"
+        remote = (
+            "sudo -n python3 -B " + GUEST_OPERATOR_PATH + " " + mode
+            + " --manifest " + guest_manifest
+            + " --manifest-sha256 " + manifest_sha256
+        )
+        argv = ["/usr/bin/ssh", "-F", str(SSH_CONFIG), "-T",
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                "-o", "StrictHostKeyChecking=yes", SSH_HOST, remote]
+        result = subprocess.run(argv, input=b"", capture_output=True,
+                                timeout=900 if mode in ("install", "rollback") else 90,
+                                check=False)
+        if result.returncode != 0 or result.stderr or len(result.stdout) > 262144:
+            raise OperatorRouteDenied("guest operator outcome is unknown")
+        try:
+            receipt = json.loads(result.stdout, object_pairs_hook=_unique)
+        except (UnicodeDecodeError, ValueError, TypeError) as error:
+            raise OperatorRouteDenied("guest operator receipt is invalid") from error
+        expected = {"schema", "mode", "release_id", "manifest_sha256",
+                    "command_sha256", "preimage_sha256", "result_sha256",
+                    "original_request_replayed", "image_roles",
+                    "container_roles", "journal"}
+        if (type(receipt) is not dict or set(receipt) != expected
+                or receipt["schema"] != GUEST_OPERATOR_SCHEMA
+                or receipt["mode"] != mode
+                or receipt["release_id"] != release_id
+                or receipt["manifest_sha256"] != manifest_sha256
+                or receipt["command_sha256"] != operator_sha256
+                or receipt["original_request_replayed"] is not False
+                or type(receipt["preimage_sha256"]) is not str
+                or _SHA256.fullmatch(receipt["preimage_sha256"]) is None
+                or type(receipt["result_sha256"]) is not str
+                or _SHA256.fullmatch(receipt["result_sha256"]) is None
+                or type(receipt["image_roles"]) is not dict
+                or type(receipt["container_roles"]) is not dict):
+            raise OperatorRouteDenied("guest operator receipt identity differs")
+        if mode == "journal-read":
+            detail = receipt["journal"]
+            counts = detail.get("row_counts") if type(detail) is dict else None
+            if (receipt["image_roles"] != {} or receipt["container_roles"] != {}
+                    or type(detail) is not dict
+                    or set(detail) != {"path", "rows_sha256", "row_counts",
+                                       "private_verified", "schema_sha256"}
+                    or detail["path"] != GUEST_JOURNAL_PATH
+                    or detail["schema_sha256"] != GUEST_JOURNAL_SCHEMA_SHA256
+                    or type(detail["rows_sha256"]) is not str
+                    or _SHA256.fullmatch(detail["rows_sha256"]) is None
+                    or detail["private_verified"] is not True
+                    or type(counts) is not dict
+                    or set(counts) != {"prepared", "sent", "confirmed", "uncertain"}
+                    or any(type(value) is not int or value < 0 for value in counts.values())):
+                raise OperatorRouteDenied("guest operator journal readback differs")
+        elif (set(receipt["image_roles"]) != GUEST_IMAGE_ROLES
+              or set(receipt["container_roles"]) != GUEST_CONTAINER_ROLES
+              or receipt["journal"] != {}):
+            raise OperatorRouteDenied("guest operator receipt identity differs")
+        return receipt

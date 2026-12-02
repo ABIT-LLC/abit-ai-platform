@@ -342,6 +342,8 @@ def v2_manifest():
             "post_journal_path": "/var/lib/abit-erp-agentic-channel-v2/post.sqlite",
             "operator_path": "/root/erp_eight_service_operator.py",
             "operator_sha256": source_hashes["erp_eight_operator"],
+            "operator_manifest_path": "/root/orch21-erp-" + value["release_id"] + ".json",
+            "operator_manifest_sha256": hashlib.sha256(b"fixed guest operator manifest").hexdigest(),
             "service_uid": 1001, "service_gid": 1001,
             "journal_state_dir": "/var/lib/abit-erp-agentic-channel-v2",
             "post_journal_backup_sha256": hashlib.sha256(
@@ -623,11 +625,13 @@ class ReleaseControllerTests(unittest.TestCase):
                 "operator_installed_sha256": guest["operator_sha256"],
                 "operator_file_uid": 0,
                 "operator_file_mode": 0o600,
+                "operator_manifest_readback_sha256": guest["operator_manifest_sha256"],
+                "operator_manifest_file_uid": 0,
+                "operator_manifest_file_mode": 0o600,
                 "journal_state_dir_owner_uid": guest["service_uid"],
                 "journal_state_dir_owner_gid": guest["service_gid"],
                 "journal_state_dir_mode": 0o700,
-                "post_journal_schema_sha256": hashlib.sha256(
-                    b"guest_post_v2-schema").hexdigest(),
+                "post_journal_schema_sha256": release.V2_GUEST_JOURNAL_SCHEMA_SHA256,
                 "post_journal_backup_readback_sha256":
                     guest["post_journal_backup_sha256"],
                 "post_journal_prepared_count": 0,
@@ -730,6 +734,8 @@ class ReleaseControllerTests(unittest.TestCase):
                 operator_sha256="0" * 64)),
             ("guest operator path", lambda m: m["owner_route_v2"]["guest"].update(
                 operator_path="/tmp/erp_eight_service_operator.py")),
+            ("guest operator manifest", lambda m: m["owner_route_v2"]["guest"].update(
+                operator_manifest_path="/tmp/unreviewed.json")),
             ("old unit", lambda m: m["owner_route_v2"]["guest"].update(
                 service=m["erp_channel_client"]["remote_unit"])),
             ("proxy", lambda m: m["owner_route_v2"]["guest"].update(proxy_http_denied=False)),
@@ -1233,6 +1239,8 @@ class ReleaseControllerTests(unittest.TestCase):
              "operator_installed_sha256", "0" * 64),
             ("guest operator owner", "erp_channel_client", "owner_route_v2_readback",
              "operator_file_uid", 1000),
+            ("guest operator manifest", "erp_channel_client", "owner_route_v2_readback",
+             "operator_manifest_readback_sha256", "0" * 64),
             ("guest journal private", "erp_channel_client", "owner_route_v2_readback",
              "post_journal_private_verified", False),
             ("guest journal uncertain", "erp_channel_client", "owner_route_v2_readback",
@@ -1690,9 +1698,28 @@ class ReleaseControllerTests(unittest.TestCase):
         helper_sha = hashlib.sha256(helper.read_bytes()).hexdigest()
         ssh_sha = hashlib.sha256(ssh_config.read_bytes()).hexdigest()
         calls = []
+        release_id = "ABIT-ORCH-21-fixture-12345678"
+        manifest_sha = "c" * 64
+        operator_sha = "d" * 64
+        guest_receipt = {
+            "schema": "abit.orch21.erp-eight-service-operator.v1",
+            "mode": "preflight", "release_id": release_id,
+            "manifest_sha256": manifest_sha, "command_sha256": operator_sha,
+            "preimage_sha256": "e" * 64, "result_sha256": "f" * 64,
+            "original_request_replayed": False,
+            "image_roles": {role: {} for role in
+                            ("backend_worker", "scheduler", "frontend")},
+            "container_roles": {role: {} for role in (
+                "backend", "agentic_governance_worker", "scheduler", "frontend",
+                "db", "redis_cache", "redis_queue", "websocket")},
+            "journal": {},
+        }
         def run(argv, **kwargs):
             calls.append((argv, kwargs))
             if argv[0] == "/usr/bin/ssh":
+                if transport.GUEST_OPERATOR_PATH in argv[-1]:
+                    return types.SimpleNamespace(returncode=0, stderr=b"",
+                        stdout=json.dumps(guest_receipt).encode())
                 return types.SimpleNamespace(returncode=0, stderr=b"",
                     stdout=b"MainPID=3719241\nActiveState=active\n")
             return types.SimpleNamespace(returncode=0, stderr=b"",
@@ -1709,6 +1736,44 @@ class ReleaseControllerTests(unittest.TestCase):
                 core_helper_sha256=helper_sha, ssh_config_sha256=ssh_sha)
             self.assertEqual(fixed.read_owner_route()["state"], "held")
             self.assertEqual(fixed.guest_legacy_channel_status(), "active")
+            self.assertEqual(fixed.guest_operator(
+                "preflight", release_id=release_id,
+                manifest_sha256=manifest_sha,
+                operator_sha256=operator_sha), guest_receipt)
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "identity"):
+                fixed.guest_operator("install;touch /tmp/x", release_id=release_id,
+                                     manifest_sha256=manifest_sha,
+                                     operator_sha256=operator_sha)
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "identity"):
+                fixed.guest_operator("preflight", release_id=release_id + ";id",
+                                     manifest_sha256=manifest_sha,
+                                     operator_sha256=operator_sha)
+            guest_receipt["original_request_replayed"] = True
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "receipt identity"):
+                fixed.guest_operator("preflight", release_id=release_id,
+                                     manifest_sha256=manifest_sha,
+                                     operator_sha256=operator_sha)
+            guest_receipt["original_request_replayed"] = False
+            guest_receipt["mode"] = "journal-read"
+            guest_receipt["image_roles"] = {}
+            guest_receipt["container_roles"] = {}
+            guest_receipt["journal"] = {
+                "path": transport.GUEST_JOURNAL_PATH,
+                "rows_sha256": "a" * 64,
+                "row_counts": {"prepared": 0, "sent": 0,
+                               "confirmed": 0, "uncertain": 0},
+                "private_verified": True,
+                "schema_sha256": transport.GUEST_JOURNAL_SCHEMA_SHA256,
+            }
+            self.assertEqual(fixed.guest_operator(
+                "journal-read", release_id=release_id,
+                manifest_sha256=manifest_sha,
+                operator_sha256=operator_sha)["journal"], guest_receipt["journal"])
+            guest_receipt["journal"]["schema_sha256"] = "0" * 64
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "journal readback"):
+                fixed.guest_operator("journal-read", release_id=release_id,
+                                     manifest_sha256=manifest_sha,
+                                     operator_sha256=operator_sha)
         self.assertEqual(calls[0][0][:5],
                          ["/usr/bin/sudo", "-n", "-u", "mcpdev", "/usr/bin/env"])
         self.assertEqual(calls[0][0][-2:], [str(helper), "route-read"])
@@ -1716,6 +1781,17 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(calls[1][0][-2], transport.SSH_HOST)
         self.assertNotIn("/bin/sh", calls[0][0])
         self.assertNotIn("/bin/sh", calls[1][0])
+        self.assertEqual(calls[2][0][-2], transport.SSH_HOST)
+        self.assertEqual(calls[2][0][-1],
+            "sudo -n python3 -B /root/erp_eight_service_operator.py preflight "
+            "--manifest /root/orch21-erp-" + release_id + ".json "
+            "--manifest-sha256 " + manifest_sha)
+        self.assertEqual(calls[2][1]["timeout"], 90)
+        self.assertEqual(calls[4][0][-1],
+            "sudo -n python3 -B /root/erp_eight_service_operator.py journal-read "
+            "--manifest /root/orch21-erp-" + release_id + ".json "
+            "--manifest-sha256 " + manifest_sha)
+        self.assertEqual(len(calls), 6)
 
     def test_v2_never_enters_legacy_stop_start_controller(self):
         value, source, _, _, _, _ = self.files()

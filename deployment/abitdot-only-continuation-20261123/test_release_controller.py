@@ -82,6 +82,8 @@ def manifest(commit="a" * 40):
         "native_governance_pr22_head": "4" * 40,
         "native_erp_source": {
             "repository": "ABIT-LLC/AI_ERPNEXT", "repository_id": 1480614709,
+            "merged_main": {"commit": release.CANONICAL_ERP_MERGED_MAIN_COMMIT,
+                            "tree": release.CANONICAL_ERP_MERGED_MAIN_TREE},
             "pull_requests": {
                 "pm_autonomous_pickup": {
                     "number": 17, "head_ref": "fix/pm-autonomous-pickup-20261117",
@@ -95,7 +97,10 @@ def manifest(commit="a" * 40):
         },
         "native_erp_deployment": {
             "repository": "ABIT-LLC/AI_ERPNEXT", "repository_id": 1480614709,
-            "app_commit": "4" * 40,
+            "app_commit": "4" * 40, "app_tree": "5" * 40,
+            "merged_main_commit": release.CANONICAL_ERP_MERGED_MAIN_COMMIT,
+            "merged_main_tree": release.CANONICAL_ERP_MERGED_MAIN_TREE,
+            "merged_main_ancestor": True,
             "source_readback_sha256": "8" * 64,
             "artifact_sha256": "9" * 64,
             "ancestry_readback_sha256": "a" * 64,
@@ -135,6 +140,16 @@ def manifest(commit="a" * 40):
 
 
 
+def v2_primary_identity():
+    legacy = SOURCE.parents[2] / release.V2_SOURCE_PATHS["core_legacy_launcher"]
+    return {
+        "pid": 4312, "start_ticks": 987654321,
+        "cmdline_sha256": hashlib.sha256(b"primary-cmdline").hexdigest(),
+        "launcher_sha256": hashlib.sha256(legacy.read_bytes()).hexdigest(),
+        "ledger_dev": 177, "ledger_ino": 1842,
+    }
+
+
 def v2_source_bytes(label):
     if label in {"erp_client", "erp_launcher", "erp_stop"}:
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
@@ -157,19 +172,17 @@ def v2_source_bytes(label):
         return staged.encode()
     if label == "core_erp_runtime":
         return b"from pathlib import Path\nV2_CONTROL_FILE = Path('/srv/abit/config/channel-control-v2')\n"
-    real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
-    if real.is_file():
-        return real.read_bytes()
     sha = lambda name: hashlib.sha256(name.encode()).hexdigest()
     if label == "core_app":
-        return b"""from pathlib import Path
+        return (f"""from pathlib import Path
 APPROVED_LEDGER_PATH = Path('/srv/abit/data/agentic-governance.sqlite')
 APPROVED_WEBUI_DATABASE_URL = 'sqlite:////srv/abit/data/webui.db'
 APPROVED_CONTROL_TOKEN_FILE = Path('/srv/abit/config/control-token-v2')
 APPROVED_ERP_CONFIG_FILE = Path('/srv/abit/config/erp-v2.json')
 APPROVED_OWNER_UID = 1000
+APPROVED_OLD_PRIMARY_IDENTITY = {v2_primary_identity()!r}
 EVENT_PATH = '/events/v2'
-"""
+""").encode()
     if label == "core_gateway":
         return (f"""from pathlib import Path
 V2_TARGET_ID = 'target-fixture'
@@ -194,6 +207,19 @@ PUBLIC_KEY_SHA256 = '{sha("primary_public_pin_sha256")}'
 RECEIPT_READ_TOKEN_FILE = Path('/srv/abit/config/receipt-token')
 RECEIPT_READ_TOKEN_SHA256 = '{sha("receipt_read_token_sha256")}'
 """).encode()
+    if label == "core_relay_scope":
+        return b"""import os
+async def require_relay_scope(row, packet, owner_id):
+    version = configured_protocol()
+    if os.getenv('ABIT_CORE_STARTUP_PROFILE') == 'owner_route_only' and version != 2:
+        raise _unavailable()
+    relay_account_for_owner()
+    _credentials()
+    checked_pair()
+"""
+    real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
+    if real.is_file():
+        return real.read_bytes()
     return ("v2 source " + label + "\n").encode()
 
 
@@ -247,6 +273,7 @@ def v2_manifest():
             "event_secret_path": "/srv/abit/config/erp-event-v2-key",
             "event_secret_sha256": hashlib.sha256(b"event_secret_sha256").hexdigest(),
             "old_ledger_path": "/srv/abit/old-data/agentic-governance.sqlite",
+            "old_primary_identity": v2_primary_identity(),
             "erp_config_path": "/srv/abit/config/erp-v2.json",
             "signing_key_path": "/srv/abit/config/owner-signing-key",
             "edge_key_path": "/srv/abit/config/edge-secret",
@@ -399,7 +426,10 @@ class ReleaseControllerTests(unittest.TestCase):
                     plan["source_sha256"]["core_legacy_unit"],
                 "old_primary_open_ledger_path": core["old_ledger_path"],
                 "old_primary_ledger_dev_inode_sha256": hashlib.sha256(
-                    b"primary-dev-inode").hexdigest(),
+                    release.canonical_json({"dev": core["old_primary_identity"]["ledger_dev"],
+                                            "ino": core["old_primary_identity"]["ledger_ino"]})).hexdigest(),
+                "old_primary_ledger_dev": core["old_primary_identity"]["ledger_dev"],
+                "old_primary_ledger_ino": core["old_primary_identity"]["ledger_ino"],
                 "old_primary_service_pid_verified": True,
                 "old_primary_pid_stable_during_readback": True,
                 "old_primary_open_fd_verified": True,
@@ -411,6 +441,11 @@ class ReleaseControllerTests(unittest.TestCase):
                 "proxy_http_denial_verified": True,
                 "proxy_wss_upgrade_verified": True,
                 "proxy_test_readback_sha256": hashlib.sha256(b"proxy-test").hexdigest(),
+                "event_http_mtls_verified": True,
+                "event_http_hmac_rejection_verified": True,
+                "event_http_exact_post_verified": True,
+                "event_http_proxy_readback_sha256": hashlib.sha256(
+                    b"exact-event-post-mtls-hmac").hexdigest(),
                 "owner_id": core["owner_id"], "target_id": core["target_id"],
                 "route_epoch": core["route_epoch"],
                 "binding_test_sha256": hashlib.sha256(b"binding-test").hexdigest(),
@@ -469,6 +504,10 @@ class ReleaseControllerTests(unittest.TestCase):
                 event_project_id="unscoped")),
             ("old ledger", lambda m: m["owner_route_v2"]["core"].update(
                 old_ledger_path=m["owner_route_v2"]["core"]["ledger_path"])),
+            ("old primary identity", lambda m: m["owner_route_v2"]["core"][
+                "old_primary_identity"].update(pid=True)),
+            ("old launcher pin", lambda m: m["owner_route_v2"]["core"][
+                "old_primary_identity"].update(launcher_sha256="0" * 64)),
             ("event key overlap", lambda m: m["owner_route_v2"]["core"].update(
                 event_secret_path=m["owner_route_v2"]["core"]["signing_key_path"])),
             ("listener", lambda m: m["owner_route_v2"]["core"].update(listen_host="0.0.0.0")),
@@ -686,6 +725,10 @@ class ReleaseControllerTests(unittest.TestCase):
             self.assertNotIn("ExecStop=", text)
         proxy = path("proxy").read_text()
         self.assertIn("location = " + V2_PATH, proxy)
+        self.assertIn("location = /api/v1/agentic/events/v2 {", proxy)
+        self.assertIn('if ($request_method != "POST") { return 405; }', proxy)
+        self.assertIn('if ($ssl_client_verify != "SUCCESS") { return 403; }', proxy)
+        self.assertIn("location ^~ /api/v1/agentic/events/v2/ {", proxy)
         self.assertIn('if ($http_upgrade != "websocket") { return 403; }', proxy)
         self.assertIn("return 503;", proxy)
         self.assertNotIn("proxy_pass", proxy)
@@ -726,6 +769,40 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseBlocked, "source pin differs: core_app.APPROVED_OWNER_UID"):
             release.verify_v2_release_sources(alternate, source)
         pin_path.write_bytes(original)
+        altered = original.replace(b"'pid': 4312", b"'pid': 4313", 1)
+        self.assertNotEqual(altered, original)
+        pin_path.write_bytes(altered)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["core_app"] = hashlib.sha256(altered).hexdigest()
+        with self.assertRaisesRegex(
+                release.ReleaseBlocked, "source pin differs: core_app.APPROVED_OLD_PRIMARY_IDENTITY"):
+            release.verify_v2_release_sources(alternate, source)
+        pin_path.write_bytes(original)
+        relay_scope = repo / release.V2_SOURCE_PATHS["core_relay_scope"]
+        relay_original = relay_scope.read_bytes()
+        altered = relay_original.replace(b"version != 2", b"version != 1", 1)
+        self.assertNotEqual(altered, relay_original)
+        relay_scope.write_bytes(altered)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["core_relay_scope"] = (
+            hashlib.sha256(altered).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked, "Relay scope lacks early protocol 2"):
+            release.verify_v2_release_sources(alternate, source)
+        relay_scope.write_bytes(relay_original)
+        proxy_path = repo / release.V2_SOURCE_PATHS["proxy"]
+        proxy_original = proxy_path.read_bytes()
+        altered = proxy_original.replace(
+            b'if ($ssl_client_verify != "SUCCESS") { return 403; }',
+            b'if ($ssl_client_verify != "SUCCESS") { return 200; }', 1)
+        self.assertNotEqual(altered, proxy_original)
+        proxy_path.write_bytes(altered)
+        alternate = copy.deepcopy(value)
+        altered_sha = hashlib.sha256(altered).hexdigest()
+        alternate["owner_route_v2"]["source_sha256"]["proxy"] = altered_sha
+        alternate["owner_route_v2"]["guest"]["proxy_sha256"] = altered_sha
+        with self.assertRaisesRegex(release.ReleaseBlocked, "HTTP event proxy lacks held"):
+            release.verify_v2_release_sources(alternate, source)
+        proxy_path.write_bytes(proxy_original)
         v2_client = repo / release.V2_SOURCE_PATHS["erp_client"]
         v2_original = v2_client.read_bytes()
         changed_rpc = v2_original.replace(
@@ -815,6 +892,10 @@ class ReleaseControllerTests(unittest.TestCase):
              "old_primary_launcher_sha256", "0" * 64),
             ("primary cmdline SHA", "operator_recovery", "owner_route_v2_readback",
              "old_primary_cmdline_sha256", "bad"),
+            ("primary ledger dev drift", "operator_recovery", "owner_route_v2_readback",
+             "old_primary_ledger_dev", 178),
+            ("primary ledger inode drift", "operator_recovery", "owner_route_v2_readback",
+             "old_primary_ledger_ino", 1843),
             ("primary PID drift", "operator_recovery", "owner_route_v2_readback",
              "old_primary_pid_stable_during_readback", False),
             ("primary open ledger", "operator_recovery", "owner_route_v2_readback",
@@ -833,6 +914,12 @@ class ReleaseControllerTests(unittest.TestCase):
              "proxy_http_denial_verified", False),
             ("wss upgrade", "erp_channel_client", "owner_route_v2_readback",
              "proxy_wss_upgrade_verified", False),
+            ("event mTLS", "erp_channel_client", "owner_route_v2_readback",
+             "event_http_mtls_verified", False),
+            ("event HMAC rejection", "erp_channel_client", "owner_route_v2_readback",
+             "event_http_hmac_rejection_verified", False),
+            ("exact event POST", "erp_channel_client", "owner_route_v2_readback",
+             "event_http_exact_post_verified", False),
             ("proxy test digest", "erp_channel_client", "owner_route_v2_readback",
              "proxy_test_readback_sha256", "0" * 64),
             ("binding owner", "erp_channel_client", "owner_route_v2_readback",
@@ -1082,6 +1169,8 @@ class ReleaseControllerTests(unittest.TestCase):
             None, {}, {**source, "repository": "ABiT-Consulting/AI_ERPNEXT"},
             {**source, "repository_id": 1288563299},
             {**source, "repository_id": True},
+            {**source, "merged_main": {"commit": "0" * 40,
+                                       "tree": release.CANONICAL_ERP_MERGED_MAIN_TREE}},
             {**source, "pull_requests": {
                 **source["pull_requests"],
                 "pm_autonomous_pickup": {
@@ -1118,6 +1207,10 @@ class ReleaseControllerTests(unittest.TestCase):
             {**deployment, "repository_id": 1288563299},
             {**deployment, "repository_id": True},
             {**deployment, "app_commit": "bad"},
+            {**deployment, "app_tree": "bad"},
+            {**deployment, "merged_main_commit": "0" * 40},
+            {**deployment, "merged_main_tree": "0" * 40},
+            {**deployment, "merged_main_ancestor": False},
             {**deployment, "source_readback_sha256": "bad"},
             {**deployment, "artifact_sha256": None},
             {**deployment, "ancestry_readback_sha256": "bad"},

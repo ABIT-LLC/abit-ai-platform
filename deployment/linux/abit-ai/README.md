@@ -121,8 +121,9 @@ The Core `run-owner-route-v2.py` launcher selects only
 `open_webui.owner_route_only` on loopback 127.0.0.1:8891. Its backend source
 pins for the authoritative ledger, WebUI database, UID, control/config files,
 signing key, edge key, receipt token, target and public trust remain unset.
-The separate worker launcher exits without claiming work; its reviewed worker
-module and owner/epoch transaction contract are still absent. No unit depends
+The separate worker launcher exits without claiming work. Core now has a
+held private-claim boundary, but no reviewed event loop, native action, or
+production worker activation exists. No unit depends
 on, stops, or restarts the old primary.
 
 The guest `erp_channel_client_v2.py` is a separate native HTTP allowlist
@@ -137,8 +138,14 @@ belongs in Git. The v2 unit proposes a separate service identity and path,
 which require an actual guest-host readback before approval. The direct stop
 script has no stop authority; only the signed operator route may stop v2.
 
-`owner-route-v2-proxy.conf` denies non-WebSocket HTTP and holds WebSocket
-upgrades with 503 until a verified upstream and proxy test are source-pinned.
+`owner-route-v2-proxy.conf` contains exact `POST /api/v1/agentic/events/v2`
+and WSS locations. The event POST requires verified client TLS identity at
+the proxy, then Core checks the unmodified body and
+`X-ABIT-Timestamp`, `X-ABIT-Event-ID`, `X-ABIT-Signature` HMAC.
+The TLS CA/client certificate pins are unset and both locations return 503;
+there is no active upstream, public mount, redirect, or fallback. A signed
+HTTP probe must prove mTLS, invalid-HMAC rejection, and exact POST routing
+before any first ERP event.
 `owner-route-v2-erp-rollback.json` names only the new v2 services and the
 three ERP application image roles. It preserves the four data/ancillary
 containers, old Core and old ERP channel, and requires original-outcome
@@ -149,7 +156,9 @@ guest module/config/token, three image roles, eight container identities,
 same owner/target/epoch, and signed independent readbacks. The Core-side v2 WSS control-token file is separately source-pinned in
 `agentic_erp_runtime.py`. Its signed byte-hash readback must equal the
 guest-local control-token digest. The primary Core receipt-read token path
-and digest are separate source pins. The ERP event source holds one new
+and digest are separate source pins. The Relay scope source must reject
+protocol 1 in the route-only profile before credentials or network use.
+The ERP event source holds one new
 `PROJ-*` ID, matching owner and target, an independent event-secret path
 and digest, and the actual old primary ledger path.
 
@@ -162,7 +171,9 @@ was installed. The new Core ledger/roster must be private and the Project
 must be absent from the old primary roster, inbox and invocation tables.
 The old ledger path must be proved from the running `abit-ai.service`
 MainPID, start ticks, source-matching launcher/unit, command digest,
-DATA_DIR and open ledger file identity. A changed PID or ledger identity
+DATA_DIR and open ledger file identity. The six-field signed readback must
+equal the literal `APPROVED_OLD_PRIMARY_IDENTITY` in Core source, including
+ledger device/inode and launcher digest. A changed PID or ledger identity
 holds activation. The dedicated worker must recheck old-Project
 invisibility before each side effect.
 
@@ -174,12 +185,17 @@ second mutation. A first event must atomically create the immutable ERP
 `outbox_project_route`, `outbox_route` and outbox, then the canary
 receipt must bind those digests, the exact earlier route-install readback,
 same owner/target/epoch/session, original packet/handoff/result/receipt,
-one ERP result and zero duplicates. Rollback must hold the new route,
+one ERP result and zero duplicates. Durable native request replay
+suppression across WSS reconnect remains a held Core/guest worker gate.
+Rollback must hold the new route,
 reconcile unknown operations, stop only v2 units, restore the three
 application images from exact artifacts, and preserve old Core/v1 channel,
 data containers and historical records.
 
-The existing
+The release provenance pins the merged `ABIT-LLC/AI_ERPNEXT` main commit
+`24ffa4daa5fa19dceb2337805524408cf39b85ef` and tree
+`56edbb7626baaa6c67cf41e979e00708da08ed4f`, plus the exact deployed
+app commit/tree and signed build ancestry. The existing
 stop/start `apply_release` and acceptance path reject protocol 2. A separate
 approved operator adapter, completed worker and proxy, reviewed production
 pins, signed backup/QA/approval receipts, and an exact deployed canary are

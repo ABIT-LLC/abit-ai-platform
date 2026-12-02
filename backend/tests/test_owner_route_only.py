@@ -71,11 +71,10 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
             data = Path(tmp) / 'data'
             data.mkdir(mode=0o700)
             ledger = data / 'agentic-governance.sqlite'
-            with sqlite3.connect(ledger) as db:
-                for name in ('governance_invocation', 'governance_gateway_session',
-                             'governance_gateway_session_route', 'owner_route'):
-                    db.execute(f'CREATE TABLE {name}(id TEXT)')
-                db.commit()
+            from open_webui.utils import agentic_gateway_sessions as gateway
+            # Install the reviewed schema in a disposable authoritative ledger.
+            with gateway.connect(ledger):
+                pass
             ledger.chmod(0o600)
             token = Path(tmp) / 'control-token-v2'
             token.write_text('x' * 48)
@@ -117,6 +116,25 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
                 ledger.chmod(0o600)
                 (data / 'ollama.db').touch()
                 with self.assertRaisesRegex(RuntimeError, 'legacy database rename'):
+                    route.require_route_only_startup(values)
+                (data / 'ollama.db').unlink()
+                with sqlite3.connect(ledger) as db:
+                    original = db.execute(
+                        "SELECT sql FROM sqlite_master WHERE name='owner_route_invocation_no_legacy_claim'"
+                    ).fetchone()[0]
+                    db.execute('DROP TRIGGER owner_route_invocation_no_legacy_claim')
+                    db.execute('CREATE TRIGGER owner_route_invocation_no_legacy_claim '
+                               'BEFORE UPDATE ON governance_invocation BEGIN SELECT 1; END')
+                # Its name is still present, but the old-primary fence is gone.
+                with self.assertRaisesRegex(RuntimeError, 'installed fence differs'):
+                    route.require_route_only_startup(values)
+                with sqlite3.connect(ledger) as db:
+                    db.execute('DROP TRIGGER owner_route_invocation_no_legacy_claim')
+                    db.execute(original)
+                self.assertEqual(route.require_route_only_startup(values), ledger)
+                with sqlite3.connect(ledger) as db:
+                    db.execute('ALTER TABLE owner_route ADD COLUMN bypass TEXT')
+                with self.assertRaisesRegex(RuntimeError, 'installed fence differs'):
                     route.require_route_only_startup(values)
 
     async def test_only_local_v2_http_and_dedicated_websocket_pass(self):
@@ -173,6 +191,23 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
             'type': 'lifespan.startup.failed',
             'message': 'Approved owner route startup unavailable',
         }])
+        self.assertIsNone(app.inner)
+
+    async def test_startup_rechecks_fence_after_router_construction(self):
+        app = route.OwnerRouteOnlyApp()
+        sent = []
+        async def receive():
+            return {'type': 'lifespan.startup'}
+        async def send(value):
+            sent.append(value)
+        with patch.object(route, 'require_route_only_startup',
+                          side_effect=[Path('/tmp/fixture-ledger'),
+                                       RuntimeError('installed fence differs')]) as guard, \
+             patch.object(app, '_build_inner', return_value=object()):
+            await app({'type': 'lifespan'}, receive, send)
+        self.assertEqual(guard.call_count, 2)
+        self.assertEqual(sent, [{'type': 'lifespan.startup.failed',
+                                 'message': 'Approved owner route startup unavailable'}])
         self.assertIsNone(app.inner)
 
     async def test_unstarted_app_denies_every_http_and_websocket(self):

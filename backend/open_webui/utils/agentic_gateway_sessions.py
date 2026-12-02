@@ -54,6 +54,8 @@ def connect(db_path=None):
             sequence INTEGER PRIMARY KEY AUTOINCREMENT,session_id TEXT NOT NULL,
             kind TEXT NOT NULL,body_json TEXT NOT NULL,created_at INTEGER NOT NULL);
         ''')
+        from open_webui.utils.agentic_owner_route_protocol import ensure_route_schema
+        ensure_route_schema(db)
         yield db
 
 
@@ -78,6 +80,9 @@ def large_reference_transport(row, packet):
 GATEWAY_WIRE_MAX_BYTES = 300_000
 ADMISSION_RECEIPT_DOMAIN = b'agov-admission-receipt-v1\n'
 ACTION_RESPONSE_DOMAIN = b'agov-action-response-v1\n'
+ADMISSION_RECEIPT_DOMAIN_V2 = b'agov-admission-receipt-v2\n'
+ACTION_RESPONSE_DOMAIN_V2 = b'agov-action-response-v2\n'
+SESSION_DOMAIN_V2 = 'agov-session-v2\n'
 
 
 def _gateway_response_bytes(result, *, call_id):
@@ -385,15 +390,17 @@ def edge_secret():
         raise CapabilityUnavailable('Gateway transport credential is unavailable') from None
 
 
-def admission_receipt_mac(unsigned_receipt):
+def admission_receipt_mac(unsigned_receipt, *, secret=None):
     """Sign exact Core admission fields without exposing the transport key to Relay."""
     return hmac.new(
-        edge_secret().encode(), ADMISSION_RECEIPT_DOMAIN + canonical(unsigned_receipt).encode(),
+        (edge_secret() if secret is None else secret).encode(),
+        (ADMISSION_RECEIPT_DOMAIN if secret is None else ADMISSION_RECEIPT_DOMAIN_V2)
+        + canonical(unsigned_receipt).encode(),
         hashlib.sha256,
     ).hexdigest()
 
 
-def signed_action_response(body, stamp, result):
+def signed_action_response(body, stamp, result, *, secret=None):
     """Return one bounded wire body and a MAC bound to its original edge request."""
     if (
         not isinstance(stamp, str) or not re.fullmatch(r'[0-9]{10}', stamp)
@@ -408,20 +415,25 @@ def signed_action_response(body, stamp, result):
     if len(wire) > GATEWAY_WIRE_MAX_BYTES:
         raise ValueError('Gateway action receipt exceeds its bounded response limit')
     material = (
-        ACTION_RESPONSE_DOMAIN + stamp.encode('ascii') + b'\n'
+        (ACTION_RESPONSE_DOMAIN if secret is None else ACTION_RESPONSE_DOMAIN_V2)
+        + stamp.encode('ascii') + b'\n'
         + canonical(body).encode('utf-8') + b'\n' + wire
     )
-    signature = hmac.new(edge_secret().encode(), material, hashlib.sha256).hexdigest()
+    signature = hmac.new((edge_secret() if secret is None else secret).encode(), material, hashlib.sha256).hexdigest()
     return wire, signature
 
 
-def session_id(scope):
+def session_id(scope, *, secret=None):
     # A narrow, opaque job capability, not a public digest or ERP credential.
     # Only the admitted owner connection can bind/use it, and only while this
     # original invocation retains current native authority and its lease.
+    key = edge_secret() if secret is None else secret
+    if not isinstance(key, str) or len(key) < 32:
+        raise CapabilityUnavailable('Target-specific gateway session key is unavailable')
+    domain = 'agov-session\n' if secret is None else SESSION_DOMAIN_V2
     return (
         'agws_'
-        + hmac.new(edge_secret().encode(), ('agov-session\n' + canonical(scope)).encode(), hashlib.sha256).hexdigest()[
+        + hmac.new(key.encode(), (domain + canonical(scope)).encode(), hashlib.sha256).hexdigest()[
             :48
         ]
     )
@@ -560,7 +572,8 @@ async def _authority(scope, *, bridge, project_gate, config, db_path=None, admit
     return row, original
 
 
-async def proof(scope, *, bridge, project_gate, config, registry, db_path=None):
+async def proof(scope, *, bridge, project_gate, config, registry, db_path=None,
+                session_secret=None):
     """Read-only capability negotiation. It does not admit a session or run."""
     await _authority(scope, bridge=bridge, project_gate=project_gate, config=config, db_path=db_path)
     if not registry or any(not isinstance(x, Operation) for x in registry.values()):
@@ -579,7 +592,7 @@ async def proof(scope, *, bridge, project_gate, config, registry, db_path=None):
         'enforcement_mode': MODE,
         'enforcement_boundary': BOUNDARY,
         'excluded_surfaces': EXCLUDED.copy(),
-        'gateway_session_id': session_id(scope),
+        'gateway_session_id': session_id(scope) if session_secret is None else session_id(scope, secret=session_secret),
         'enforced_tool_scopes': scope['tool_scopes'],
         'external_write_allowlist': sorted(
             {x.capability for x in registry.values() if not x.read_only and x.capability in scope['tool_scopes']}
@@ -590,7 +603,9 @@ async def proof(scope, *, bridge, project_gate, config, registry, db_path=None):
     }
 
 
-async def admit(value, *, bridge, project_gate, config, registry, db_path=None):
+async def admit(value, *, bridge, project_gate, config, registry, db_path=None,
+                route_signer=None, route_target_id=None, route_expected_epoch=None,
+                session_secret=None):
     """Authenticated relay only, after final ERP/lease checks and before Send."""
     from open_webui.utils.agentic_relay_scope import _proof
 
@@ -608,7 +623,8 @@ async def admit(value, *, bridge, project_gate, config, registry, db_path=None):
     final = _proof(value['submission_proof'], scope, now=int(time.time()), fresh=False)
     if final['expires_at'] <= int(time.time()):
         raise ValueError('Gateway proof expired while preparing the original browser submission')
-    if initial['gateway_session_id'] != final['gateway_session_id'] or final['gateway_session_id'] != session_id(scope):
+    expected_sid = session_id(scope) if session_secret is None else session_id(scope, secret=session_secret)
+    if initial['gateway_session_id'] != final['gateway_session_id'] or final['gateway_session_id'] != expected_sid:
         raise ValueError('Gateway session changed between preflight and submission')
     await _authority(scope, bridge=bridge, project_gate=project_gate, config=config, db_path=db_path, admitted=True)
     if final['expires_at'] <= int(time.time()):
@@ -617,15 +633,39 @@ async def admit(value, *, bridge, project_gate, config, registry, db_path=None):
     if not set(scope['tool_scopes']) <= {v.capability for v in registry.values()}:
         raise CapabilityUnavailable('Gateway operation registry changed before admission')
     profile = _profile(config, scope)
-    sid = session_id(scope)
+    sid = expected_sid
     admission = canonical(value)
+    from open_webui.utils.agentic_owner_route_protocol import (
+        owner_route_registered, pin_admission_in_transaction,
+        pinned_admission_route, verify_admission_route,
+    )
+
+    wants_v2 = (route_signer is not None or route_target_id is not None
+                or route_expected_epoch is not None)
+    if wants_v2 and (
+        route_signer is None or route_target_id is None
+        or type(route_expected_epoch) is not int or route_expected_epoch < 1
+        or not isinstance(session_secret, str) or len(session_secret) < 32
+    ):
+        raise ValueError('Exact Core route signer, epoch, target and edge key are required')
+    if not wants_v2 and session_secret is not None:
+        raise ValueError('Target-specific session key requires a signed owner route')
+    route = None
     with connect(db_path) as db:
         db.execute('BEGIN IMMEDIATE')
         old = db.execute('SELECT * FROM governance_gateway_session WHERE session_id=?', (sid,)).fetchone()
         if old:
             if old['admission_json'] != admission or old['connection_hash'] != profile['mcp_connection_hash']:
                 raise ValueError('Original Dot gateway admission is immutable; no executor handoff is permitted')
+            # The old original keeps its v1/v2 protocol and pinned target even
+            # if a route registry epoch changes after admission.
+            route = pinned_admission_route(db, sid)
+            if (route is None) == wants_v2:
+                raise ValueError('Original gateway protocol cannot be changed')
         else:
+            registered = owner_route_registered(db, scope['owner'])
+            if registered != wants_v2:
+                raise ValueError('Registered owner route cannot fall back to v1 admission')
             _owned(db, scope['invocation_id'])
             db.execute(
                 'INSERT INTO governance_gateway_session VALUES(?,?,?,?,?,NULL,?,?)',
@@ -639,12 +679,33 @@ async def admit(value, *, bridge, project_gate, config, registry, db_path=None):
                     int(time.time()),
                 ),
             )
-            _event(db, sid, 'admitted', {'scope_digest': digest(scope), 'job_id': scope['job_id']})
+            if wants_v2:
+                route = pin_admission_in_transaction(
+                    db, owner=scope['owner'],
+                    connection_hash=profile['mcp_connection_hash'],
+                    session_id=sid, scope_digest=digest(scope),
+                    admission_digest=digest(value),
+                    target_id=route_target_id, private_key=route_signer,
+                    expected_epoch=route_expected_epoch,
+                )
+            _event(db, sid, 'admitted', {
+                'scope_digest': digest(scope), 'job_id': scope['job_id'],
+                **({'route_epoch': route['binding']['route_epoch']} if route else {}),
+            })
+        if route is not None:
+            verify_admission_route(
+                route, public_key=route_signer.public_key(),
+                owner=scope['owner'], connection_hash=profile['mcp_connection_hash'],
+                session_id=sid, target_id=route_target_id,
+                scope_digest=digest(scope), admission_digest=digest(value),
+                max_issued_at=int(time.time()) + 5,
+            )
         db.commit()
-    return receipt(value)
+    result = receipt(value, secret=session_secret) if session_secret is not None else receipt(value)
+    return {**result, 'route_binding': route} if route is not None else result
 
 
-def receipt(value):
+def receipt(value, *, secret=None):
     scope, initial, final = value['scope'], value['preflight_proof'], value['submission_proof']
     unsigned = {
         'protocol_version': 1,
@@ -664,21 +725,131 @@ def receipt(value):
         'excluded_surfaces': EXCLUDED.copy(),
         'accepted': True,
     }
-    return {**unsigned, 'receipt_hmac_sha256': admission_receipt_mac(unsigned)}
+    return {**unsigned, 'receipt_hmac_sha256': (admission_receipt_mac(unsigned, secret=secret)
+                                              if secret is not None else admission_receipt_mac(unsigned))}
 
 
-def original_receipt(value, db_path=None):
+def original_receipt(value, db_path=None, *, session_secret=None):
     """Read the exact accepted original after expiry/Stop; never re-admit it."""
     if not isinstance(value, dict) or not isinstance(value.get('scope'), dict):
         raise ValueError('Invalid original gateway reference')
+    from open_webui.utils.agentic_owner_route_protocol import pinned_admission_route
+
     with connect(db_path) as db:
         row = db.execute(
-            'SELECT admission_json FROM governance_gateway_session WHERE invocation_id=?',
+            'SELECT session_id,admission_json FROM governance_gateway_session WHERE invocation_id=?',
             (value['scope'].get('invocation_id'),),
         ).fetchone()
         if not row or row['admission_json'] != canonical(value):
             raise ValueError('No exact original gateway admission receipt exists')
-    return receipt(value)
+        route = pinned_admission_route(db, row['session_id'])
+    if (route is None) != (session_secret is None):
+        raise ValueError('Original gateway protocol cannot be changed')
+    result = receipt(value, secret=session_secret) if session_secret is not None else receipt(value)
+    return {**result, 'route_binding': route} if route is not None else result
+
+
+async def proof_v2(scope, *, bridge, project_gate, config, registry,
+                   route_signer, route_target_id, route_edge_secret, db_path=None):
+    """Return one signed owner/target/epoch offer with a normal scoped proof."""
+    from open_webui.utils.agentic_owner_route_protocol import sign_route_offer
+
+    if (route_signer is None or route_target_id is None
+            or not isinstance(route_edge_secret, str) or len(route_edge_secret) < 32):
+        raise ValueError('Pinned v2 route signer, target and edge key are unavailable')
+    original = await proof(
+        scope, bridge=bridge, project_gate=project_gate, config=config,
+        registry=registry, db_path=db_path, session_secret=route_edge_secret,
+    )
+    profile = _profile(config, scope)
+    with connect(db_path) as db:
+        db.execute('BEGIN')
+        offer = sign_route_offer(
+            db, proof=original, connection_hash=profile['mcp_connection_hash'],
+            target_id=route_target_id, private_key=route_signer,
+        )
+    return {'protocol_version': 2, 'proof': original, 'route_offer': offer}
+
+
+def _v2_admission_parts(value, *, public_key, connection_hash,
+                        route_target_id, fresh):
+    from open_webui.utils.agentic_owner_route_protocol import verify_route_offer
+
+    if (not isinstance(value, dict) or set(value) != {
+        'protocol_version', 'scope', 'preflight_proof', 'submission_proof',
+        'preflight_offer', 'submission_offer',
+    } or value['protocol_version'] != 2 or not isinstance(value['scope'], dict)):
+        raise ValueError('Exact v2 gateway admission envelope required')
+    scope = value['scope']
+    first = verify_route_offer(
+        value['preflight_offer'], proof=value['preflight_proof'],
+        public_key=public_key, owner=scope['owner'],
+        connection_hash=connection_hash, target_id=route_target_id,
+        fresh=False,
+    )
+    final = verify_route_offer(
+        value['submission_offer'], proof=value['submission_proof'],
+        public_key=public_key, owner=scope['owner'],
+        connection_hash=connection_hash, target_id=route_target_id,
+        fresh=fresh,
+    )
+    for key in ('owner', 'connection_hash', 'target_id', 'route_epoch',
+                'session_id', 'scope_digest', 'key_sha256'):
+        if first[key] != final[key]:
+            raise ValueError('Owner route changed between original proof and submission')
+    inner = {
+        'protocol_version': 1, 'scope': scope,
+        'preflight_proof': value['preflight_proof'],
+        'submission_proof': value['submission_proof'],
+    }
+    return inner, final['route_epoch']
+
+
+async def admit_v2(value, *, bridge, project_gate, config, registry,
+                   route_signer, route_target_id, route_edge_secret, db_path=None):
+    """Commit the exact admission and route pin in one SQLite transaction."""
+    if (route_signer is None or route_target_id is None
+            or not isinstance(route_edge_secret, str) or len(route_edge_secret) < 32):
+        raise ValueError('Pinned v2 route signer, target and edge key are unavailable')
+    profile = _profile(config, value.get('scope') if isinstance(value, dict) else {})
+    inner, epoch = _v2_admission_parts(
+        value, public_key=route_signer.public_key(),
+        connection_hash=profile['mcp_connection_hash'],
+        route_target_id=route_target_id, fresh=True,
+    )
+    accepted = await admit(
+        inner, bridge=bridge, project_gate=project_gate, config=config,
+        registry=registry, db_path=db_path, route_signer=route_signer,
+        route_target_id=route_target_id, route_expected_epoch=epoch,
+        session_secret=route_edge_secret,
+    )
+    return {'protocol_version': 2, 'admission_receipt': accepted}
+
+
+def original_receipt_v2(value, *, public_key, route_target_id, route_edge_secret,
+                        config, db_path=None):
+    """Recover the persisted original v2 binding without new admission."""
+    if not isinstance(value, dict) or not isinstance(value.get('scope'), dict):
+        raise ValueError('Exact v2 original reference required')
+    profile = _profile(config, value['scope'])
+    inner, _ = _v2_admission_parts(
+        value, public_key=public_key,
+        connection_hash=profile['mcp_connection_hash'],
+        route_target_id=route_target_id, fresh=False,
+    )
+    accepted = original_receipt(inner, db_path=db_path, session_secret=route_edge_secret)
+    if 'route_binding' not in accepted:
+        raise ValueError('Original v2 route binding is missing')
+    from open_webui.utils.agentic_owner_route_protocol import verify_admission_route
+    verify_admission_route(
+        accepted['route_binding'], public_key=public_key,
+        owner=inner['scope']['owner'],
+        connection_hash=profile['mcp_connection_hash'],
+        session_id=session_id(inner['scope'], secret=route_edge_secret),
+        target_id=route_target_id,
+        scope_digest=digest(inner['scope']), admission_digest=digest(inner),
+    )
+    return {'protocol_version': 2, 'admission_receipt': accepted}
 
 
 @dataclass(frozen=True)
@@ -708,7 +879,67 @@ class Operation:
             raise ValueError('Gateway argument validation requires a trusted synchronous callable')
 
 
-def _original_call(body, db_path=None):
+def _bound_v2_call(body, *, v2_auth=None, db_path=None):
+    """Verify a persisted v2 route before any duplicate receipt or action read.
+
+    The route is read from the same SQLite snapshot as its original admission.
+    The OAuth edge credentials, public key and local target are trusted server
+    parameters, never action arguments. A v1 body on a v2 session is denied.
+    """
+    from open_webui.utils.agentic_owner_route_protocol import (
+        V1_CALL_KEYS, pinned_admission_route, verify_v2_call_envelope,
+    )
+
+    if not isinstance(body, dict) or not isinstance(body.get('session_id'), str):
+        raise ValueError('Invalid gateway call envelope')
+    with connect(db_path) as db:
+        db.execute('BEGIN')
+        session = db.execute(
+            'SELECT scope_json,admission_json FROM governance_gateway_session '
+            'WHERE session_id=?', (body['session_id'],),
+        ).fetchone()
+        if session is None:
+            raise ValueError('Gateway session has not been admitted')
+        route = pinned_admission_route(db, body['session_id'])
+        if route is None:
+            if set(body) != V1_CALL_KEYS or v2_auth is not None:
+                raise ValueError('Original v1 gateway protocol is immutable')
+            return body, False
+        admission = json.loads(session['admission_json'])
+        scope = json.loads(session['scope_json'])
+    if not isinstance(v2_auth, dict) or set(v2_auth) != {
+        'headers', 'edge_secret', 'public_key', 'target_id',
+    }:
+        raise ValueError('Authenticated v2 route context is unavailable')
+    normalized = verify_v2_call_envelope(
+        body, v2_auth['headers'], edge_secret=v2_auth['edge_secret'],
+        public_key=v2_auth['public_key'], pinned_route=route,
+        admission=admission, scope=scope, target_id=v2_auth['target_id'],
+    )
+    return normalized, True
+
+
+def _current_v2_route_for_new_call(db, session_id, scope):
+    """A held or advanced owner route may recover receipts, but creates no work."""
+    from open_webui.utils.agentic_owner_route_protocol import pinned_admission_route
+
+    pinned = pinned_admission_route(db, session_id)
+    if pinned is None:
+        raise ValueError('Signed v2 route is absent from the original session')
+    binding = pinned['binding']
+    current = db.execute(
+        'SELECT connection_hash,target_id,epoch,state,key_sha256 '
+        'FROM owner_route WHERE owner=?', (scope['owner'],),
+    ).fetchone()
+    if (current is None or current['state'] != 'enabled'
+            or current['connection_hash'] != binding['connection_hash']
+            or current['target_id'] != binding['target_id']
+            or current['epoch'] != binding['route_epoch']
+            or current['key_sha256'] != binding['key_sha256']):
+        raise CapabilityUnavailable('Owner route changed; only original call receipt recovery is allowed')
+
+
+def _original_call(body, db_path=None, *, v2_verified=False):
     """Read only the exact admitted connection/conversation/request receipt."""
     from open_webui.utils.agentic_execution_fence import guard_client
 
@@ -718,6 +949,9 @@ def _original_call(body, db_path=None):
         if (not session or session['connection_hash']!=body['connection_hash']
                 or session['client_session_hash'] not in (None,body['client_session_hash'])):
             raise ValueError('Gateway original receipt belongs to another connection or conversation')
+        from open_webui.utils.agentic_owner_route_protocol import pinned_admission_route
+        if pinned_admission_route(db, body['session_id']) is not None and not v2_verified:
+            raise ValueError('Signed v2 route is required for original receipt recovery')
         guard_client(db, session['invocation_id'], body['client_session_hash'])
         old=db.execute('SELECT * FROM governance_gateway_call WHERE session_id=? AND call_id=?',
                        (body['session_id'],body['call_id'])).fetchone()
@@ -728,13 +962,17 @@ def _original_call(body, db_path=None):
                 'result':json.loads(old['result_json'] or 'null'),'replayed':True}
 
 
-async def call(body, *, bridge, project_gate, config, registry, db_path=None):
+async def call(body, *, bridge, project_gate, config, registry, db_path=None,
+               v2_auth=None):
     """Serialize the complete original action across processes, including I/O."""
     from open_webui.utils.erp_status_write import task_write_lock
 
+    # Validate the immutable owner route even for an existing call receipt.
+    # Never let a six-field v1 call recover or execute on a v2 owner session.
+    body, v2_verified = _bound_v2_call(body, v2_auth=v2_auth, db_path=db_path)
     # A long original test already holds the write lock. Receipt recovery must
     # not wait for that lock or infer a business edit from lock contention.
-    existing=_original_call(body,db_path)
+    existing=_original_call(body,db_path,v2_verified=v2_verified)
     if existing is not None:
         return existing
     with connect(db_path) as db:
@@ -746,11 +984,13 @@ async def call(body, *, bridge, project_gate, config, registry, db_path=None):
         task = json.loads(session['scope_json'])['task_id']
     async with task_write_lock(task):
         return await _call_locked(
-            body, bridge=bridge, project_gate=project_gate, config=config, registry=registry, db_path=db_path
+            body, bridge=bridge, project_gate=project_gate, config=config,
+            registry=registry, db_path=db_path, v2_verified=v2_verified
         )
 
 
-async def _call_locked(body, *, bridge, project_gate, config, registry, db_path=None):
+async def _call_locked(body, *, bridge, project_gate, config, registry,
+                       db_path=None, v2_verified=False):
     """Called only after verify_edge. Action receipts survive revocation/restart."""
     sid, cid = body['session_id'], body['call_id']
     from open_webui.utils.agentic_execution_fence import guard_client
@@ -761,6 +1001,9 @@ async def _call_locked(body, *, bridge, project_gate, config, registry, db_path=
         session = db.execute('SELECT * FROM governance_gateway_session WHERE session_id=?', (sid,)).fetchone()
         if not session or session['connection_hash'] != body['connection_hash']:
             raise ValueError('Gateway session is not admitted for this authenticated connection')
+        from open_webui.utils.agentic_owner_route_protocol import pinned_admission_route
+        if pinned_admission_route(db, sid) is not None and not v2_verified:
+            raise ValueError('Signed v2 route is required for original gateway action')
         if session['client_session_hash'] not in (None, body['client_session_hash']):
             raise ValueError('Gateway session is bound to another original conversation')
         scope = json.loads(session['scope_json'])
@@ -778,6 +1021,8 @@ async def _call_locked(body, *, bridge, project_gate, config, registry, db_path=
                 'result': json.loads(old['result_json'] or 'null'),
                 'replayed': True,
             }
+        if v2_verified:
+            _current_v2_route_for_new_call(db, sid, scope)
     op = registry.get(body['operation'])
     if not isinstance(op, Operation) or op.capability not in scope['tool_scopes'] or scope['role'] not in op.roles:
         raise CapabilityUnavailable('This original role has not been granted the requested gateway operation')
@@ -828,6 +1073,8 @@ async def _call_locked(body, *, bridge, project_gate, config, registry, db_path=
                          'stage': 'trusted_preflight'}
     with connect(db_path) as db:
         db.execute('BEGIN IMMEDIATE')
+        if v2_verified:
+            _current_v2_route_for_new_call(db, sid, scope)
         _owned(db, row['invocation_id'])
         guard_client(db, row['invocation_id'], body['client_session_hash'])
         if large_reference_transport(row, packet):

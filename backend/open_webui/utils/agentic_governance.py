@@ -685,10 +685,25 @@ def _owned(db, invocation_id, run_id, token, states):
     return row if lease and tuple(lease) == (invocation_id, row['lease_fence']) else None
 
 
+def _routed_owner_for_agent(db, agent_id):
+    """Primary worker has no authority to claim a registered owner."""
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_route'"
+    ).fetchone() is None:
+        return False
+    return db.execute(
+        """SELECT 1 FROM owner_route r
+           JOIN governance_agent a ON a.owner_id=r.owner
+           WHERE a.agent_id=? LIMIT 1""", (agent_id,),
+    ).fetchone() is not None
+
+
 def claim_invocation(invocation_id, run_id=None, *, gate, db_path=None, serialize_project=False, preclaim_attempt=None):
     with _transaction(db_path) as db:
         row = db.execute("SELECT * FROM governance_invocation WHERE invocation_id=?", (invocation_id,)).fetchone()
         if not row or row['state'] != 'queued':
+            return None
+        if _routed_owner_for_agent(db, row['agent_id']):
             return None
         if row['packet_version'] != 1:
             raise ValueError('Execution requires a versioned WorkPacket; refresh legacy queued work')
@@ -1202,6 +1217,8 @@ def recoverable(db_path: Path | None = None) -> dict:
             "SELECT * FROM governance_invocation WHERE state='running' AND ((lease_expires_at IS NOT NULL AND lease_expires_at<?) OR (lease_expires_at IS NULL AND updated_at<?))",
             (now, now - RUN_STALE_SECONDS),
         ).fetchall():
+            if _routed_owner_for_agent(db, row['agent_id']):
+                continue
             db.execute(
                 "UPDATE governance_invocation SET state='uncertain',reason='Execution lease expired; reconcile original run without replay',updated_at=? WHERE invocation_id=?",
                 (now, row['invocation_id']),
@@ -1220,8 +1237,9 @@ def recoverable(db_path: Path | None = None) -> dict:
         queued = [
             r['invocation_id']
             for r in db.execute(
-                "SELECT invocation_id FROM governance_invocation WHERE state='queued' AND submitted_at IS NULL AND dispatch_attempts<? ORDER BY created_at,invocation_id LIMIT 50",
+                "SELECT invocation_id,agent_id FROM governance_invocation WHERE state='queued' AND submitted_at IS NULL AND dispatch_attempts<? ORDER BY created_at,invocation_id LIMIT 50",
                 (MAX_DISPATCH_ATTEMPTS,),
             )
+            if not _routed_owner_for_agent(db, r['agent_id'])
         ]
         return {'stale_marked_uncertain': stale, 'queued_for_reconciliation': queued}

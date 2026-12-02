@@ -90,6 +90,39 @@ class DurableLedger(unittest.TestCase):
             )
             self.assertEqual(verify.stdout.strip(), 'visible')
 
+    def test_primary_cannot_claim_or_reconcile_registered_owner_queue(self):
+        from open_webui.utils.agentic_owner_route_protocol import ensure_route_schema
+
+        queued, _ = self.enqueue()
+        with g.connect(self.db) as db:
+            ensure_route_schema(db)
+            db.execute(
+                "INSERT INTO owner_route VALUES(?,?,?,?,?,?)",
+                (OWNER, 'a' * 64, 'owner-target-2', 1, 'held', 'b' * 64),
+            )
+        self.assertIsNone(self.claim())
+        self.assertEqual(g.find(queued['invocation_id'], self.db, include_private=True)['state'], 'queued')
+        self.assertEqual(g.recoverable(self.db)['queued_for_reconciliation'], [])
+
+    def test_primary_does_not_settle_registered_owner_expired_original(self):
+        from open_webui.utils.agentic_owner_route_protocol import ensure_route_schema
+
+        queued, _ = self.enqueue()
+        claimed = self.claim()
+        self.assertIsNotNone(claimed)
+        with g.connect(self.db) as db:
+            db.execute(
+                "UPDATE governance_invocation SET lease_expires_at=0 WHERE invocation_id=?",
+                (queued['invocation_id'],),
+            )
+            ensure_route_schema(db)
+            db.execute(
+                "INSERT INTO owner_route VALUES(?,?,?,?,?,?)",
+                (OWNER, 'a' * 64, 'owner-target-2', 1, 'held', 'b' * 64),
+            )
+        self.assertEqual(g.recoverable(self.db)['stale_marked_uncertain'], 0)
+        self.assertEqual(g.find(queued['invocation_id'], self.db, include_private=True)['state'], 'running')
+
     def test_existing_nonregular_database_is_rejected_without_open(self):
         other = self.db.parent / 'other.sqlite'
         other.symlink_to(self.db)

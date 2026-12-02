@@ -22,6 +22,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 DOMAIN = b'abit-orch21-owner-route-admission-v2\n'
+OFFER_DOMAIN = b'abit-orch21-owner-route-proof-v2\n'
 OWNER = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:@+-]{0,159}\Z')
 TARGET = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}\Z')
 SESSION = re.compile(r'[A-Za-z0-9_.:@+-]{8,160}\Z')
@@ -58,29 +59,12 @@ def _id(value, pattern):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
-class OwnerRouteRegistry:
-    """Durable owner/connection route with immutable target and epoch CAS.
+def ensure_route_schema(db):
+    """Create route and immutable session-pin tables in the gateway ledger."""
+    db.executescript(ROUTE_SCHEMA_SQL)
 
-    The caller creates a private 0700 directory. This class creates one 0600
-    database, but does not decide who is authorized to call its operator method.
-    """
 
-    def __init__(self, database: Path):
-        self.database = Path(database)
-        if not self.database.is_absolute() or self.database.resolve() != self.database:
-            raise RouteDenied('Route registry requires an absolute real path')
-        parent = self.database.parent
-        info = parent.stat()
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-            raise RouteDenied('Route registry parent must be private and owned')
-        if not self.database.exists():
-            fd = os.open(self.database, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
-            os.close(fd)
-        info = self.database.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
-            raise RouteDenied('Route registry file must be private and owned')
-        with self._db() as db:
-            db.executescript('''
+ROUTE_SCHEMA_SQL = '''
               CREATE TABLE IF NOT EXISTS owner_route (
                 owner TEXT PRIMARY KEY,
                 connection_hash TEXT NOT NULL UNIQUE,
@@ -100,7 +84,80 @@ class OwnerRouteRegistry:
               CREATE TRIGGER IF NOT EXISTS owner_route_command_no_delete
                 BEFORE DELETE ON owner_route_command
                 BEGIN SELECT RAISE(ABORT,'Route command audit is immutable'); END;
-            ''')
+
+              CREATE TABLE IF NOT EXISTS governance_gateway_session_route (
+                session_id TEXT PRIMARY KEY,
+                binding_json TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY(session_id) REFERENCES governance_gateway_session(session_id)
+              );
+              CREATE TRIGGER IF NOT EXISTS gateway_session_route_no_update
+                BEFORE UPDATE ON governance_gateway_session_route
+                BEGIN SELECT RAISE(ABORT,'Gateway route binding is immutable'); END;
+              CREATE TRIGGER IF NOT EXISTS gateway_session_route_no_delete
+                BEFORE DELETE ON governance_gateway_session_route
+                BEGIN SELECT RAISE(ABORT,'Gateway route binding is immutable'); END;
+            '''
+
+
+def _unresolved_original_for_owner(db, owner):
+    """A route cutover cannot absorb a primary original or uncertain call."""
+    tables = {row[0] for row in db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if not {'governance_agent', 'governance_invocation'} <= tables:
+        raise RouteDenied('Core owner and invocation tables are unavailable')
+    if db.execute(
+        """SELECT 1 FROM governance_invocation i
+           JOIN governance_agent a ON a.agent_id=i.agent_id
+           WHERE a.owner_id=? AND i.state NOT IN
+           ('completed','failed','blocked','cancelled','handed_off','verified')
+           LIMIT 1""", (owner,),
+    ).fetchone():
+        return True
+    if {'governance_gateway_call', 'governance_gateway_session'} <= tables:
+        return db.execute(
+            """SELECT 1 FROM governance_gateway_call c
+               JOIN governance_gateway_session s ON s.session_id=c.session_id
+               JOIN governance_invocation i ON i.invocation_id=s.invocation_id
+               JOIN governance_agent a ON a.agent_id=i.agent_id
+               WHERE a.owner_id=? AND c.state!='completed' LIMIT 1""",
+            (owner,),
+        ).fetchone() is not None
+    return False
+
+
+class OwnerRouteRegistry:
+    """Durable owner/connection route with immutable target and epoch CAS.
+
+    The caller creates a private 0700 directory. This class creates one 0600
+    database, but does not decide who is authorized to call its operator method.
+    """
+
+    def __init__(self, database: Path | None = None):
+        # Production registration and gateway admission must use one ledger
+        # inode. The optional argument is only an assertion of that path.
+        from open_webui.utils import agentic_governance as ledger
+
+        expected = Path(ledger.path())
+        self.database = expected if database is None else Path(database)
+        if (not expected.is_absolute() or expected.resolve() != expected
+                or self.database != expected
+                or not self.database.is_absolute()
+                or self.database.resolve() != self.database):
+            raise RouteDenied('Owner route registry must be the Core gateway ledger')
+        parent = self.database.parent
+        info = parent.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise RouteDenied('Route registry parent must be private and owned')
+        if not self.database.exists():
+            fd = os.open(self.database, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+        info = self.database.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+            raise RouteDenied('Route registry file must be private and owned')
+        with self._db() as db:
+            ensure_route_schema(db)
 
     @contextmanager
     def _db(self):
@@ -164,6 +221,9 @@ class OwnerRouteRegistry:
                 db.execute('COMMIT')
                 return dict(row)
             old = db.execute('SELECT * FROM owner_route WHERE owner=?', (owner,)).fetchone()
+            if (old is None or (state == 'enabled' and old['state'] != 'enabled')):
+                if _unresolved_original_for_owner(db, owner):
+                    raise RouteDenied('Unresolved primary original prevents owner route cutover')
             if old is None:
                 if expected_epoch != 0:
                     raise RouteDenied('Unknown owner route epoch')
@@ -216,6 +276,167 @@ class OwnerRouteRegistry:
         }
         signature = private_key.sign(DOMAIN + _json(binding).encode('utf-8')).hex()
         return {'binding': binding, 'signature_ed25519': signature}
+
+
+OFFER_KEYS = {
+    'protocol_version', 'owner', 'connection_hash', 'target_id',
+    'route_epoch', 'session_id', 'scope_digest', 'proof_digest',
+    'proof_id', 'issued_at', 'expires_at', 'key_sha256',
+}
+
+
+def sign_route_offer(db, *, proof, connection_hash, target_id, private_key):
+    """Sign a target/epoch offer for one read-only Core proof snapshot."""
+    if not isinstance(proof, dict) or not isinstance(private_key, Ed25519PrivateKey):
+        raise RouteDenied('Exact Core proof and route signer required')
+    scope = proof.get('scope')
+    owner = scope.get('owner') if isinstance(scope, dict) else None
+    if (not _id(owner, OWNER) or not _id(connection_hash, HASH)
+            or not _id(target_id, TARGET)
+            or proof.get('scope_digest') != _sha(_json(scope).encode())
+            or not _id(proof.get('gateway_session_id'), SESSION)
+            or not _id(proof.get('proof_id'), COMMAND)
+            or type(proof.get('issued_at')) is not int
+            or type(proof.get('expires_at')) is not int):
+        raise RouteDenied('Original scope proof is not route-bindable')
+    row = db.execute('SELECT * FROM owner_route WHERE owner=?', (owner,)).fetchone()
+    if (row is None or row['state'] != 'enabled'
+            or row['connection_hash'] != connection_hash
+            or row['target_id'] != target_id
+            or row['key_sha256'] != key_sha256(private_key.public_key())):
+        raise RouteDenied('Original owner route is unavailable')
+    offer = {
+        'protocol_version': 2, 'owner': owner,
+        'connection_hash': connection_hash, 'target_id': target_id,
+        'route_epoch': row['epoch'],
+        'session_id': proof['gateway_session_id'],
+        'scope_digest': proof['scope_digest'],
+        'proof_digest': _sha(_json(proof).encode()),
+        'proof_id': proof['proof_id'], 'issued_at': proof['issued_at'],
+        'expires_at': proof['expires_at'], 'key_sha256': row['key_sha256'],
+    }
+    return {
+        'offer': offer,
+        'signature_ed25519': private_key.sign(
+            OFFER_DOMAIN + _json(offer).encode()
+        ).hex(),
+    }
+
+
+def verify_route_offer(value, *, proof, public_key, owner, connection_hash,
+                       target_id, fresh=True, now=None):
+    """Verify signed owner/target/epoch proof without granting an action."""
+    if (not isinstance(proof, dict)
+            or not isinstance(public_key, Ed25519PublicKey)
+            or not isinstance(value, dict)
+            or set(value) != {'offer', 'signature_ed25519'}):
+        raise RouteDenied('Signed owner route offer is missing')
+    offer = value['offer']
+    sig = value['signature_ed25519']
+    if (not isinstance(offer, dict) or set(offer) != OFFER_KEYS
+            or offer['protocol_version'] != 2
+            or type(offer['route_epoch']) is not int or offer['route_epoch'] < 1
+            or type(offer['issued_at']) is not int
+            or type(offer['expires_at']) is not int
+            or not isinstance(sig, str)
+            or re.fullmatch(r'[a-f0-9]{128}', sig) is None):
+        raise RouteDenied('Signed owner route offer shape is invalid')
+    expected = {
+        'owner': owner, 'connection_hash': connection_hash,
+        'target_id': target_id, 'session_id': proof.get('gateway_session_id'),
+        'scope_digest': proof.get('scope_digest'),
+        'proof_digest': _sha(_json(proof).encode()),
+        'proof_id': proof.get('proof_id'),
+        'issued_at': proof.get('issued_at'),
+        'expires_at': proof.get('expires_at'),
+        'key_sha256': key_sha256(public_key),
+    }
+    if any(offer.get(key) != item for key, item in expected.items()):
+        raise RouteDenied('Signed owner route offer differs from original proof')
+    current = int(time.time() if now is None else now)
+    if offer['issued_at'] > current + 5 or (fresh and offer['expires_at'] <= current):
+        raise RouteDenied('Signed owner route offer is stale')
+    try:
+        public_key.verify(
+            bytes.fromhex(sig), OFFER_DOMAIN + _json(offer).encode()
+        )
+    except InvalidSignature:
+        raise RouteDenied('Signed owner route offer is invalid') from None
+    return offer
+
+
+def owner_route_registered(db, owner):
+    """A registered owner must never silently fall back to v1 admission."""
+    if not _id(owner, OWNER):
+        raise RouteDenied('Invalid route owner')
+    return db.execute('SELECT 1 FROM owner_route WHERE owner=?', (owner,)).fetchone() is not None
+
+
+def pinned_admission_route(db, session_id):
+    if not _id(session_id, SESSION):
+        raise RouteDenied('Invalid admitted session')
+    row = db.execute(
+        'SELECT binding_json FROM governance_gateway_session_route WHERE session_id=?',
+        (session_id,),
+    ).fetchone()
+    return json.loads(row['binding_json']) if row else None
+
+
+def pin_admission_in_transaction(db, *, owner, connection_hash, session_id,
+                                 scope_digest, admission_digest, target_id,
+                                 private_key, expected_epoch=None, now=None):
+    """Insert one signed route pin in the same transaction as its session.
+
+    This function accepts only the caller's already-open gateway ledger
+    connection. It never opens a second database or signs a later epoch after
+    an original session was committed.
+    """
+    if not db.in_transaction or not isinstance(private_key, Ed25519PrivateKey):
+        raise RouteDenied('An authenticated gateway transaction and signer are required')
+    if not (_id(owner, OWNER) and _id(connection_hash, HASH)
+            and _id(session_id, SESSION) and _id(scope_digest, HASH)
+            and _id(admission_digest, HASH) and _id(target_id, TARGET)):
+        raise RouteDenied('Exact admitted owner route inputs are required')
+    session = db.execute(
+        'SELECT scope_json,admission_json,connection_hash FROM governance_gateway_session '
+        'WHERE session_id=?', (session_id,),
+    ).fetchone()
+    if (session is None or session['connection_hash'] != connection_hash
+            or _sha(session['scope_json'].encode()) != scope_digest
+            or _sha(session['admission_json'].encode()) != admission_digest
+            or json.loads(session['scope_json']).get('owner') != owner):
+        raise RouteDenied('Route pin differs from the original gateway admission')
+    if pinned_admission_route(db, session_id) is not None:
+        raise RouteDenied('Original session route is already pinned')
+    row = db.execute('SELECT * FROM owner_route WHERE owner=?', (owner,)).fetchone()
+    if (row is None or row['state'] != 'enabled'
+            or row['connection_hash'] != connection_hash
+            or row['target_id'] != target_id
+            or row['key_sha256'] != key_sha256(private_key.public_key())
+            or (expected_epoch is not None
+                and (type(expected_epoch) is not int or row['epoch'] != expected_epoch))):
+        raise RouteDenied('Owner route target, epoch or signing key is unavailable')
+    issued_at = int(time.time() if now is None else now)
+    if issued_at < 0:
+        raise RouteDenied('Invalid route issue time')
+    binding = {
+        'protocol_version': 2, 'owner': owner, 'connection_hash': connection_hash,
+        'target_id': target_id, 'route_epoch': row['epoch'],
+        'session_id': session_id, 'scope_digest': scope_digest,
+        'admission_digest': admission_digest, 'issued_at': issued_at,
+        'key_sha256': row['key_sha256'],
+    }
+    signed = {
+        'binding': binding,
+        'signature_ed25519': private_key.sign(
+            DOMAIN + _json(binding).encode('utf-8')
+        ).hex(),
+    }
+    db.execute(
+        'INSERT INTO governance_gateway_session_route VALUES(?,?,?)',
+        (session_id, _json(signed), issued_at),
+    )
+    return signed
 
 
 def verify_admission_route(value, *, public_key, owner, connection_hash,

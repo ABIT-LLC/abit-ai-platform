@@ -1,6 +1,7 @@
 """Isolated owner-route CAS and signed original-admission contract tests."""
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import importlib.util
@@ -9,6 +10,7 @@ import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives import serialization
@@ -33,9 +35,78 @@ class RouteContract(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory(prefix='orch21-route-registry-')
         self.addCleanup(self.temp.cleanup)
-        self.registry = route.OwnerRouteRegistry(Path(self.temp.name) / 'route.sqlite')
+        from open_webui.utils import agentic_governance as ledger
+        database = Path(self.temp.name) / 'route.sqlite'
+        with ledger.connect(database):
+            pass
+        with patch.object(ledger, 'path', return_value=database):
+            self.registry = route.OwnerRouteRegistry(database)
         self.private = Ed25519PrivateKey.generate()
         self.pin = route.key_sha256(self.private.public_key())
+
+    def test_cutover_denies_unresolved_primary_original(self):
+        from open_webui.utils import agentic_governance as ledger
+
+        with ledger.connect(self.registry.database) as db:
+            db.execute(
+                "INSERT INTO governance_agent VALUES(?,?,?,?,?,?)",
+                ('agent-original-0001', 'PROJ-0091', 'owner@example.test',
+                 'developer', OWNER_A, 1),
+            )
+            db.execute(
+                """INSERT INTO governance_invocation
+                   (invocation_id,erp_project,erp_task,from_role,target_role,
+                    agent_id,context_hash,context,task_revision,state,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ('invocation-original-0001', 'PROJ-0091', 'TASK-0091',
+                 'project_manager', 'developer', 'agent-original-0001',
+                 'a' * 64, 'original', 'rev-1', 'running', 1, 1),
+            )
+        with self.assertRaisesRegex(route.RouteDenied, 'Unresolved primary original'):
+            self.registry.operator_cas(**self.command())
+        self.assertIsNone(self.registry.get(OWNER_A))
+        with ledger.connect(self.registry.database) as db:
+            db.execute(
+                "UPDATE governance_invocation SET state='completed' WHERE invocation_id=?",
+                ('invocation-original-0001',),
+            )
+        from open_webui.utils import agentic_gateway_sessions as gateway
+        with gateway.connect(self.registry.database) as db:
+            db.execute(
+                '''INSERT INTO governance_gateway_session
+                   (session_id,invocation_id,scope_json,admission_json,
+                    connection_hash,state,created_at) VALUES(?,?,?,?,?,?,?)''',
+                (SESSION, 'invocation-original-0001', '{}', '{}', CONN_A,
+                 'admitted', 1),
+            )
+            db.execute(
+                '''INSERT INTO governance_gateway_call
+                   (session_id,call_id,request_hash,operation,state,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?)''',
+                (SESSION, 'original-call-0001', 'a' * 64, 'context.read',
+                 'uncertain', 1, 1),
+            )
+        with self.assertRaisesRegex(route.RouteDenied, 'Unresolved primary original'):
+            self.registry.operator_cas(**self.command())
+        with gateway.connect(self.registry.database) as db:
+            db.execute(
+                "UPDATE governance_gateway_call SET state='completed' WHERE call_id=?",
+                ('original-call-0001',),
+            )
+        held = self.registry.operator_cas(**self.command())
+        self.assertEqual(held['state'], 'held')
+
+    def test_registry_rejects_database_other_than_core_gateway_ledger(self):
+        from open_webui.utils import agentic_governance as ledger
+
+        wrong = Path(self.temp.name) / 'other-ledger.sqlite'
+        with patch.object(ledger, 'path', return_value=self.registry.database):
+            with self.assertRaises(route.RouteDenied):
+                route.OwnerRouteRegistry(wrong)
+            self.assertEqual(
+                route.OwnerRouteRegistry().database, self.registry.database,
+            )
+        self.assertFalse(wrong.exists())
 
     def command(self, *, owner=OWNER_A, connection_hash=CONN_A,
                 target_id=TARGET, key_sha256=None, state='held',
@@ -238,6 +309,549 @@ process.stdout.write('verified\\n');
         ):
             with self.subTest(change=change), self.assertRaises(route.RouteDenied):
                 self.registry.operator_cas(**{**self.command(), **change})
+
+
+    def _atomic_gateway_session(self, *, commit=True):
+        from open_webui.utils import agentic_gateway_sessions as gateway
+        self.enable()
+        scope = {'owner': OWNER_A, 'task_id': 'TASK-1', 'role': 'developer',
+                 'invocation_id': 'original-invocation-0001'}
+        admission = {'scope': scope, 'original': 'one-admission'}
+        scope_json, admission_json = route._json(scope), route._json(admission)
+        with gateway.connect(self.registry.database) as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(
+                'INSERT INTO governance_gateway_session VALUES(?,?,?,?,?,NULL,?,?)',
+                (SESSION, 'original-invocation-0001', scope_json, admission_json,
+                 CONN_A, 'admitted', 1000),
+            )
+            signed = route.pin_admission_in_transaction(
+                db, owner=OWNER_A, connection_hash=CONN_A,
+                session_id=SESSION,
+                scope_digest=route._sha(scope_json.encode()),
+                admission_digest=route._sha(admission_json.encode()),
+                target_id=TARGET, private_key=self.private, now=1000,
+            )
+            if commit:
+                db.commit()
+        return gateway, scope, admission, signed
+
+    def test_gateway_session_and_route_pin_commit_or_rollback_together(self):
+        gateway, scope, admission, signed = self._atomic_gateway_session(commit=False)
+        with gateway.connect(self.registry.database) as db:
+            self.assertIsNone(db.execute(
+                'SELECT 1 FROM governance_gateway_session WHERE session_id=?',
+                (SESSION,),
+            ).fetchone())
+            self.assertIsNone(route.pinned_admission_route(db, SESSION))
+        # A later original may be admitted once; its route bytes are retained.
+        with gateway.connect(self.registry.database) as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(
+                'INSERT INTO governance_gateway_session VALUES(?,?,?,?,?,NULL,?,?)',
+                (SESSION, 'original-invocation-0001', route._json(scope),
+                 route._json(admission), CONN_A, 'admitted', 1000),
+            )
+            pinned = route.pin_admission_in_transaction(
+                db, owner=OWNER_A, connection_hash=CONN_A,
+                session_id=SESSION, scope_digest=route._sha(route._json(scope).encode()),
+                admission_digest=route._sha(route._json(admission).encode()),
+                target_id=TARGET, private_key=self.private, now=1000,
+            )
+            with self.assertRaises(route.RouteDenied):
+                route.pin_admission_in_transaction(
+                    db, owner=OWNER_A, connection_hash=CONN_A,
+                    session_id=SESSION, scope_digest=route._sha(route._json(scope).encode()),
+                    admission_digest=route._sha(route._json(admission).encode()),
+                    target_id=TARGET, private_key=self.private, now=1001,
+                )
+            db.commit()
+        with gateway.connect(self.registry.database) as db:
+            self.assertEqual(route.pinned_admission_route(db, SESSION), pinned)
+            with self.assertRaises(Exception):
+                db.execute('UPDATE governance_gateway_session_route SET binding_json=? '
+                           'WHERE session_id=?', ('{}', SESSION))
+            with self.assertRaises(Exception):
+                db.execute('DELETE FROM governance_gateway_session_route WHERE session_id=?',
+                           (SESSION,))
+        self.assertEqual(pinned, signed)
+
+    def test_v2_original_denies_v1_and_checks_target_before_duplicate_recovery(self):
+        gateway, scope, admission, signed = self._atomic_gateway_session()
+        now = 1796225000
+        legacy = {
+            'connection_hash': CONN_A, 'client_session_hash': 'f' * 64,
+            'session_id': SESSION, 'call_id': 'call12345',
+            'operation': 'context.read', 'arguments': {},
+        }
+        with self.assertRaises(ValueError):
+            gateway._bound_v2_call(legacy, db_path=self.registry.database)
+        with self.assertRaises(ValueError):
+            gateway._original_call(legacy, db_path=self.registry.database)
+        v2 = {**legacy, 'route_binding': signed}
+        secret = 'edge-secret-' + 'z' * 40
+        stamp = str(now)
+        def auth(body, **changes):
+            mac = hmac.new(
+                secret.encode(), (stamp + '\n' + route._json(body)).encode(),
+                hashlib.sha256,
+            ).hexdigest()
+            return {
+                'headers': {'X-ABIT-Gateway-Time': stamp,
+                            'X-ABIT-Gateway-Signature': mac},
+                'edge_secret': secret, 'public_key': self.private.public_key(),
+                'target_id': TARGET, **changes,
+            }
+        with patch.object(route.time, 'time', return_value=now):
+            normalized, verified = gateway._bound_v2_call(
+                v2, v2_auth=auth(v2), db_path=self.registry.database,
+            )
+            self.assertTrue(verified)
+            self.assertEqual(normalized, legacy)
+            completed = {
+                'call_id': legacy['call_id'], 'state': 'completed',
+                'result': {'ok': True}, 'replayed': True,
+            }
+            with patch.object(gateway, '_original_call', return_value=completed) as old:
+                recovered = asyncio.run(gateway.call(
+                    v2, bridge=None, project_gate=None, config={}, registry={},
+                    db_path=self.registry.database, v2_auth=auth(v2),
+                ))
+            self.assertEqual(recovered, completed)
+            self.assertTrue(old.call_args.kwargs['v2_verified'])
+            with self.assertRaises(ValueError):
+                gateway._bound_v2_call(
+                    {**v2, 'route_binding': {'binding': {**signed['binding'],
+                        'route_epoch': 3}, 'signature_ed25519': signed['signature_ed25519']}},
+                    v2_auth=auth(v2), db_path=self.registry.database,
+                )
+            with self.assertRaises(ValueError):
+                gateway._bound_v2_call(
+                    v2, v2_auth=auth(v2, target_id='other-core'),
+                    db_path=self.registry.database,
+                )
+            with self.assertRaises(ValueError):
+                gateway._bound_v2_call(
+                    v2, v2_auth=auth(v2, edge_secret='wrong-target-' + 'x' * 40),
+                    db_path=self.registry.database,
+                )
+            with self.assertRaises(ValueError):
+                gateway._bound_v2_call(
+                    v2, v2_auth=auth(
+                        v2, public_key=Ed25519PrivateKey.generate().public_key(),
+                    ),
+                    db_path=self.registry.database,
+                )
+            with self.assertRaises(ValueError):
+                gateway._bound_v2_call(
+                    v2, v2_auth=auth(v2, headers={}),
+                    db_path=self.registry.database,
+                )
+        held = self.registry.operator_cas(**self.command(
+            state='held', expected_epoch=2, command_id='route-command-0003'))
+        self.assertEqual(held['epoch'], 3)
+        with gateway.connect(self.registry.database) as db:
+            self.assertEqual(route.pinned_admission_route(db, SESSION), signed)
+
+    def test_held_route_fences_new_v2_intent_but_recovers_old_uncertain_call(self):
+        from open_webui.utils import agentic_gateway_sessions as gateway
+        from open_webui.utils import agentic_execution_fence, erp_status_write
+        from contextlib import asynccontextmanager
+        from open_webui.utils.agentic_tool_gateway import CapabilityUnavailable
+        from open_webui.utils.agentic_bridge import digest
+
+        gateway, scope, _, signed = self._atomic_gateway_session()
+        now = 1796225000
+        secret = 'edge-secret-' + 'z' * 40
+        body = {
+            'connection_hash': CONN_A, 'client_session_hash': 'f' * 64,
+            'session_id': SESSION, 'call_id': 'call12345',
+            'operation': 'context.read', 'arguments': {},
+            'route_binding': signed,
+        }
+        headers = gateway.edge_headers(body, secret, now=now)
+        auth = {
+            'headers': headers, 'edge_secret': secret,
+            'public_key': self.private.public_key(), 'target_id': TARGET,
+        }
+        @asynccontextmanager
+        async def isolated_lock(*args):
+            yield
+        held = self.registry.operator_cas(**self.command(
+            state='held', expected_epoch=2, command_id='route-command-0003',
+        ))
+        self.assertEqual(held['epoch'], 3)
+        with patch.object(route.time, 'time', return_value=now), patch.object(
+            agentic_execution_fence, 'guard_client', return_value=None,
+        ), patch.object(erp_status_write, 'task_write_lock', isolated_lock):
+            with self.assertRaises(CapabilityUnavailable):
+                asyncio.run(gateway.call(
+                    body, bridge=None, project_gate=None, config={},
+                    registry={}, db_path=self.registry.database, v2_auth=auth,
+                ))
+        with gateway.connect(self.registry.database) as db:
+            self.assertEqual(db.execute(
+                'SELECT COUNT(*) FROM governance_gateway_call WHERE session_id=?',
+                (SESSION,),
+            ).fetchone()[0], 0)
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(
+                'INSERT INTO governance_gateway_call VALUES(?,?,?,?,?,NULL,?,?)',
+                (SESSION, body['call_id'], digest({
+                    'operation': body['operation'], 'arguments': body['arguments'],
+                }), body['operation'], 'uncertain', now, now),
+            )
+            db.commit()
+        with patch.object(route.time, 'time', return_value=now), patch.object(
+            agentic_execution_fence, 'guard_client', return_value=None,
+        ), patch.object(erp_status_write, 'task_write_lock', isolated_lock):
+            recovered = asyncio.run(gateway.call(
+                body, bridge=None, project_gate=None, config={},
+                registry={}, db_path=self.registry.database, v2_auth=auth,
+            ))
+        self.assertEqual(recovered, {
+            'call_id': body['call_id'], 'state': 'uncertain',
+            'result': None, 'replayed': True,
+        })
+
+    def test_admit_pins_route_once_and_registered_owner_cannot_fall_back(self):
+        from types import SimpleNamespace
+        from open_webui.utils import agentic_gateway_sessions as gateway
+        from open_webui.utils import agentic_relay_scope
+
+        self.enable()
+        scope = {
+            'owner': OWNER_A, 'account_id': 'a' * 64,
+            'invocation_id': 'original-invocation-0001',
+            'run_id': 'original-run-0001', 'work_packet_digest': 'c' * 64,
+            'job_id': 'aibit_' + 'f' * 48, 'tool_scopes': ['context.read'],
+        }
+        async def authority(*args, **kwargs):
+            return None
+        v2_secret = 'target-only-' + 'v' * 40
+        with patch.object(gateway, 'edge_secret', return_value='e' * 40):
+            sid = gateway.session_id(scope, secret=v2_secret)
+            fresh = int(__import__('time').time()) + 60
+            proof = {'gateway_session_id': sid, 'expires_at': fresh, 'proof_id': 'proof-original-0001'}
+            value = {
+                'protocol_version': 1, 'scope': scope,
+                'preflight_proof': proof, 'submission_proof': proof,
+            }
+            patches = [
+                patch.object(gateway, '_authority', side_effect=authority),
+                patch.object(gateway, '_profile',
+                             return_value={'mcp_connection_hash': CONN_A}),
+                patch.object(gateway, '_owned', return_value=None),
+                patch.object(agentic_relay_scope, '_proof', return_value=proof),
+            ]
+            from contextlib import ExitStack
+            with ExitStack() as stack:
+                for item in patches:
+                    stack.enter_context(item)
+                kwargs = dict(
+                    bridge=None, project_gate=None, config={},
+                    registry={'context.read': SimpleNamespace(capability='context.read')},
+                    db_path=self.registry.database,
+                )
+                with self.assertRaises(ValueError):
+                    asyncio.run(gateway.admit(value, **kwargs))
+                with gateway.connect(self.registry.database) as db:
+                    self.assertIsNone(db.execute(
+                        'SELECT 1 FROM governance_gateway_session WHERE session_id=?',
+                        (sid,),
+                    ).fetchone())
+                accepted = asyncio.run(gateway.admit(
+                    value, **kwargs, route_signer=self.private,
+                    route_target_id=TARGET, route_expected_epoch=2,
+                    session_secret=v2_secret,
+                ))
+                self.assertEqual(accepted['route_binding']['binding']['route_epoch'], 2)
+                repeated = asyncio.run(gateway.admit(
+                    value, **kwargs, route_signer=self.private,
+                    route_target_id=TARGET, route_expected_epoch=2,
+                    session_secret=v2_secret,
+                ))
+                self.assertEqual(repeated, accepted)
+                self.assertEqual(
+                    gateway.original_receipt(value, db_path=self.registry.database,
+                                             session_secret=v2_secret),
+                    accepted,
+                )
+                with gateway.connect(self.registry.database) as db:
+                    self.assertEqual(route.pinned_admission_route(db, sid),
+                                     accepted['route_binding'])
+                self.registry.operator_cas(**self.command(
+                    state='held', expected_epoch=2,
+                    command_id='route-command-0003'))
+                self.assertEqual(asyncio.run(gateway.admit(
+                    value, **kwargs, route_signer=self.private,
+                    route_target_id=TARGET, route_expected_epoch=2,
+                    session_secret=v2_secret,
+                )), accepted)
+                changed_scope = {**scope, 'invocation_id': 'different-original-0001'}
+                changed_sid = gateway.session_id(changed_scope, secret=v2_secret)
+                changed_proof = {'gateway_session_id': changed_sid, 'expires_at': fresh, 'proof_id': 'proof-new-0001'}
+                changed = {
+                    'protocol_version': 1, 'scope': changed_scope,
+                    'preflight_proof': changed_proof,
+                    'submission_proof': changed_proof,
+                }
+                with self.assertRaises(ValueError):
+                    asyncio.run(gateway.admit(
+                        changed, **kwargs, route_signer=self.private,
+                        route_target_id=TARGET, route_expected_epoch=2,
+                    session_secret=v2_secret,
+                    ))
+                with gateway.connect(self.registry.database) as db:
+                    self.assertIsNone(db.execute(
+                        'SELECT 1 FROM governance_gateway_session WHERE session_id=?',
+                        (changed_sid,),
+                    ).fetchone())
+
+    def test_unpinned_v1_session_cannot_gain_v2_route_from_call(self):
+        from open_webui.utils import agentic_gateway_sessions as gateway
+        scope = {'owner': OWNER_A, 'task_id': 'TASK-1'}
+        admission = {'scope': scope}
+        with gateway.connect(self.registry.database) as db:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(
+                'INSERT INTO governance_gateway_session VALUES(?,?,?,?,?,NULL,?,?)',
+                (SESSION, 'original-invocation-0001', route._json(scope),
+                 route._json(admission), CONN_A, 'admitted', 1000),
+            )
+            db.commit()
+        legacy = {
+            'connection_hash': CONN_A, 'client_session_hash': 'f' * 64,
+            'session_id': SESSION, 'call_id': 'call12345',
+            'operation': 'context.read', 'arguments': {},
+        }
+        self.assertEqual(
+            gateway._bound_v2_call(legacy, db_path=self.registry.database),
+            (legacy, False),
+        )
+        with self.assertRaises(ValueError):
+            gateway._bound_v2_call(
+                {**legacy, 'route_binding': {}}, db_path=self.registry.database,
+            )
+
+
+    def test_v2_proof_offers_admit_and_original_receipt_survive_route_hold(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from open_webui.utils import agentic_gateway_sessions as gateway
+        from open_webui.utils import agentic_relay_scope
+        from open_webui.utils.agentic_bridge import digest
+
+        self.enable()
+        secret = 'target-only-' + 'v' * 40
+        scope = {
+            'owner': OWNER_A, 'account_id': 'a' * 64,
+            'invocation_id': 'original-invocation-0001',
+            'run_id': 'original-run-0001', 'work_packet_digest': 'c' * 64,
+            'job_id': 'aibit_' + 'f' * 48, 'tool_scopes': ['context.read'],
+        }
+        now = int(__import__('time').time())
+        sid = gateway.session_id(scope, secret=secret)
+        def proof(number):
+            return {
+                'protocol_version': 1, 'scope': scope,
+                'scope_digest': digest(scope), 'gateway_session_id': sid,
+                'proof_id': f'proof-original-{number:04d}',
+                'issued_at': now, 'expires_at': now + 60,
+            }
+        first, final = proof(1), proof(2)
+        with gateway.connect(self.registry.database) as db:
+            preflight = route.sign_route_offer(
+                db, proof=first, connection_hash=CONN_A, target_id=TARGET,
+                private_key=self.private,
+            )
+            submission = route.sign_route_offer(
+                db, proof=final, connection_hash=CONN_A, target_id=TARGET,
+                private_key=self.private,
+            )
+        value = {
+            'protocol_version': 2, 'scope': scope,
+            'preflight_proof': first, 'submission_proof': final,
+            'preflight_offer': preflight, 'submission_offer': submission,
+        }
+        async def authority(*args, **kwargs):
+            return None
+        patches = (
+            patch.object(gateway, '_authority', side_effect=authority),
+            patch.object(gateway, '_profile', return_value={'mcp_connection_hash': CONN_A}),
+            patch.object(gateway, '_owned', return_value=None),
+            patch.object(agentic_relay_scope, '_proof', side_effect=lambda p, *a, **k: p),
+        )
+        kwargs = dict(
+            bridge=None, project_gate=None, config={},
+            registry={'context.read': SimpleNamespace(capability='context.read')},
+            route_signer=self.private, route_target_id=TARGET,
+            route_edge_secret=secret, db_path=self.registry.database,
+        )
+        with ExitStack() as stack:
+            for item in patches:
+                stack.enter_context(item)
+            accepted = asyncio.run(gateway.admit_v2(value, **kwargs))
+            self.assertEqual(accepted['protocol_version'], 2)
+            receipt = accepted['admission_receipt']
+            self.assertEqual(receipt['route_binding']['binding']['route_epoch'], 2)
+            unsigned = {k: v for k, v in receipt.items()
+                        if k not in {'route_binding', 'receipt_hmac_sha256'}}
+            expected_mac = hmac.new(
+                secret.encode(),
+                gateway.ADMISSION_RECEIPT_DOMAIN_V2 + gateway.canonical(unsigned).encode(),
+                hashlib.sha256,
+            ).hexdigest()
+            self.assertEqual(receipt['receipt_hmac_sha256'], expected_mac)
+            self.assertEqual(asyncio.run(gateway.admit_v2(value, **kwargs)), accepted)
+            self.assertEqual(gateway.original_receipt_v2(
+                value, public_key=self.private.public_key(),
+                route_target_id=TARGET, route_edge_secret=secret,
+                config={}, db_path=self.registry.database,
+            ), accepted)
+            changed = {
+                **value, 'submission_offer': {
+                    **submission, 'signature_ed25519': '0' * 128,
+                },
+            }
+            with self.assertRaises(ValueError):
+                gateway.original_receipt_v2(
+                    changed, public_key=self.private.public_key(),
+                    route_target_id=TARGET, route_edge_secret=secret,
+                    config={}, db_path=self.registry.database,
+                )
+            self.registry.operator_cas(**self.command(
+                state='held', expected_epoch=2,
+                command_id='route-command-0003',
+            ))
+            self.assertEqual(gateway.original_receipt_v2(
+                value, public_key=self.private.public_key(),
+                route_target_id=TARGET, route_edge_secret=secret,
+                config={}, db_path=self.registry.database,
+            ), accepted)
+
+    def test_v2_offer_epoch_change_denies_new_session_without_partial_admission(self):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        from open_webui.utils import agentic_gateway_sessions as gateway
+        from open_webui.utils import agentic_relay_scope
+        from open_webui.utils.agentic_bridge import digest
+
+        self.enable()
+        secret = 'target-only-' + 'v' * 40
+        scope = {
+            'owner': OWNER_A, 'account_id': 'a' * 64,
+            'invocation_id': 'original-invocation-0002',
+            'run_id': 'original-run-0002', 'work_packet_digest': 'c' * 64,
+            'job_id': 'aibit_' + 'e' * 48, 'tool_scopes': ['context.read'],
+        }
+        now = int(__import__('time').time())
+        sid = gateway.session_id(scope, secret=secret)
+        first = {
+            'protocol_version': 1, 'scope': scope,
+            'scope_digest': digest(scope), 'gateway_session_id': sid,
+            'proof_id': 'proof-epoch-first-0001',
+            'issued_at': now, 'expires_at': now + 60,
+        }
+        final = {**first, 'proof_id': 'proof-epoch-final-0001'}
+        with gateway.connect(self.registry.database) as db:
+            offers = [
+                route.sign_route_offer(
+                    db, proof=item, connection_hash=CONN_A,
+                    target_id=TARGET, private_key=self.private,
+                ) for item in (first, final)
+            ]
+        self.registry.operator_cas(**self.command(
+            state='held', expected_epoch=2,
+            command_id='route-command-0003',
+        ))
+        value = {
+            'protocol_version': 2, 'scope': scope,
+            'preflight_proof': first, 'submission_proof': final,
+            'preflight_offer': offers[0], 'submission_offer': offers[1],
+        }
+        async def authority(*args, **kwargs):
+            return None
+        with ExitStack() as stack:
+            for item in (
+                patch.object(gateway, '_authority', side_effect=authority),
+                patch.object(gateway, '_profile', return_value={'mcp_connection_hash': CONN_A}),
+                patch.object(gateway, '_owned', return_value=None),
+                patch.object(agentic_relay_scope, '_proof', side_effect=lambda p, *a, **k: p),
+            ):
+                stack.enter_context(item)
+            with self.assertRaises(ValueError):
+                asyncio.run(gateway.admit_v2(
+                    value, bridge=None, project_gate=None, config={},
+                    registry={'context.read': SimpleNamespace(capability='context.read')},
+                    route_signer=self.private, route_target_id=TARGET,
+                    route_edge_secret=secret, db_path=self.registry.database,
+                ))
+        with gateway.connect(self.registry.database) as db:
+            self.assertIsNone(db.execute(
+                'SELECT 1 FROM governance_gateway_session WHERE session_id=?',
+                (sid,),
+            ).fetchone())
+            self.assertIsNone(route.pinned_admission_route(db, sid))
+
+    def test_v2_session_domain_remains_distinct_even_if_keys_match(self):
+        from open_webui.utils import agentic_gateway_sessions as gateway
+
+        scope = {'owner': OWNER_A, 'invocation_id': 'original-invocation-0001'}
+        secret = 'same-key-' + 'q' * 40
+        with patch.object(gateway, 'edge_secret', return_value=secret):
+            legacy = gateway.session_id(scope)
+            scoped = gateway.session_id(scope, secret=secret)
+        self.assertNotEqual(legacy, scoped)
+        self.assertEqual(scoped, gateway.session_id(scope, secret=secret))
+
+    def test_v2_action_reply_uses_target_key_and_distinct_mac_domain(self):
+        from open_webui.utils import agentic_gateway_sessions as gateway
+
+        body = {
+            'connection_hash': CONN_A, 'client_session_hash': 'f' * 64,
+            'session_id': SESSION, 'call_id': 'call12345',
+            'operation': 'context.read', 'arguments': {},
+            'route_binding': {'binding': {'target_id': TARGET, 'route_epoch': 2},
+                              'signature_ed25519': 'a' * 128},
+        }
+        result = {
+            'call_id': body['call_id'], 'state': 'completed',
+            'result': {'ok': True}, 'replayed': True,
+        }
+        stamp = '1796225000'
+        secret = 'target-only-' + 'v' * 40
+        wire, mac = gateway.signed_action_response(
+            body, stamp, result, secret=secret,
+        )
+        v2_material = (
+            gateway.ACTION_RESPONSE_DOMAIN_V2 + stamp.encode() + b'\n'
+            + gateway.canonical(body).encode() + b'\n' + wire
+        )
+        self.assertEqual(
+            mac, hmac.new(secret.encode(), v2_material, hashlib.sha256).hexdigest(),
+        )
+        self.assertNotEqual(
+            mac, hmac.new(secret.encode(), v2_material.replace(
+                gateway.ACTION_RESPONSE_DOMAIN_V2,
+                gateway.ACTION_RESPONSE_DOMAIN,
+                1,
+            ), hashlib.sha256).hexdigest(),
+        )
+        self.assertNotEqual(
+            mac, hmac.new(('wrong-target-' + 'v' * 40).encode(),
+                          v2_material, hashlib.sha256).hexdigest(),
+        )
+        changed = {**body, 'route_binding': {
+            **body['route_binding'],
+            'binding': {**body['route_binding']['binding'], 'route_epoch': 3},
+        }}
+        self.assertNotEqual(
+            mac, hmac.new(secret.encode(), (
+                gateway.ACTION_RESPONSE_DOMAIN_V2 + stamp.encode() + b'\n'
+                + gateway.canonical(changed).encode() + b'\n' + wire
+            ), hashlib.sha256).hexdigest(),
+        )
 
 
 if __name__ == '__main__':

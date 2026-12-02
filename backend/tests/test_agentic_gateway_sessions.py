@@ -5,6 +5,7 @@ from dataclasses import replace
 import asyncio
 import base64
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -1050,6 +1051,59 @@ class Gateway(Fixture):
         self.assertIsNone(original['result'])
         self.assertEqual(self.calls, 1)
         self.assertEqual(self.m.original_receipt(self.value, self.path), self.m.receipt(self.value))
+
+    async def test_signed_receipts_bind_original_request_and_preserve_response_body_limit(self):
+        await self.admitted()
+        admission = self.m.receipt(self.value)
+        mac = admission.pop('receipt_hmac_sha256')
+        expected = hmac.new(
+            self.m.edge_secret().encode(),
+            b'agov-admission-receipt-v1\n' + self.bridge_module.canonical(admission).encode(),
+            hashlib.sha256,
+        ).hexdigest()
+        self.assertEqual(mac, expected)
+        self.assertEqual(self.m.original_receipt(self.value, self.path)['receipt_hmac_sha256'], mac)
+
+        stamp = str(int(time.time()))
+        value = {'call_id': self.body['call_id'], 'state': 'completed',
+                 'result': {'fraction': 1.25, 'large_integer': 9007199254740993},
+                 'replayed': False}
+        wire, signature = self.m.signed_action_response(self.body, stamp, value)
+        material = (b'agov-action-response-v1\n' + stamp.encode() + b'\n'
+                    + self.bridge_module.canonical(self.body).encode() + b'\n' + wire)
+        self.assertEqual(
+            signature,
+            hmac.new(self.m.edge_secret().encode(), material, hashlib.sha256).hexdigest(),
+        )
+        self.assertIn(b'9007199254740993', wire)
+        self.assertIn(b'1.25', wire)
+        changed_stamp = str(int(stamp) + 1)
+        changed_material = material.replace(stamp.encode() + b'\n', changed_stamp.encode() + b'\n', 1)
+        self.assertNotEqual(
+            signature,
+            hmac.new(self.m.edge_secret().encode(), changed_material, hashlib.sha256).hexdigest(),
+        )
+        changed = {**self.body, 'arguments': {'other': True}}
+        changed_material = (b'agov-action-response-v1\n' + stamp.encode() + b'\n'
+                            + self.bridge_module.canonical(changed).encode() + b'\n' + wire)
+        self.assertNotEqual(
+            signature,
+            hmac.new(self.m.edge_secret().encode(), changed_material, hashlib.sha256).hexdigest(),
+        )
+        with self.assertRaises(ValueError):
+            self.m.signed_action_response(self.body, stamp, {**value, 'call_id': 'other-call-id'})
+        with self.assertRaises(ValueError):
+            self.m.signed_action_response(self.body, stamp, {**value, 'receipt_hmac_sha256': '0' * 64})
+
+        near = {'call_id': self.body['call_id'], 'state': 'completed',
+                'result': {'text': ''}, 'replayed': False}
+        base = len(self.bridge_module.canonical(near).encode())
+        near['result']['text'] = 'x' * (self.m.GATEWAY_WIRE_MAX_BYTES - base)
+        bounded, _ = self.m.signed_action_response(self.body, stamp, near)
+        self.assertEqual(len(bounded), self.m.GATEWAY_WIRE_MAX_BYTES)
+        near['result']['text'] += 'x'
+        with self.assertRaises(ValueError):
+            self.m.signed_action_response(self.body, stamp, near)
 
     async def test_edge_mac_binds_actual_connection_metadata_body_and_freshness(self):
         await self.admitted()

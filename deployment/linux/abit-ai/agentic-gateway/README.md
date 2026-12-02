@@ -56,7 +56,14 @@ errors never authorize a replacement write.
 Core control authentication uses the existing fixed server file. The new MAC
 key uses `/var/lib/abit-ai-agentic-gateway/edge-token`. The fixed GitHub credential
 uses `/var/lib/abit-ai-agentic-gateway/github-token`. Neither
-key is placed in work packets, model prompts, diagnostics or API responses. The
+key is placed in work packets, model prompts, diagnostics or API responses.
+Core uses the edge key to HMAC-sign admission receipts and exact action HTTP
+response bytes with separate domains. The relay passes the signed admission
+receipt through; Core verifies it before saving or recovering a governed reply.
+The OAuth edge verifies the action response header before parsing or presenting
+the result. Existing unsigned governed receipts fail closed; non-governed legacy
+receipts retain their separate contract. Rotating the edge key invalidates old
+governed receipts unless a reviewed historical-key recovery plan is approved. The
 only prompt reference is a narrow admitted job capability; active native
 authority and authenticated MCP transport are also required to use it.
 
@@ -71,7 +78,9 @@ plugin or sudo policy is changed here.
 to the exact installed baselines in `stage-manifest.json`. The staged relay
 retains its installed Dot observation/feed modules and other customizations.
 No browser profiles, state, credentials or logs are in the stage. Reject a
-baseline mismatch instead of overwriting newer customization.
+baseline mismatch instead of overwriting newer customization. The historical
+absolute stage copies may retain older bytes; rebuild and verify a fresh
+detached stage against this source revision before any operator activation.
 
 The associated server-owned delivery module uses fixed GitHub REST operations,
 immutable per-invocation journals, actual private command logs, exact file/Git
@@ -83,9 +92,11 @@ working copy without replacing an unknown directory.
 
 ## Verification and current limits
 
-Run `node --test scripts/test_agentic_gateway_transports.cjs`. The 24 focused
-cases use actual loopback HTTP, the installed MCP SDK bearer middleware and an
-independent Python HMAC check. Python tests cover proof/receipt propagation,
+Run `node --test scripts/test_agentic_gateway_transports.cjs`. The 27 focused
+cases use actual loopback HTTP, the installed MCP SDK bearer middleware,
+signed Core admission receipts and a raw-byte action-response MAC. The edge
+checks the response MAC before parsing; floats and large integers remain exact
+in the authenticated raw result text. Missing or altered signatures fail closed. Python tests cover proof/receipt propagation,
 saved-original recovery, delivery, independent QA and workspace provenance.
 
 These tests use controlled role and GitHub protocol fixtures. They do not prove

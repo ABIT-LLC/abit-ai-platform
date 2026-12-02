@@ -1,6 +1,8 @@
 """Offline scope, controlled handoff and original-receipt recovery; no network/model."""
 
 from copy import deepcopy
+import hashlib
+import hmac
 import json
 import os
 import sys
@@ -48,12 +50,19 @@ class Session:
         return Response(self.f, kwargs['json'])
 
 
+FIXTURE_EDGE_KEY = 'fixture-edge-key-no-production-value-0001'
+
+
 class RelayScope(Fixture):
     def setUp(self):
         super().setUp()
         self.module = self.load('agentic_relay_scope')
         self.relay = self.load('abitdot_primary_relay')
         self.primary = self.load('abitdot_primary')
+        self.gateway = self.load('agentic_gateway_sessions')
+        key = patch.object(self.gateway, 'edge_secret', return_value=FIXTURE_EDGE_KEY)
+        key.start()
+        self.addCleanup(key.stop)
         self.status = 200
         self.raw = None
         self.mutate = None
@@ -169,6 +178,11 @@ class RelayScope(Fixture):
             enforcement_boundary='gateway_operations_and_managed_erp',
             excluded_surfaces=['owner_account_plugins'],
         )
+        receipt['receipt_hmac_sha256'] = hmac.new(
+            FIXTURE_EDGE_KEY.encode(),
+            b'agov-admission-receipt-v1\n' + self.bridge_module.canonical(receipt).encode(),
+            hashlib.sha256,
+        ).hexdigest()
         return {
             'dot_handoff': True,
             'account_id': 'a' * 64,
@@ -390,6 +404,12 @@ class RelayScope(Fixture):
         missing = deepcopy(provider)
         missing.pop('scope_receipt')
         self.assertEqual(self.relay.receipt_from_relay(envelope, missing, 'a' * 64), {'status': 'outcome_unknown'})
+        unsigned = deepcopy(provider)
+        unsigned['scope_receipt'].pop('receipt_hmac_sha256')
+        self.assertEqual(self.relay.receipt_from_relay(envelope, unsigned, 'a' * 64), {'status': 'outcome_unknown'})
+        forged = deepcopy(provider)
+        forged['scope_receipt']['receipt_hmac_sha256'] = '0' * 64
+        self.assertEqual(self.relay.receipt_from_relay(envelope, forged, 'a' * 64), {'status': 'outcome_unknown'})
         for key, value in [
             ('job_id', 'aibit_' + 'b' * 48),
             ('work_packet_digest', '0' * 64),

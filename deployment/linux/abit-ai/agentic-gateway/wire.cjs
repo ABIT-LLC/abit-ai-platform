@@ -47,7 +47,7 @@ function localBase(value) {
   if (url.protocol !== 'http:' || !['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) || !url.port || url.username || url.password || url.search || url.hash || url.pathname !== '/') throw fail('Gateway Core endpoint must be fixed local HTTP');
   return url.origin;
 }
-async function post(base, route, body, headers, { fetchImpl = fetch, timeoutMs = 15000, sensitiveValues = [] } = {}) {
+async function post(base, route, body, headers, { fetchImpl = fetch, timeoutMs = 15000, sensitiveValues = [], verifyResponse = null } = {}) {
   const raw = canonical(body);
   if (Buffer.byteLength(raw) > MAX_BYTES) throw fail('Gateway request exceeds its transport bound');
   let response;
@@ -72,6 +72,13 @@ async function post(base, route, body, headers, { fetchImpl = fetch, timeoutMs =
   const reader = response.body.getReader();let size = 0;const chunks = [];
   try { while (true) { const { value, done } = await reader.read();if (done) break;size += value.length;if (size > MAX_BYTES) throw fail();chunks.push(Buffer.from(value)); } }
   finally { await reader.cancel().catch(() => {}); }
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { throw fail('Governed gateway returned an invalid receipt'); }
+  const responseBytes = Buffer.concat(chunks);
+  // The signed call route authenticates the exact bounded bytes before JSON
+  // parsing, so numeric values need not round-trip through JavaScript.
+  if (verifyResponse !== null) {
+    if (typeof verifyResponse !== 'function') throw fail();
+    verifyResponse(responseBytes, response.headers);
+  }
+  try { return JSON.parse(responseBytes.toString('utf8')); } catch { throw fail('Governed gateway returned an invalid receipt'); }
 }
 module.exports = { MODE, BOUNDARY, EXCLUDED, MAX_BYTES, ID, HASH, object, exact, canonical, sha256, digest, secretFile, localBase, post, fail };

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Literal
 
 from fastapi import APIRouter, Header, HTTPException, Request, WebSocket
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field, ConfigDict
 
 from open_webui.env import DATA_DIR
@@ -203,6 +203,8 @@ async def _gateway_controller(operation, body):
     if operation == 'receipt':
         try:
             return gateway.original_receipt(value)
+        except CapabilityUnavailable:
+            raise HTTPException(503, 'Signed gateway admission receipt is unavailable') from None
         except ValueError:
             raise HTTPException(409, 'Exact original gateway admission receipt is unavailable') from None
     if operation == 'proof' and value['scope_digest'] != digest(value['scope']):
@@ -245,12 +247,22 @@ async def gateway_proof(body: GatewayProofInput, x_abit_erp_control: str = Heade
 
 @router.post('/gateway/admit', tags=['Agentic scoped gateway'])
 async def gateway_admit(body: GatewayAdmissionInput, x_abit_erp_control: str = Header(default='')):
+    """Admit the exact original job and return its HMAC-signed scope receipt.
+
+    receipt_hmac_sha256 binds owner, account, job, packet and both proofs.
+    Missing protected key material denies the receipt; no provider action follows.
+    """
     _auth(x_abit_erp_control)
     return await _gateway_controller('admit', body)
 
 
 @router.post('/gateway/receipt', tags=['Agentic scoped gateway'])
 async def gateway_receipt(body: GatewayAdmissionInput, x_abit_erp_control: str = Header(default='')):
+    """Read the persisted original admission without submitting it again.
+
+    The exact original reference yields a fresh HMAC-signed scope receipt;
+    missing original or signing key fails closed.
+    """
     _auth(x_abit_erp_control)
     return await _gateway_controller('receipt', body)
 
@@ -286,6 +298,10 @@ async def gateway_call(request: Request):
     Long repository.test calls return an uncertain receipt within 20 seconds
     while the single retained original job continues. Repeat its exact session,
     call_id, operation and arguments to read its receipt without another test.
+    Every successful response carries X-ABIT-Gateway-Response-Signature,
+    a domain-separated HMAC over the verified request time/body and the exact
+    bounded response bytes. The OAuth edge rejects a missing or invalid
+    signature before parsing or presenting a completed or uncertain receipt.
     Infrastructure request parameters omit credentials, authority identities,
     commands and URLs; the server derives identity from the immutable packet.
 
@@ -350,9 +366,23 @@ async def gateway_call(request: Request):
         original=_spawn(request.app,original_operation())
         done,_=await asyncio.wait({original},timeout=20)
         if done:
-            return original.result()
-        return {'call_id':body['call_id'],'state':'uncertain','result':None,'replayed':False}
-    return await original_operation()
+            result=original.result()
+        else:
+            result={'call_id':body['call_id'],'state':'uncertain','result':None,'replayed':False}
+    else:
+        result=await original_operation()
+    try:
+        wire, signature = gateway.signed_action_response(
+            body, request.headers.get('x-abit-gateway-time'), result
+        )
+    except Exception:
+        # The original operation may have crossed its effect boundary. A
+        # missing signature never permits another call ID or an inferred retry.
+        raise HTTPException(409, 'Gateway action receipt unavailable; reconcile the original call') from None
+    return Response(
+        content=wire, media_type='application/json',
+        headers={'X-ABIT-Gateway-Response-Signature': signature},
+    )
 
 
 def _erp_failure(error, context):

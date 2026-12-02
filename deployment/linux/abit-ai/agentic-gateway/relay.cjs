@@ -32,7 +32,11 @@ function expectedReceipt(value) {
     enforcement_mode:w.MODE, enforcement_boundary:w.BOUNDARY, excluded_surfaces:w.EXCLUDED, accepted:true };
 }
 function checkedReceipt(result, value) {
-  if (w.canonical(result) !== w.canonical(expectedReceipt(value))) throw w.fail('Gateway receipt belongs to another job, packet or session');
+  if (!w.object(result) || !w.HASH.test(result.receipt_hmac_sha256)) throw w.fail('Gateway signed receipt is missing');
+  const { receipt_hmac_sha256, ...unsigned } = result;
+  if (w.canonical(unsigned) !== w.canonical(expectedReceipt(value))) throw w.fail('Gateway receipt belongs to another job, packet or session');
+  // Relay has no edge key. Core checks the MAC again before saving or
+  // recovering this receipt; Relay only passes through the exact signed shape.
   return result;
 }
 function toolContext(message, receipt) {

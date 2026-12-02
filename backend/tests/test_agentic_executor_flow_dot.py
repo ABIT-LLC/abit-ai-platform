@@ -468,6 +468,8 @@ class ExecutorFlow(unittest.IsolatedAsyncioTestCase):
         }
         self.ledger = self.modules["agentic_governance"]
         self.bridge_module = self.modules["agentic_bridge"]
+        gateway = importlib.import_module("open_webui.utils.agentic_gateway_sessions")
+        patch.object(gateway, "edge_secret", return_value=SECRET).start()
         self.executor = self.modules["agentic_executor"]
         locks = importlib.import_module("open_webui.utils.erp_status_write")
         self.addCleanup(patch.stopall)

@@ -20,6 +20,7 @@ class ReturnedFormat(Fixture):
  def setUp(self):
   super().setUp();self.utils.__path__.insert(0,str(FALLBACK));self.utils.__path__.insert(0,str(HERE))
   self.m=self.candidate('agentic_recovery');self.start=self.candidate('agentic_start_recovery');self.store=self.candidate('agentic_result_store');self.executor=self.candidate('agentic_executor');self.scope=self.candidate('agentic_relay_scope');self.primary=self.candidate('abitdot_primary');self.sessions=self.candidate('agentic_gateway_sessions');self.b=self.bridge_module
+  key=patch.object(self.sessions,'edge_secret',return_value=relay_fixture.FIXTURE_EDGE_KEY);key.start();self.addCleanup(key.stop)
   with self.sessions.connect(self.path):pass
   with self.g.connect(self.path)as db:self.store._schema(db);self.intents._schema(db)
   self.ident='agov-format-original-fixture';self.packet_value=self.packet();self.packet_value['objective']='Preserve quotes "exactly" and backslashes C:\\tmp.';self.packet_value['content_sha256']=self.b.packet_digest(self.packet_value)

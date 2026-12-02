@@ -4,6 +4,7 @@
 const { test, before, after, beforeEach } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -17,9 +18,20 @@ const installed = createRequire('/opt/abit-dev-linux-mcp/package.json');
 const express = installed('express');
 const z = installed('zod').z;
 let edgeModule, adapter, core, front, backend, backendUrl, base, publicUrl, dir, controlFile, edgeFile;
-let coreCalls = [], admissions = new Map(), mutation = null, ordinary = 0;
+let coreCalls = [], admissions = new Map(), mutation = null, responseSignatureMutation = null, responseWireOverride = null, ordinary = 0;
 const CONTROL='synthetic-control-secret-for-offline-test-only-0001';
 const EDGE='synthetic-edge-secret-for-offline-test-only-0002';
+function signedReceipt(value) {
+  const unsigned=expectedReceipt(value);
+  const receipt_hmac_sha256=crypto.createHmac('sha256',EDGE)
+    .update('agov-admission-receipt-v1\n'+wire.canonical(unsigned)).digest('hex');
+  return {...unsigned,receipt_hmac_sha256};
+}
+function actionSignature(body,stamp,bytes) {
+  return crypto.createHmac('sha256',EDGE)
+    .update('agov-action-response-v1\n'+stamp+'\n'+wire.canonical(body)+'\n')
+    .update(bytes).digest('hex');
+}
 const authInfo = family => ({ token:'fixture-not-forwarded-token',clientId:'fixture-existing-client',family,
   scopes:['development'],resource:'https://synthetic.invalid/mcp',expiresAt:Math.floor(Date.now()/1000)+3600 });
 const listen = server => new Promise(resolve => server.listen(0,'127.0.0.1',() => resolve('http://127.0.0.1:'+server.address().port)));
@@ -59,13 +71,26 @@ before(async () => {
       assert.equal(raw.includes('Original synthetic governed task'),false,'No model prompt goes to proof/admission endpoints');
       if(route==='proof') {
         const sampleBody=sample();result={...sampleBody.governance_scope.preflight_proof,scope:body.scope,scope_digest:wire.digest(body.scope)};
-      } else if(route==='admit') {admissions.set(wire.digest(body),expectedReceipt(body));result=admissions.get(wire.digest(body));}
+      } else if(route==='admit') {admissions.set(wire.digest(body),signedReceipt(body));result=admissions.get(wire.digest(body));}
       else if(route==='receipt') {result=admissions.get(wire.digest(body));if(!result){res.writeHead(404);res.end('{}');return;}}
       else {res.writeHead(404);res.end('{}');return;}
     }
+    const originalWire=route==='call'
+      ?Buffer.from(responseWireOverride?responseWireOverride(result,body):JSON.stringify(result))
+      :null;
+    let responseSignature=route==='call'
+      ?actionSignature(body,req.headers['x-abit-gateway-time'],originalWire):null;
     if(mutation)result=mutation(result,route,req,res);
     if(res.destroyed||res.writableEnded)return;
-    res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(result));
+    if(responseSignatureMutation && route==='call')
+      responseSignature=responseSignatureMutation(responseSignature,body,originalWire);
+    const responseBytes=route==='call'
+      ?(responseWireOverride?originalWire:Buffer.from(JSON.stringify(result)))
+      :Buffer.from(JSON.stringify(result));
+    res.writeHead(200,{'Content-Type':'application/json',
+      ...(route==='call'&&responseSignature!==null
+        ?{'X-ABIT-Gateway-Response-Signature':responseSignature}:{})});
+    res.end(responseBytes);
   });
   base=await listen(core);adapter=createGatewayAdapter({coreUrl:base,tokenFile:controlFile});
   edgeModule=await import(pathToFileURL(path.join(root,'edge.mjs')));
@@ -102,7 +127,7 @@ before(async () => {
   front=http.createServer(app);publicUrl=await listen(front);
 });
 after(async()=>{await close(front);await close(core);await close(backend);fs.rmSync(dir,{recursive:true,force:true});});
-beforeEach(()=>{coreCalls=[];admissions.clear();mutation=null;ordinary=0;});
+beforeEach(()=>{coreCalls=[];admissions.clear();mutation=null;responseSignatureMutation=null;responseWireOverride=null;ordinary=0;});
 
 test('actual Core proof HTTP is exact, control-authenticated and locally pinned',async()=>{
   const body=sample(),s=body.governance_scope.scope;
@@ -114,7 +139,7 @@ test('actual Core proof HTTP is exact, control-authenticated and locally pinned'
 });
 test('admission binds exact packet/proofs and appends only scoped capability reference',async()=>{
   const body=sample(),original=JSON.stringify(body);const admitted=await adapter.admit(body);
-  assert.deepEqual(admitted.receipt,expectedReceipt(body.governance_scope));assert.equal(JSON.stringify(body),original);
+  assert.deepEqual(admitted.receipt,signedReceipt(body.governance_scope));assert.equal(JSON.stringify(body),original);
   assert.equal(admitted.payload.message.includes(admitted.receipt.gateway_session_id),true);
   assert.equal(admitted.payload.message.includes(CONTROL),false);assert.equal(admitted.payload.message.includes(EDGE),false);
   assert.equal(coreCalls[0].url,'/api/v1/agentic/gateway/admit');
@@ -141,6 +166,13 @@ test('wrong response identity/hash/session cannot authorize a browser send',asyn
     mutation=(result,route)=>route==='admit'?{...result,[key]:'mismatch-fixture'}:result;
     await assert.rejects(adapter.admit(sample()));
   }
+  for(const alter of [
+    result=>{const changed={...result};delete changed.receipt_hmac_sha256;return changed;},
+    result=>({...result,receipt_hmac_sha256:'not-a-mac'}),
+  ]){
+    mutation=(result,route)=>route==='admit'?alter(result):result;
+    await assert.rejects(adapter.admit(sample()));
+  }
 });
 test('read-only original observation after TTL reconstructs identical sent prompt',async()=>{
   const body=sample(),admitted=await adapter.admit(body);
@@ -153,7 +185,7 @@ test('lost admission ACK reconciles receipt without another admit or model actio
   const body=sample();let cut=true;
   mutation=(result,route,req,res)=>{if(route==='admit'&&cut){cut=false;res.destroy();}return result;};
   await assert.rejects(adapter.admit(body));
-  const observed=await adapter.observe(body);assert.deepEqual(observed.receipt,expectedReceipt(body.governance_scope));
+  const observed=await adapter.observe(body);assert.deepEqual(observed.receipt,signedReceipt(body.governance_scope));
   assert.deepEqual(coreCalls.map(x=>x.url.split('/').at(-1)),['admit','receipt']);
 });
 test('actual SDK bearer middleware rejects unauthenticated/invalid callers before Core',async()=>{
@@ -220,12 +252,49 @@ test('actual HTTP canonical MAC supports Unicode and denies lossy numeric inputs
   assert.equal((await tool(rpc({arguments:{number:Number.MAX_SAFE_INTEGER+1}}))).body.result.isError,true);
   assert.equal(coreCalls.length,1);
 });
-test('mismatched Core call receipt is not reported as a completed tool',async()=>{
-  mutation=(result,route)=>route==='call'?{...result,call_id:'other-original-call'}:result;
+test('validly signed wrong-call receipt is not reported as a completed tool',async()=>{
+  responseWireOverride=result=>JSON.stringify({...result,call_id:'other-original-call'});
   assert.equal((await tool(rpc())).body.result.isError,true);
+  assert.equal(coreCalls.length,1);
+});
+test('missing altered duplicate or stale-stamp action signature fails closed',async()=>{
+  for(const mutate of [
+    ()=>null,
+    ()=> '0'.repeat(64),
+    signature=>[signature,signature],
+    (_signature,body,bytes)=>actionSignature(body,String(Math.floor(Date.now()/1000)-1),bytes),
+  ]){
+    responseSignatureMutation=mutate;
+    const response=await tool(rpc());
+    assert.equal(response.body.result.isError,true);
+    assert.equal(response.body.result.content[0].text.includes(EDGE),false);
+  }
+  assert.equal(coreCalls.length,4);
+});
+test('signed raw response preserves floats and unsafe integers without Node re-encoding',async()=>{
+  responseWireOverride=result=>'{"call_id":"'+result.call_id+'","state":"completed","result":{"fraction":1.25,"large_integer":9007199254740993},"replayed":false}';
+  const response=await tool(rpc());
+  assert.equal(response.body.result.isError,undefined);
+  const raw=response.body.result.content[0].text;
+  assert.ok(raw.includes('"fraction":1.25'));
+  assert.ok(raw.includes('"large_integer":9007199254740993'));
+  assert.equal(coreCalls.length,1);
+});
+test('signed response keeps the original 300000-byte wire boundary',async()=>{
+  const prefix='{"call_id":"fixture-call-0001","state":"completed","result":{"text":"';
+  const suffix='"},"replayed":false}';
+  const width=wire.MAX_BYTES-Buffer.byteLength(prefix)-Buffer.byteLength(suffix);
+  responseWireOverride=()=>prefix+'x'.repeat(width)+suffix;
+  const accepted=await tool(rpc());
+  assert.equal(accepted.body.result.isError,undefined);
+  assert.equal(Buffer.byteLength(accepted.body.result.content[0].text),wire.MAX_BYTES);
+  responseWireOverride=()=>prefix+'x'.repeat(width+1)+suffix;
+  const rejected=await tool(rpc());
+  assert.equal(rejected.body.result.isError,true);
+  assert.equal(coreCalls.length,2);
 });
 test('uncertain action returns its same identity without automatic transport replay',async()=>{
-  mutation=(result,route)=>route==='call'?{...result,state:'uncertain',result:null}:result;
+  responseWireOverride=(result)=>JSON.stringify({...result,state:'uncertain',result:null});
   const response=await tool(rpc());const result=JSON.parse(response.body.result.content[0].text);
   assert.equal(result.state,'uncertain');assert.equal(result.call_id,'fixture-call-0001');assert.equal(coreCalls.length,1);
 });

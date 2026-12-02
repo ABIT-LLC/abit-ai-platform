@@ -34,6 +34,7 @@ model, prepares an AutomationRun, writes ERP, sends a message or falls back.
 from __future__ import annotations
 import asyncio
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -271,11 +272,17 @@ def scope_receipt(envelope, account_id, value):
             excluded_surfaces=EXCLUDED_SURFACES,
             accepted=True,
         )
+        from open_webui.utils.agentic_gateway_sessions import admission_receipt_mac
+
+        expected['receipt_hmac_sha256'] = admission_receipt_mac(expected)
         if (
             not isinstance(value, dict)
             or set(value) != set(expected)
             or type(value['protocol_version']) is not int
             or value.get('accepted') is not True
+            or not isinstance(value['receipt_hmac_sha256'], str)
+            or not re.fullmatch(r'[a-f0-9]{64}', value['receipt_hmac_sha256'])
+            or not hmac.compare_digest(value['receipt_hmac_sha256'], expected['receipt_hmac_sha256'])
             or value != expected
         ):
             raise _unavailable()

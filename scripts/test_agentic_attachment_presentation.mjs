@@ -12,7 +12,8 @@ const result={call_id:'call-fixture-001',state:'completed',replayed:false,result
 }};
 
 test('trusted completed preview emits actual MCP image and bounded metadata without duplicate base64',()=>{
-  const content=governedContent(input,result);
+  const content=governedContent(input,result,JSON.stringify(result));
+  assert.throws(()=>governedContent(input,result));
   assert.equal(content.length,2);
   assert.deepEqual(content[1],{type:'image',mimeType:'image/jpeg',data:bytes.toString('base64')});
   assert.equal(JSON.parse(content[0].text).result.preview_base64,undefined);
@@ -21,8 +22,10 @@ test('trusted completed preview emits actual MCP image and bounded metadata with
 
 test('ordinary operations and uncertain original receipts remain text only',()=>{
   for(const [args,value] of [[{...input,operation:'context.read'},result],[input,{...result,state:'uncertain'}]]){
-    const content=governedContent(args,value);
-    assert.deepEqual(content,[{type:'text',text:JSON.stringify(value)}]);
+    const verifiedRaw=JSON.stringify(value);
+    const content=governedContent(args,value,verifiedRaw);
+    assert.deepEqual(content,[{type:'text',text:verifiedRaw}]);
+    assert.throws(()=>governedContent(args,value));
   }
 });
 
@@ -30,6 +33,7 @@ test('crossfile, malformed/oversize preview or digest mismatch never becomes ima
   for(const change of [{file_id:'FILE-other'},{preview_sha256:'0'.repeat(64)},
       {preview_base64:bytes.toString('base64')+'\n'},{preview_base64:'A'.repeat(131076)},
       {preview_mime:'text/html'},{preview_dimensions:[1281,1]},{context_only:false}]){
-    assert.throws(()=>governedContent(input,{...result,result:{...result.result,...change}}));
+    const altered={...result,result:{...result.result,...change}};
+    assert.throws(()=>governedContent(input,altered,JSON.stringify(altered)));
   }
 });

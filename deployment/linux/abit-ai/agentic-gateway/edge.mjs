@@ -34,9 +34,12 @@ export function augmentToolList(raw, response, authInfo) {
   return Buffer.isBuffer(response)?Buffer.from(JSON.stringify(result)):result;
 }
 const error = (id, message) => ({ jsonrpc:'2.0', id:id ?? null, result:{ isError:true, content:[{type:'text',text:message}] } });
-export function governedContent(input, result) {
+export function governedContent(input, result, verifiedRaw = null) {
+  if(typeof verifiedRaw!=='string')throw wire.fail('Signed gateway response bytes are unavailable');
   const value=result?.result;
-  if(input.operation!=='attachment.present' || result.state!=='completed' || value?.kind!=='image_preview')return [{type:'text',text:JSON.stringify(result)}];
+  if(input.operation!=='attachment.present' || result.state!=='completed' || value?.kind!=='image_preview'){
+    return [{type:'text',text:verifiedRaw}];
+  }
   if(value.file_id!==input.arguments.file_id || value.context_only!==true || value.derived_preview!==true || value.preview_mime!=='image/jpeg' || !/^[a-f0-9]{64}$/.test(value.sha256) || !/^[a-f0-9]{64}$/.test(value.preview_sha256) || typeof value.preview_base64!=='string' || value.preview_base64.length>131072 || !Array.isArray(value.preview_dimensions) || value.preview_dimensions.length!==2 || value.preview_dimensions.some(x=>!Number.isSafeInteger(x)||x<1||x>1280))throw wire.fail();
   const data=Buffer.from(value.preview_base64,'base64');
   if(!data.length || data.length>98304 || data.toString('base64')!==value.preview_base64 || data[0]!==0xff || data[1]!==0xd8 || wire.sha256(data)!==value.preview_sha256)throw wire.fail();
@@ -73,10 +76,23 @@ export function createGatewayEdge({ coreUrl = CORE, secretFile = EDGE_FILE, fetc
         call_id:input.call_id, operation:input.operation, arguments:input.arguments };
       const stamp = String(Math.floor(Date.now()/1000));const secret = wire.secretFile(secretFile);
       const signature = crypto.createHmac('sha256',secret).update(stamp+'\n'+wire.canonical(body)).digest('hex');
-      const result = await wire.post(base,'call',body,{'X-ABIT-Gateway-Time':stamp,'X-ABIT-Gateway-Signature':signature},{fetchImpl,timeoutMs:60000,sensitiveValues:[secret]});
+      const requestWire=wire.canonical(body);
+      let verifiedRaw=null;
+      const result = await wire.post(base,'call',body,
+        {'X-ABIT-Gateway-Time':stamp,'X-ABIT-Gateway-Signature':signature,'Accept-Encoding':'identity'},
+        {fetchImpl,timeoutMs:60000,sensitiveValues:[secret],verifyResponse(responseBytes,responseHeaders){
+          const observed=responseHeaders.get('x-abit-gateway-response-signature')||'';
+          if(!wire.HASH.test(observed))throw wire.fail('Signed gateway action receipt is missing');
+          const expected=crypto.createHmac('sha256',secret)
+            .update('agov-action-response-v1\n'+stamp+'\n'+requestWire+'\n')
+            .update(responseBytes).digest();
+          if(!crypto.timingSafeEqual(Buffer.from(observed,'hex'),expected))
+            throw wire.fail('Signed gateway action receipt is invalid');
+          verifiedRaw=responseBytes.toString('utf8');
+        }});
       wire.exact(result,['call_id','state','result','replayed']);
       if (result.call_id !== input.call_id || !['completed','uncertain'].includes(result.state) || typeof result.replayed !== 'boolean') throw wire.fail();
-      return {jsonrpc:'2.0',id:rpc.id,result:{content:governedContent(input,result)}};
+      return {jsonrpc:'2.0',id:rpc.id,result:{content:governedContent(input,result,verifiedRaw)}};
     } catch (failure) { return error(rpc.id,failure?.safeCoreDetail===true ? failure.message : 'Governed action denied or its original outcome is unknown. Preserve session_id/call_id and reconcile; do not create a replacement action.'); }
   };
 }

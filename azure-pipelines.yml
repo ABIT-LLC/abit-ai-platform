@@ -64,6 +64,19 @@ jobs:
           npm ci --force 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/npm-ci.log"
           npm run api:verify 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/api-verify.log"
           npm run api:verify:integration 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/api-integration.log"
+          node --test --test-reporter=tap scripts/test_agentic_gateway_transports.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/gateway-transport.log"
+          "$ABIT_PYTHON" - <<'GATEWAY_TRANSPORT_SUMMARY'
+          import json, os, pathlib, re
+          path = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs' / 'gateway-transport.log'
+          fields = dict(re.findall(r'^# (tests|pass|fail|cancelled|skipped) (\d+)$', path.read_text(), re.M))
+          counts = {name: int(fields[name]) for name in ('tests', 'pass', 'fail', 'cancelled', 'skipped')}
+          assert counts['tests'] >= 27 and counts['pass'] == counts['tests']
+          assert counts['fail'] == counts['cancelled'] == counts['skipped'] == 0, counts
+          result = {'source_commit': os.environ['BUILD_SOURCEVERSION'], **counts}
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21' / 'gateway-transport-summary.json'
+          target.write_text(json.dumps(result, indent=2) + '\n')
+          print(json.dumps(result))
+          GATEWAY_TRANSPORT_SUMMARY
         displayName: Verify API contract and isolated full-app integration
         env:
           ONNXRUNTIME_NODE_INSTALL_CUDA: skip

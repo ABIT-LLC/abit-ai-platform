@@ -76,6 +76,8 @@ def large_reference_transport(row, packet):
 
 
 GATEWAY_WIRE_MAX_BYTES = 300_000
+ADMISSION_RECEIPT_DOMAIN = b'agov-admission-receipt-v1\n'
+ACTION_RESPONSE_DOMAIN = b'agov-action-response-v1\n'
 
 
 def _gateway_response_bytes(result, *, call_id):
@@ -383,6 +385,36 @@ def edge_secret():
         raise CapabilityUnavailable('Gateway transport credential is unavailable') from None
 
 
+def admission_receipt_mac(unsigned_receipt):
+    """Sign exact Core admission fields without exposing the transport key to Relay."""
+    return hmac.new(
+        edge_secret().encode(), ADMISSION_RECEIPT_DOMAIN + canonical(unsigned_receipt).encode(),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def signed_action_response(body, stamp, result):
+    """Return one bounded wire body and a MAC bound to its original edge request."""
+    if (
+        not isinstance(stamp, str) or not re.fullmatch(r'[0-9]{10}', stamp)
+        or not isinstance(result, dict)
+        or set(result) != {'call_id', 'state', 'result', 'replayed'}
+        or result['call_id'] != body.get('call_id')
+        or result['state'] not in {'completed', 'uncertain'}
+        or type(result['replayed']) is not bool
+    ):
+        raise ValueError('Gateway action receipt is invalid')
+    wire = canonical(result).encode('utf-8')
+    if len(wire) > GATEWAY_WIRE_MAX_BYTES:
+        raise ValueError('Gateway action receipt exceeds its bounded response limit')
+    material = (
+        ACTION_RESPONSE_DOMAIN + stamp.encode('ascii') + b'\n'
+        + canonical(body).encode('utf-8') + b'\n' + wire
+    )
+    signature = hmac.new(edge_secret().encode(), material, hashlib.sha256).hexdigest()
+    return wire, signature
+
+
 def session_id(scope):
     # A narrow, opaque job capability, not a public digest or ERP credential.
     # Only the admitted owner connection can bind/use it, and only while this
@@ -614,7 +646,7 @@ async def admit(value, *, bridge, project_gate, config, registry, db_path=None):
 
 def receipt(value):
     scope, initial, final = value['scope'], value['preflight_proof'], value['submission_proof']
-    return {
+    unsigned = {
         'protocol_version': 1,
         'owner': scope['owner'],
         'account_id': scope['account_id'],
@@ -632,6 +664,7 @@ def receipt(value):
         'excluded_surfaces': EXCLUDED.copy(),
         'accepted': True,
     }
+    return {**unsigned, 'receipt_hmac_sha256': admission_receipt_mac(unsigned)}
 
 
 def original_receipt(value, db_path=None):

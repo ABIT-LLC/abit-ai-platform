@@ -76,6 +76,8 @@ def _artifact(receipt,request_id,*,row,packet,config,path):
 
 
 async def record_controls_audit(args,*,row,packet,config,bridge,db_path=None,gateway_call_id=None,check_authority=None,**kwargs):
+    from open_webui.utils.agentic_owner_worker import native_post_step, native_step
+
     require(args=={} and row['target_role']=='operations' and gateway_call_id and callable(check_authority),
             'Fixed operational connector requires its actual scoped gateway authority')
     await check_authority()
@@ -87,7 +89,8 @@ async def record_controls_audit(args,*,row,packet,config,bridge,db_path=None,gat
           'invocation_id':row['invocation_id'],'agent_id':row['agent_id'],'expected_task_revision':packet['task_revision'],'request_id':request_id}
     headers={'X-ABIT-Agentic-Bridge':bridge.secret}
     try:
-        response=await bridge.erp.request('POST',RPC+'record_controls_audit',json=body,headers=headers)
+        with native_post_step(native_step('record-controls-audit', row['invocation_id'], gateway_call_id)):
+            response=await bridge.erp.request('POST',RPC+'record_controls_audit',json=body,headers=headers)
         receipt=response.get('message')
     except Exception:
         # No second POST after an unknown acknowledgement.

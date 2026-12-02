@@ -291,6 +291,8 @@ class ERPBridge:
         self.secret = bridge_secret(config)
 
     async def register(self, project, revision, records):
+        from open_webui.utils.agentic_owner_worker import native_post_step, native_step
+
         headers = {'X-ABIT-Agentic-Bridge': self.secret}
         for record in records:
             args = {
@@ -302,22 +304,24 @@ class ERPBridge:
                 'source_project_revision': revision,
                 'provision_event_id': 'agov-provision-' + digest([project, record['role'], revision])[:40],
             }
-            await self.erp.request(
-                'POST',
-                '/api/method/abit_ai_assistant.project_agent_bindings.bind_project_agent',
-                json=args,
-                headers=headers,
-            )
-            receipt = await self.erp.request(
-                'POST',
-                '/api/method/abit_ai_assistant.project_agent_bindings.verify_project_agent_binding',
-                json={
-                    k: v
-                    for k, v in {**args, 'registry_receipt_sha256': digest(record)}.items()
-                    if k in {'project_id', 'agent_role', 'slot', 'abit_agent_id', 'registry_receipt_sha256'}
-                },
-                headers=headers,
-            )
+            with native_post_step(native_step('bind-agent', project, record['role'], revision)):
+                await self.erp.request(
+                    'POST',
+                    '/api/method/abit_ai_assistant.project_agent_bindings.bind_project_agent',
+                    json=args,
+                    headers=headers,
+                )
+            with native_post_step(native_step('verify-agent', project, record['role'], revision)):
+                receipt = await self.erp.request(
+                    'POST',
+                    '/api/method/abit_ai_assistant.project_agent_bindings.verify_project_agent_binding',
+                    json={
+                        k: v
+                        for k, v in {**args, 'registry_receipt_sha256': digest(record)}.items()
+                        if k in {'project_id', 'agent_role', 'slot', 'abit_agent_id', 'registry_receipt_sha256'}
+                    },
+                    headers=headers,
+                )
             if (receipt.get('message') or {}).get('verification_state') != 'Verified':
                 raise RuntimeError('ERP did not verify its project specialist binding')
 
@@ -369,13 +373,16 @@ class ERPBridge:
         return response.get('message')
 
     async def publish(self, event):
+        from open_webui.utils.agentic_owner_worker import native_post_step, native_step
+
         headers = {**signing_headers(event, self.secret), 'X-ABIT-Agentic-Bridge': self.secret}
         endpoint = (
             '/api/method/abit_ai_assistant.agentic_pm_review.receive_result'
             if str(event.get('type') or '').startswith('pm.review')
             else RPC + 'receive_result'
         )
-        response = await self.erp.request('POST', endpoint, json={'event': event}, headers=headers)
+        with native_post_step(native_step('publish-event', event['event_id'])):
+            response = await self.erp.request('POST', endpoint, json={'event': event}, headers=headers)
         receipt = response.get('message')
         if (
             not isinstance(receipt, dict)
@@ -391,6 +398,8 @@ class ERPBridge:
 
     async def upload_review_evidence(self, row, evidence_id, filename, content, sha256):
         """Fixed PM-only RPC; the native server derives its private journal target."""
+        from open_webui.utils.agentic_owner_worker import native_post_step, native_step
+
         endpoint = '/api/method/abit_ai_assistant.agentic_pm_review.'
         params = {
             'project_id': row['erp_project'],
@@ -424,12 +433,13 @@ class ERPBridge:
         )
         receipt = response.get('message') or {}
         if receipt.get('exists') is not True:
-            response = await self.erp.request(
-                'POST',
-                endpoint + 'upload_review_evidence',
-                json={'envelope': body, 'content_base64': base64.b64encode(content).decode('ascii')},
-                headers={'X-ABIT-Agentic-Bridge': self.secret, **signing_headers(body, self.secret)},
-            )
+            with native_post_step(native_step('upload-review-evidence', row['invocation_id'], evidence_id)):
+                response = await self.erp.request(
+                    'POST',
+                    endpoint + 'upload_review_evidence',
+                    json={'envelope': body, 'content_base64': base64.b64encode(content).decode('ascii')},
+                    headers={'X-ABIT-Agentic-Bridge': self.secret, **signing_headers(body, self.secret)},
+                )
             receipt = response.get('message') or {}
         if (
             receipt.get('exists') is not True
@@ -441,9 +451,12 @@ class ERPBridge:
         return receipt.get('file')
 
     async def create_task(self, packet):
+        from open_webui.utils.agentic_owner_worker import native_post_step, native_step
+
         event = {'schema_version': 1, 'event_id': packet['idempotency_key'], 'payload': packet}
         headers = {**signing_headers(event, self.secret), 'X-ABIT-Agentic-Bridge': self.secret}
-        response = await self.erp.request('POST', RPC + 'create_agent_task', json={'packet': packet}, headers=headers)
+        with native_post_step(native_step('create-agent-task', packet['idempotency_key'])):
+            response = await self.erp.request('POST', RPC + 'create_agent_task', json={'packet': packet}, headers=headers)
         result = response.get('message')
         if not isinstance(result, dict) or not result.get('task_id'):
             raise RuntimeError('ERP task creation acknowledgment is unknown; reconcile its key')

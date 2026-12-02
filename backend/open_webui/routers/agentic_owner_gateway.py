@@ -608,10 +608,18 @@ async def gateway_call_v2(request: Request):
             if not row:
                 raise HTTPException(403, 'This gateway job capability has not been admitted')
             scope = json.loads(row['scope_json'])
-            return await gateway.call(
-                body, bridge=bridge, project_gate=_gate, config=config,
-                registry=registry(scope['role']), v2_auth=v2_auth,
-            )
+            from open_webui.utils.agentic_owner_worker import native_original_scope
+
+            binding = body['route_binding']['binding']
+            original_id = 'agov-gateway-' + digest([body['session_id'], body['call_id']])[:48]
+            with native_original_scope(
+                original_id, target_id=binding['target_id'],
+                route_epoch=binding['route_epoch'],
+            ):
+                return await gateway.call(
+                    body, bridge=bridge, project_gate=_gate, config=config,
+                    registry=registry(scope['role']), v2_auth=v2_auth,
+                )
         except CapabilityUnavailable as error:
             raise HTTPException(424, str(error)) from None
         except HTTPException:

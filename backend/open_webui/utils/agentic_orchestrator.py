@@ -441,6 +441,8 @@ def _resume(row, packet, gate, path, children, kind, *, delivery_config=None):
 
 
 async def _release_plan(bridge, row, actual, plan, path):
+    from open_webui.utils.agentic_owner_worker import native_post_step, native_step
+
     plan_hash=digest(plan);references={}
     with ledger.connect(path) as db:
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='governance_backlog_task'").fetchone():
@@ -449,9 +451,10 @@ async def _release_plan(bridge, row, actual, plan, path):
                 if item['erp_task'] in actual.values() and value.get('reference_only') and value.get('plan_digest')==plan_hash:
                     references[item['erp_task']]={'task_id':item['erp_task'],'task_revision':value['existing_task_revision'],'owner_context_sha256':value['owner_context_sha256']}
     new_tasks=sorted(set(actual.values())-set(references))
-    response=await bridge.erp.request('POST',RPC+'release_backlog',json={'project_id':row['erp_project'],
-        'source_run_id':row['automation_run_id'],'task_ids':new_tasks,'existing_task_refs':sorted(references.values(),key=lambda value:value['task_id']),'plan_digest':plan_hash},
-        headers={'X-ABIT-Agentic-Bridge':bridge.secret})
+    with native_post_step(native_step('release-backlog', row['invocation_id'], plan_hash)):
+        response=await bridge.erp.request('POST',RPC+'release_backlog',json={'project_id':row['erp_project'],
+            'source_run_id':row['automation_run_id'],'task_ids':new_tasks,'existing_task_refs':sorted(references.values(),key=lambda value:value['task_id']),'plan_digest':plan_hash},
+            headers={'X-ABIT-Agentic-Bridge':bridge.secret})
     receipt=response.get('message') or {}
     if (receipt.get('released') is not True or receipt.get('plan_digest')!=plan_hash or set(receipt.get('task_ids',[]))!=set(new_tasks)
         or receipt.get('existing_task_refs',[])!=sorted(references.values(),key=lambda value:value['task_id'])):

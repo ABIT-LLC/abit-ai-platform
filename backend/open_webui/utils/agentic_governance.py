@@ -1243,7 +1243,8 @@ def receive_v2_event(event, *, db_path=None):
         if (route is None or route['state'] != 'enabled'
                 or route['target_id'] != binding['target_id']
                 or route['epoch'] != binding['route_epoch']
-                or owners != {binding['owner_id']}):
+                or (owners != {binding['owner_id']}
+                    and not (not owners and event['type'] == 'project.changed'))):
             raise ValueError('ERP v2 event route is held or differs from the project owner')
         now = int(time.time())
         db.execute(

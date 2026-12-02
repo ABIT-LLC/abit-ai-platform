@@ -158,6 +158,7 @@ async def deliver_pending(bridge, *, project=None, invocation_id=None, db_path=N
     """Finite fair retry pass; uncertain receipts retain their immutable identity."""
     from open_webui.utils import agentic_governance as ledger
     from open_webui.utils.agentic_bridge import canonical, signing_headers
+    from open_webui.utils.agentic_owner_worker import native_post_step, native_step
     if (project is not None and (not isinstance(project, str) or not ledger.PROJECT_ID.fullmatch(project))
             or invocation_id is not None and (not isinstance(invocation_id, str)
                 or not re.fullmatch(r'[A-Za-z0-9_.:@+-]{16,160}', invocation_id))):
@@ -188,7 +189,8 @@ async def deliver_pending(bridge, *, project=None, invocation_id=None, db_path=N
                         or event.get('invocation_id') != row['invocation_id']):
                     raise ValueError('Original execution observation journal identity changed')
                 headers = {**signing_headers(event, bridge.secret), 'X-ABIT-Agentic-Bridge': bridge.secret}
-                response = await bridge.erp.request('POST', RPC, json={'event': canonical(event)}, headers=headers)
+                with native_post_step(native_step('execution-observation', row['invocation_id'], event['event_id'])):
+                    response = await bridge.erp.request('POST', RPC, json={'event': canonical(event)}, headers=headers)
                 receipt = response.get('message') or {}
                 if (not isinstance(receipt, dict) or receipt.get('durable') is not True
                         or not isinstance(receipt.get('status'), str)

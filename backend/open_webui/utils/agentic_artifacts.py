@@ -165,6 +165,8 @@ def verify_developer_manifest(row, config, result):
 
 
 async def publish_artifacts(erp, row, config, evidence, *, before_write=None, attachment_target=None, bridge=None):
+    from open_webui.utils.agentic_owner_worker import native_post_step, native_step
+
     if not isinstance(evidence, list) or len(evidence) > 30:
         raise ValueError('Too many evidence artifacts')
     root = artifact_directory(row, config)
@@ -221,12 +223,13 @@ async def publish_artifacts(erp, row, config, evidence, *, before_write=None, at
         if files:
             doc = files[0]
         else:
-            response = await erp.request(
-                'POST',
-                '/api/method/upload_file',
-                data={'doctype': target['doctype'], 'docname': target['name'], 'is_private': '1'},
-                files={'file': (filename, data, 'image/png' if filename.endswith('.png') else 'text/plain')},
-            )
+            with native_post_step(native_step('upload-task-artifact', row['invocation_id'], item['id'])):
+                response = await erp.request(
+                    'POST',
+                    '/api/method/upload_file',
+                    data={'doctype': target['doctype'], 'docname': target['name'], 'is_private': '1'},
+                    files={'file': (filename, data, 'image/png' if filename.endswith('.png') else 'text/plain')},
+                )
             ident = (response.get('message') or {}).get('name')
             if not isinstance(ident, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,140}', ident):
                 raise ValueError('Evidence upload acknowledgment unknown; reconcile its original digest')

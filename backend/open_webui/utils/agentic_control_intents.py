@@ -50,6 +50,8 @@ def _apply(project,task,intent,revision,actor,path):
 
 
 async def apply_current(event,bridge,*,db_path=None):
+    from open_webui.utils.agentic_owner_worker import native_post_step, native_step
+
     payload=event.get('payload') or {};project=event['project'];task=event.get('task') or payload.get('task_id') or ''
     action=payload.get('action');seq=payload.get('control_sequence');command=payload.get('command_id')
     if action not in {'start','resume','pause','stop','retry'} or not isinstance(seq,int) or isinstance(seq,bool) or seq<1 or not isinstance(command,str):
@@ -66,7 +68,8 @@ async def apply_current(event,bridge,*,db_path=None):
     response=await bridge.erp.request('GET',RPC+'get_control_application_receipt',params={'project_id':project,'task_id':task,'command_id':command,'control_sequence':seq},headers={'X-ABIT-Agentic-Bridge':bridge.secret})
     receipt=response.get('message') or {}
     if receipt.get('exists') is not True:
-        response=await bridge.erp.request('POST',RPC+'acknowledge_control',json={'ack':ack},headers={'X-ABIT-Agentic-Bridge':bridge.secret,**signing_headers(ack,bridge.secret)})
+        with native_post_step(native_step('acknowledge-control', project, task, command, seq)):
+            response=await bridge.erp.request('POST',RPC+'acknowledge_control',json={'ack':ack},headers={'X-ABIT-Agentic-Bridge':bridge.secret,**signing_headers(ack,bridge.secret)})
         receipt=response.get('message') or {}
     if receipt.get('superseded') is True:return False
     if receipt.get('durable') is not True or any(receipt.get(key)!=value for key,value in ack.items()):raise ValueError('Native control application acknowledgement differs')

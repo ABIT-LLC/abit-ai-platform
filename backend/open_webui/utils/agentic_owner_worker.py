@@ -8,9 +8,13 @@ independently journal each original request before this worker is activated.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager, nullcontext
+from contextvars import ContextVar
 import hashlib
 import json
 import logging
+import os
+import re
 
 from open_webui.utils import agentic_governance as ledger
 
@@ -19,6 +23,66 @@ log = logging.getLogger(__name__)
 
 class WorkerHeld(RuntimeError):
     """A new v2 effect cannot be safely started."""
+
+
+_NATIVE_ORIGINAL = ContextVar('owner_route_native_original', default=None)
+_NATIVE_ID = re.compile(r'[A-Za-z0-9_.:-]{8,160}\Z')
+
+
+def native_step(kind, *identity):
+    """Stable, explicit logical step; request bytes are journaled separately."""
+    if not re.fullmatch(r'[a-z][a-z0-9-]{2,48}', kind) or not identity:
+        raise ValueError('Original native step kind or identity is unavailable')
+    encoded = json.dumps(identity, ensure_ascii=False, separators=(',', ':'), allow_nan=False)
+    return 'native-' + kind + '-' + hashlib.sha256(encoded.encode()).hexdigest()[:40]
+
+
+@contextmanager
+def native_original_scope(original_scope_id, *, target_id, route_epoch):
+    """Carry one exact event, invocation, or signed gateway call into its POSTs."""
+    from open_webui import owner_route_only
+
+    if os.getenv('ABIT_CORE_STARTUP_PROFILE') != owner_route_only.PROFILE:
+        yield
+        return
+    if (not isinstance(original_scope_id, str)
+            or not _NATIVE_ID.fullmatch(original_scope_id)
+            or not isinstance(target_id, str)
+            or type(route_epoch) is not int or route_epoch < 1
+            or _NATIVE_ORIGINAL.get() is not None):
+        raise WorkerHeld('Exact native original identity is unavailable')
+    _, trust = _boundary()
+    if trust['target_id'] != target_id:
+        raise WorkerHeld('Native original target differs from source pin')
+    # Existing signed call receipts remain readable after a route is held.
+    # New native effects recheck the enabled epoch in native_post_step.
+    token = _NATIVE_ORIGINAL.set((original_scope_id, target_id, route_epoch))
+    try:
+        yield
+    finally:
+        _NATIVE_ORIGINAL.reset(token)
+
+
+def native_post_step(step):
+    """V1 remains unchanged; v2 cannot emit a POST outside one frozen original."""
+    from open_webui import owner_route_only
+
+    if os.getenv('ABIT_CORE_STARTUP_PROFILE') != owner_route_only.PROFILE:
+        return nullcontext()
+    original = _NATIVE_ORIGINAL.get()
+    if original is None or not isinstance(step, str) or not _NATIVE_ID.fullmatch(step):
+        raise WorkerHeld('Exact native POST scope or stable step is unavailable')
+    path, trust = _boundary()
+    if trust['target_id'] != original[1]:
+        raise WorkerHeld('Native POST target differs from original')
+    with ledger.connect(path) as db:
+        route = _route(db, trust)
+        if route['epoch'] != original[2]:
+            raise WorkerHeld('Native POST route epoch changed')
+    from open_webui.utils.agentic_erp_channel import native_post_operation
+
+    return native_post_operation(original[0], step, target_id=original[1],
+                                 route_epoch=original[2])
 
 
 def _boundary():
@@ -41,9 +105,20 @@ def _route(db, trust):
     )}
     if (route is None or route['state'] != 'enabled'
             or route['target_id'] != trust['target_id']
-            or owners != {trust['owner_id']}):
+            or owners not in (set(), {trust['owner_id']})):
         raise WorkerHeld('Dedicated Project route or roster is held')
     return route
+
+
+async def _private_gate(project, config):
+    from open_webui.routers import agentic_governance as primary
+
+    path, trust = _boundary()
+    if project != trust['project_id']:
+        raise WorkerHeld('Private ERP gate Project differs from source pin')
+    with ledger.connect(path) as db:
+        _route(db, trust)
+    return await primary._gate(project, config)
 
 
 def _pending_event(path, trust):
@@ -74,14 +149,28 @@ def _pending_event(path, trust):
             raise ValueError('Pinned ERP v2 event changed after durable ingress')
     except (KeyError, TypeError, ValueError):
         raise WorkerHeld('Pinned ERP v2 event is unavailable') from None
+    # Project.changed is the sole fresh canary bootstrap: provisioning creates
+    # the first private specialist roster. Every later event needs that roster.
+    with ledger.connect(path) as db:
+        owners = {item[0] for item in db.execute(
+            'SELECT DISTINCT owner_id FROM governance_agent WHERE erp_project=?',
+            (trust['project_id'],),
+        )}
+    if not owners and event['type'] != 'project.changed':
+        raise WorkerHeld('Unprovisioned private Project cannot process this event')
     return event
 
 
 def _queued_invocation(path, trust):
     with ledger.connect(path) as db:
         route = _route(db, trust)
+        if not db.execute(
+            'SELECT 1 FROM governance_agent WHERE erp_project=? AND owner_id=? LIMIT 1',
+            (trust['project_id'], trust['owner_id']),
+        ).fetchone():
+            return None
         row = db.execute(
-            """SELECT i.invocation_id,i.target_role FROM governance_invocation i
+            """SELECT i.invocation_id,i.target_role,p.route_epoch FROM governance_invocation i
                JOIN owner_route_invocation p ON p.invocation_id=i.invocation_id
                WHERE i.erp_project=? AND i.state='queued'
                  AND i.automation_run_id IS NULL AND i.submitted_at IS NULL
@@ -142,7 +231,7 @@ async def process_one_event(app):
         if project != trust['project_id']:
             raise WorkerHeld('ERP scan Project differs from private worker')
         return await scan_project(
-            project, config=config, project_gate=primary._gate,
+            project, config=config, project_gate=_private_gate,
             dispatch=dispatch, db_path=path,
         )
 
@@ -153,11 +242,13 @@ async def process_one_event(app):
         return _no_unresolved_original(path, project, task)
 
     _boundary()
-    await process_event(
-        event['event_id'], event, config=config, project_gate=primary._gate,
-        provision=provision, bridge_factory=ERPBridge, dispatch=dispatch,
-        scan=scan, recover=recover, db_path=path,
-    )
+    with native_original_scope(event['event_id'], target_id=trust['target_id'],
+                               route_epoch=event['route_binding']['route_epoch']):
+        await process_event(
+            event['event_id'], event, config=config, project_gate=_private_gate,
+            provision=provision, bridge_factory=ERPBridge, dispatch=dispatch,
+            scan=scan, recover=recover, db_path=path,
+        )
     return True
 
 
@@ -178,18 +269,20 @@ async def execute_one_invocation(app):
         raise WorkerHeld('Dedicated native ERP channel is disconnected')
     config = primary._config()
     _boundary()
-    receipt = await execute(
-        row['invocation_id'], project_gate=primary._gate, config=config,
-        adapter=DotAdapter(app, db_path=path), db_path=path,
-    )
-    if receipt:
-        _boundary()
-        async def dispatch(_invocation_id):
-            return None  # The next tick claims the immutable successor.
-        await advance(
-            row['invocation_id'], receipt, config=config,
-            project_gate=primary._gate, dispatch=dispatch, db_path=path,
+    with native_original_scope(row['invocation_id'], target_id=trust['target_id'],
+                               route_epoch=row['route_epoch']):
+        receipt = await execute(
+            row['invocation_id'], project_gate=_private_gate, config=config,
+            adapter=DotAdapter(app, db_path=path), db_path=path,
         )
+        if receipt:
+            _boundary()
+            async def dispatch(_invocation_id):
+                return None  # The next tick claims the immutable successor.
+            await advance(
+                row['invocation_id'], receipt, config=config,
+                project_gate=_private_gate, dispatch=dispatch, db_path=path,
+            )
     return True
 
 

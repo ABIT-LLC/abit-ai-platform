@@ -245,6 +245,7 @@ async def pickup_next(project, snapshot, *, bridge, db_path, task_done):
     """Select one exact idle native Task, then ask ERP for a signed handoff."""
     from open_webui.utils import agentic_governance as ledger
     from open_webui.utils.agentic_bridge import digest
+    from open_webui.utils.agentic_owner_worker import native_post_step, native_step
     maximum = concurrency(snapshot)
     rows = snapshot['tasks']
     validate_graph(rows)
@@ -287,9 +288,10 @@ async def pickup_next(project, snapshot, *, bridge, db_path, task_done):
                 'expected_owner_context_sha256': row['owner_context_sha256'],
                 'idempotency_key': 'pickup-' + digest([
                     project, ident, row['task_revision'], row['owner_context_sha256']])[:48]}
-        response = await bridge.erp.request(
-            'POST', '/api/method/abit_ai_assistant.agentic_control.prepare_project_pickup',
-            json=body, headers={'X-ABIT-Agentic-Bridge': bridge.secret})
+        with native_post_step(native_step('prepare-project-pickup', project, ident)):
+            response = await bridge.erp.request(
+                'POST', '/api/method/abit_ai_assistant.agentic_control.prepare_project_pickup',
+                json=body, headers={'X-ABIT-Agentic-Bridge': bridge.secret})
         result = response.get('message') or {}
         if result.get('state') == 'Waiting':
             return result

@@ -171,6 +171,74 @@ class RouteContract(unittest.TestCase):
                 "SELECT state FROM governance_invocation WHERE invocation_id='old-running-0001'"
             ).fetchone()[0], 'running')
 
+    def test_private_worker_allows_only_project_changed_without_roster(self):
+        from open_webui.utils import agentic_governance as ledger
+        from open_webui.utils import agentic_owner_worker as worker
+        from open_webui.utils.agentic_bridge import digest
+
+        self.enable()
+        project = 'PROJ-CANARY-0093'
+        trust = {'project_id': project, 'owner_id': OWNER_A, 'target_id': TARGET}
+
+        def event(kind, task):
+            base = {'schema_version': 1, 'type': kind, 'project': project,
+                    'task': task, 'revision': 'rev-1', 'payload': {},
+                    'source_modified': 'modified-1'}
+            binding = {'protocol_version': 2, 'project_id': project,
+                       'owner_id': OWNER_A, 'target_id': TARGET,
+                       'route_epoch': 2, 'event_body_sha256': digest(base)}
+            body = {**base, 'route_binding': binding}
+            return {**body, 'event_id': 'erp-' + digest(body)}
+
+        first = event('project.changed', '')
+        ledger.receive_v2_event(first, db_path=self.registry.database)
+        self.assertEqual(worker._pending_event(self.registry.database, trust), first)
+        self.assertIsNone(worker._queued_invocation(self.registry.database, trust))
+        ledger.acknowledge_event(first['event_id'], project, actor='fixture',
+                                 db_path=self.registry.database)
+        later = event('task.ready', 'TASK-CANARY-0093')
+        with self.assertRaises(ValueError):
+            ledger.receive_v2_event(later, db_path=self.registry.database)
+        with ledger.connect(self.registry.database) as db:
+            db.execute('INSERT INTO governance_agent VALUES(?,?,?,?,?,?)',
+                       ('wrong-owner-agent', project, 'owner@example.test',
+                        'developer', OWNER_B, 1))
+        with self.assertRaises(worker.WorkerHeld):
+            worker._pending_event(self.registry.database, trust)
+
+    def test_private_native_step_requires_original_and_enabled_epoch(self):
+        from contextlib import nullcontext
+        from open_webui.utils import agentic_erp_channel as channel
+        from open_webui.utils import agentic_owner_worker as worker
+
+        self.enable()
+        trust = {'project_id': 'PROJ-CANARY-0094',
+                 'owner_id': OWNER_A, 'target_id': TARGET}
+        observed = []
+
+        def native_post_operation(*args, **kwargs):
+            observed.append((args, kwargs))
+            return nullcontext()
+
+        with patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}), \
+             patch.object(worker, '_boundary', return_value=(self.registry.database, trust)), \
+             patch.object(channel, 'native_post_operation',
+                          side_effect=native_post_operation, create=True):
+            step = worker.native_step('prepare-project-start', trust['project_id'])
+            with self.assertRaises(worker.WorkerHeld):
+                worker.native_post_step(step)
+            with worker.native_original_scope('erp-original-0001', target_id=TARGET,
+                                              route_epoch=2):
+                with worker.native_post_step(step):
+                    pass
+            self.assertEqual(observed, [
+                (('erp-original-0001', step),
+                 {'target_id': TARGET, 'route_epoch': 2})])
+            with worker.native_original_scope('erp-original-0001', target_id=TARGET,
+                                              route_epoch=1):
+                with self.assertRaises(worker.WorkerHeld):
+                    worker.native_post_step(step)
+
     def test_dot_adapter_reads_pinned_private_roster(self):
         from open_webui.utils import agentic_governance as ledger
         from open_webui.utils import agentic_relay_scope as relay

@@ -605,6 +605,7 @@ async def _fresh(invocation, action, project_gate, config, bridge, profile, adap
 
 async def _approval(bridge, row, action):
     from open_webui.utils.agentic_contracts.validator import action_fingerprint
+    from open_webui.utils.agentic_owner_worker import native_post_step, native_step
 
     args = {
         'project_id': row['erp_project'],
@@ -616,14 +617,16 @@ async def _approval(bridge, row, action):
         'action': action,
         'action_fingerprint': action_fingerprint(action),
     }
-    response = await bridge.erp.request(
-        'POST', RPC + 'get_action_approval', json=args, headers={'X-ABIT-Agentic-Bridge': bridge.secret}
-    )
+    with native_post_step(native_step('get-action-approval', row['invocation_id'], action['action_id'])):
+        response = await bridge.erp.request(
+            'POST', RPC + 'get_action_approval', json=args, headers={'X-ABIT-Agentic-Bridge': bridge.secret}
+        )
     return response.get('message'), args
 
 
 async def execute_action(invocation_id, action, *, project_gate, config, bridge, adapters=None, db_path=None):
     from open_webui.utils.agentic_contracts.validator import authorize_action, schema_errors, action_fingerprint
+    from open_webui.utils.agentic_owner_worker import native_post_step, native_step
 
     errors = schema_errors('action', action)
     if errors:
@@ -693,9 +696,10 @@ async def execute_action(invocation_id, action, *, project_gate, config, bridge,
     try:
         if needs_approval:
             args = {**approval_args, 'approval_id': approval['approval_id']}
-            response = await bridge.erp.request(
-                'POST', RPC + 'consume_action_approval', json=args, headers={'X-ABIT-Agentic-Bridge': bridge.secret}
-            )
+            with native_post_step(native_step('consume-action-approval', invocation_id, ident)):
+                response = await bridge.erp.request(
+                    'POST', RPC + 'consume_action_approval', json=args, headers={'X-ABIT-Agentic-Bridge': bridge.secret}
+                )
             consumed = response.get('message') or {}
             if (
                 consumed.get('consumed') is not True

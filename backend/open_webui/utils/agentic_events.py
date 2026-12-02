@@ -6,6 +6,7 @@ import json
 from open_webui.utils import agentic_governance as ledger
 from open_webui.utils import agentic_controls as controls
 from open_webui.utils.agentic_bridge import digest, RPC
+from open_webui.utils.agentic_owner_worker import native_post_step, native_step
 
 
 async def process_event(
@@ -74,12 +75,13 @@ async def process_event(
             return
         bridge = bridge_factory(config)
         try:
-            response = await bridge.erp.request(
-                'POST',
-                RPC + 'prepare_project_start',
-                json={'project_id': project},
-                headers={'X-ABIT-Agentic-Bridge': bridge.secret},
-            )
+            with native_post_step(native_step('prepare-project-start', project)):
+                response = await bridge.erp.request(
+                    'POST',
+                    RPC + 'prepare_project_start',
+                    json={'project_id': project},
+                    headers={'X-ABIT-Agentic-Bridge': bridge.secret},
+                )
             seed = response.get('message') or {}
             task = seed.get('task_id')
             if not task:
@@ -138,12 +140,13 @@ async def process_event(
         if not current:
             bridge = bridge_factory(config)
             try:
-                response = await bridge.erp.request(
-                    'POST',
-                    RPC + 'prepare_task_start',
-                    json={'project_id': project, 'task_id': task},
-                    headers={'X-ABIT-Agentic-Bridge': bridge.secret},
-                )
+                with native_post_step(native_step('prepare-task-start', project, task)):
+                    response = await bridge.erp.request(
+                        'POST',
+                        RPC + 'prepare_task_start',
+                        json={'project_id': project, 'task_id': task},
+                        headers={'X-ABIT-Agentic-Bridge': bridge.secret},
+                    )
                 prepared = response.get('message') or {}
                 target = prepared.get('target_role')
                 if target not in {'project_manager', 'solution_architect'}:

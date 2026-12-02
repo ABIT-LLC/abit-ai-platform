@@ -1,4 +1,5 @@
 """Isolated release gate and unknown-outcome tests; never touch live Core or ERP."""
+import asyncio
 import base64
 import copy
 import hashlib
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest.mock import patch
 
@@ -23,6 +25,8 @@ spec.loader.exec_module(release)
 CHANNEL_SOURCE = SOURCE.parents[2] / release.CHANNEL_CLIENT_SOURCE
 CHANNEL_BYTES = CHANNEL_SOURCE.read_bytes()
 CHANNEL_RPC_DIGESTS = release.channel_rpc_digests(CHANNEL_SOURCE)
+V2_WSS = 'wss://abit.ai/api/v1/agentic/erp-channel/v2'
+V2_PATH = '/api/v1/agentic/erp-channel/v2'
 
 
 def channel_receipt(value):
@@ -132,17 +136,30 @@ def manifest(commit="a" * 40):
 
 
 def v2_source_bytes(label):
-    if label == "erp_client":
-        return b"""GET_RPCS = frozenset({
-    'abit_ai_assistant.agentic_control.get_project_backlog_capture_v2',
-    'abit_ai_assistant.agentic_control.get_project_backlog_page_v2',
-})
-POST_RPCS = frozenset({
-    'abit_ai_assistant.agentic_control.record_execution_observation',
-})
-V2_WSS = 'wss://abit.ai/api/v1/agentic/erp-channel/v2'
-V2_PATH = '/api/v1/agentic/erp-channel/v2'
-"""
+    if label in {"erp_client", "erp_launcher", "erp_stop"}:
+        real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
+        staged = real.read_text()
+        pins = {
+            "APPROVED_OWNER_ID": "owner-fixture",
+            "APPROVED_ROUTE_EPOCH": 2,
+            **({"APPROVED_TARGET_ID": "target-fixture",
+                "APPROVED_CONFIG_PATH": "/srv/erp/channel-v2-separate/config.json",
+                "APPROVED_CONTROL_TOKEN_PATH": "/srv/erp/channel-v2-separate/control-token"}
+               if label != "erp_stop" else {}),
+            **({"APPROVED_CLIENT_PATH":
+                "/srv/erp/channel-v2-separate/erp_channel_client_v2.py"}
+               if label == "erp_launcher" else {}),
+        }
+        for name, value in pins.items():
+            old = name + " = None"
+            assert staged.count(old) == 1, (label, name)
+            staged = staged.replace(old, name + " = " + repr(value), 1)
+        return staged.encode()
+    if label == "core_erp_runtime":
+        return b"from pathlib import Path\nV2_CONTROL_FILE = Path('/srv/abit/config/channel-control-v2')\n"
+    real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
+    if real.is_file():
+        return real.read_bytes()
     sha = lambda name: hashlib.sha256(name.encode()).hexdigest()
     if label == "core_app":
         return b"""from pathlib import Path
@@ -151,10 +168,16 @@ APPROVED_WEBUI_DATABASE_URL = 'sqlite:////srv/abit/data/webui.db'
 APPROVED_CONTROL_TOKEN_FILE = Path('/srv/abit/config/control-token-v2')
 APPROVED_ERP_CONFIG_FILE = Path('/srv/abit/config/erp-v2.json')
 APPROVED_OWNER_UID = 1000
+EVENT_PATH = '/events/v2'
 """
     if label == "core_gateway":
         return (f"""from pathlib import Path
 V2_TARGET_ID = 'target-fixture'
+V2_EVENT_PROJECT_ID = 'PROJ-fixture'
+V2_EVENT_OWNER_ID = 'owner-fixture'
+V2_EVENT_SECRET_FILE = Path('/srv/abit/config/erp-event-v2-key')
+V2_EVENT_SECRET_SHA256 = '{sha("event_secret_sha256")}'
+V2_EVENT_OLD_LEDGER_PATH = Path('/srv/abit/old-data/agentic-governance.sqlite')
 V2_SIGNING_KEY_FILE = Path('/srv/abit/config/owner-signing-key')
 V2_SIGNING_KEY_SHA256 = '{sha("signing_public_sha256")}'
 V2_EDGE_KEY_FILE = Path('/srv/abit/config/edge-secret')
@@ -168,6 +191,8 @@ V2_RECEIPT_READ_TOKEN_SHA256 = '{sha("receipt_read_token_sha256")}'
 PUBLIC_TRUST_FILE = Path('/srv/abit/config/owner-public.json')
 PUBLIC_TARGET_ID = 'target-fixture'
 PUBLIC_KEY_SHA256 = '{sha("primary_public_pin_sha256")}'
+RECEIPT_READ_TOKEN_FILE = Path('/srv/abit/config/receipt-token')
+RECEIPT_READ_TOKEN_SHA256 = '{sha("receipt_read_token_sha256")}'
 """).encode()
     return ("v2 source " + label + "\n").encode()
 
@@ -175,17 +200,6 @@ PUBLIC_KEY_SHA256 = '{sha("primary_public_pin_sha256")}'
 def v2_manifest():
     value = manifest()
     value["execution_architecture"]["owner_route_protocol"] = 2
-    client_bytes = v2_source_bytes("erp_client")
-    value["erp_channel_client"]["source_sha256"] = hashlib.sha256(client_bytes).hexdigest()
-    value["erp_channel_client"].update({
-        "get_rpcs_sha256": release.sha256_bytes(release.canonical_json(sorted({
-            "abit_ai_assistant.agentic_control.get_project_backlog_capture_v2",
-            "abit_ai_assistant.agentic_control.get_project_backlog_page_v2",
-        }))),
-        "post_rpcs_sha256": release.sha256_bytes(release.canonical_json([
-            "abit_ai_assistant.agentic_control.record_execution_observation",
-        ])),
-    })
     source_hashes = {label: hashlib.sha256(v2_source_bytes(label)).hexdigest()
                      for label in release.V2_SOURCE_PATHS}
     image_roles = release.V2_ERP_IMAGE_ROLES
@@ -227,6 +241,12 @@ def v2_manifest():
             "owner_uid": 1000, "ledger_path": "/srv/abit/data/agentic-governance.sqlite",
             "webui_database_url": "sqlite:////srv/abit/data/webui.db",
             "control_token_path": "/srv/abit/config/control-token-v2",
+            "erp_v2_control_token_path": "/srv/abit/config/channel-control-v2",
+            "event_project_id": "PROJ-fixture",
+            "event_route_path": "/api/v1/agentic/events/v2",
+            "event_secret_path": "/srv/abit/config/erp-event-v2-key",
+            "event_secret_sha256": hashlib.sha256(b"event_secret_sha256").hexdigest(),
+            "old_ledger_path": "/srv/abit/old-data/agentic-governance.sqlite",
             "erp_config_path": "/srv/abit/config/erp-v2.json",
             "signing_key_path": "/srv/abit/config/owner-signing-key",
             "edge_key_path": "/srv/abit/config/edge-secret",
@@ -245,7 +265,7 @@ def v2_manifest():
             "legacy_service": value["erp_channel_client"]["remote_unit"],
             "legacy_preserved": True,
             "endpoint": "/api/v1/agentic/erp-channel/v2",
-            "module_path": "/srv/erp/channel-v2-separate/erp_channel_client.py",
+            "module_path": "/srv/erp/channel-v2-separate/erp_channel_client_v2.py",
             "launcher_path": "/srv/erp/channel-v2-separate/run_client_v2.py",
             "stop_path": "/srv/erp/channel-v2-separate/stop_client_v2.py",
             "unit_path": "/etc/systemd/system/abit-erp-agentic-channel-v2.service",
@@ -359,7 +379,31 @@ class ReleaseControllerTests(unittest.TestCase):
         return {
             "operator_recovery": {"owner_route_v2_readback": {
                 **core, "source_sha256": plan["source_sha256"],
-                "lease_preservation_verified": True, "old_primary_running": True}},
+                "lease_preservation_verified": True, "old_primary_running": True,
+                "erp_v2_control_token_readback_sha256": guest["control_token_sha256"],
+                "old_project_invisible_verified": True,
+                "new_ledger_private_verified": True,
+                "event_route_verified": True,
+                "event_secret_readback_sha256": core["event_secret_sha256"],
+                "old_primary_pid": 4312,
+                "old_primary_start_ticks": 987654321,
+                "old_primary_cmdline_sha256": hashlib.sha256(
+                    b"primary-cmdline").hexdigest(),
+                "old_primary_observed_at_unix": int(time.time()),
+                "old_primary_data_dir": str(Path(core["old_ledger_path"]).parent),
+                "old_primary_launcher_path":
+                    "/srv/abit-dev-linux/abit-ai/deployment/run-production.py",
+                "old_primary_launcher_sha256":
+                    plan["source_sha256"]["core_legacy_launcher"],
+                "old_primary_unit_sha256":
+                    plan["source_sha256"]["core_legacy_unit"],
+                "old_primary_open_ledger_path": core["old_ledger_path"],
+                "old_primary_ledger_dev_inode_sha256": hashlib.sha256(
+                    b"primary-dev-inode").hexdigest(),
+                "old_primary_service_pid_verified": True,
+                "old_primary_pid_stable_during_readback": True,
+                "old_primary_open_fd_verified": True,
+                "worker_old_project_recheck_verified": True}},
             "erp_channel_client": {"owner_route_v2_readback": {
                 **guest, "channel_connected": True,
                 "same_session_binding_verified": True,
@@ -376,7 +420,27 @@ class ReleaseControllerTests(unittest.TestCase):
                 "images": plan["images"], "containers": plan["containers"],
                 "site": plan["site"], "three_image_artifacts_verified": True,
                 "eight_container_readback_verified": True,
-                "legacy_site_records_preserved": True}},
+                "legacy_site_records_preserved": True,
+                "event_install": {
+                    "project_id": core["event_project_id"],
+                    "config_key": "abit_agentic_v2_event_routes",
+                    "secret_key": "abit_agentic_v2_event_secret",
+                    "route": {
+                        "project_id": core["event_project_id"],
+                        "owner_id": core["owner_id"],
+                        "target_id": core["target_id"],
+                        "route_epoch": core["route_epoch"],
+                    },
+                    "secret_sha256": core["event_secret_sha256"],
+                    "route_installed_verified": True,
+                    "secret_installed_verified": True,
+                    "project_absent_before_install": True,
+                    "project_absent_at_readback": True,
+                    "v1_outbox_absent": True,
+                    "outbox_project_route_absent": True,
+                    "route_install_readback_sha256": hashlib.sha256(
+                        b"route-installed-before-project").hexdigest(),
+                }}},
             "backup": {"erp_site_v2": {
                 "host_id": guest["host_id"], "site_id": guest["site_id"],
                 "before_snapshot_sha256": plan["site"]["before_snapshot_sha256"],
@@ -399,6 +463,14 @@ class ReleaseControllerTests(unittest.TestCase):
             ("old primary", lambda m: m["owner_route_v2"]["core"].update(primary_preserved=False)),
             ("lease", lambda m: m["owner_route_v2"]["core"].update(
                 primary_lease_snapshot_sha256="0" * 64)),
+            ("Core WSS token path overlap", lambda m: m["owner_route_v2"]["core"].update(
+                erp_v2_control_token_path=m["owner_route_v2"]["core"]["control_token_path"])),
+            ("event project", lambda m: m["owner_route_v2"]["core"].update(
+                event_project_id="unscoped")),
+            ("old ledger", lambda m: m["owner_route_v2"]["core"].update(
+                old_ledger_path=m["owner_route_v2"]["core"]["ledger_path"])),
+            ("event key overlap", lambda m: m["owner_route_v2"]["core"].update(
+                event_secret_path=m["owner_route_v2"]["core"]["signing_key_path"])),
             ("listener", lambda m: m["owner_route_v2"]["core"].update(listen_host="0.0.0.0")),
             ("worker", lambda m: m["owner_route_v2"]["core"].update(dedicated_worker=False)),
             ("pin", lambda m: m["owner_route_v2"]["core"]["trust"].update(
@@ -442,6 +514,199 @@ class ReleaseControllerTests(unittest.TestCase):
                 with self.assertRaises(release.ReleaseBlocked):
                     release.load_manifest(path, digest)
 
+    def test_separate_v2_client_keeps_native_allowlist_and_fails_closed_without_pins(self):
+        client_path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_client"]
+        spec = importlib.util.spec_from_file_location("orch21_guest_v2_fixture", client_path)
+        client = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = client
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        with patch.dict(sys.modules, {'httpx': types.ModuleType('httpx'),
+                                      'websockets': types.ModuleType('websockets')}):
+            spec.loader.exec_module(client)
+        self.assertEqual(release.channel_rpc_digests(client_path), CHANNEL_RPC_DIGESTS)
+        self.assertEqual((client.MAX_BODY, client.MAX_FRAME, client.MAX_CONCURRENCY),
+                         (3_000_000, 4 * 1024 * 1024, 8))
+        self.assertEqual(client.V2_WSS, V2_WSS)
+        self.assertEqual(client.V2_PATH, V2_PATH)
+        self.assertEqual(client.APPROVED_OWNER_ID, None)
+        self.assertEqual(client.APPROVED_TARGET_ID, None)
+        self.assertEqual(client.APPROVED_ROUTE_EPOCH, None)
+        with self.assertRaisesRegex(ValueError, "reviewed fixed native localhost identity"):
+            client.ClientConfig(
+                bridge_id="bridge-fixture", local_base="http://127.0.0.1:8000",
+                native_token_file="/tmp/native", control_token_file="/tmp/control",
+                owner_id="owner-fixture", target_id="target-fixture", route_epoch=2)
+        with self.assertRaisesRegex(ValueError, "Approved v2 channel config path"):
+            asyncio.run(client.main("/tmp/config"))
+        with patch.object(client, "APPROVED_OWNER_ID", "owner-fixture"), \
+             patch.object(client, "APPROVED_TARGET_ID", "target-fixture"), \
+             patch.object(client, "APPROVED_ROUTE_EPOCH", 2), \
+             patch.object(client, "APPROVED_CONFIG_PATH", "/tmp/config"), \
+             patch.object(client, "APPROVED_CONTROL_TOKEN_PATH", "/tmp/control"):
+            fields = dict(
+                bridge_id="bridge-fixture", local_base="http://127.0.0.1:8000",
+                native_token_file="/tmp/native", control_token_file="/tmp/control",
+                owner_id="owner-fixture", target_id="target-fixture", route_epoch=2)
+            config = client.ClientConfig(**fields)
+            self.assertEqual(client.NativeERPChannelClient(config).channel_url, V2_WSS)
+            loopback = "ws://127.0.0.1:8891" + V2_PATH
+            self.assertEqual(client.NativeERPChannelClient(
+                config, _test_channel_url=loopback).channel_url, loopback)
+            for wrong in (
+                {**fields, "owner_id": "other-owner"},
+                {**fields, "target_id": "other-target"},
+                {**fields, "route_epoch": True},
+                {**fields, "protocol_version": 1},
+                {**fields, "control_token_file": "/tmp/v1-control"},
+            ):
+                with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                    client.ClientConfig(**wrong)
+            for url in ("ws://127.0.0.1:8891/api/v1/agentic/erp-channel",
+                        loopback + "?alternate=1", "ws://outside.example" + V2_PATH):
+                with self.subTest(url=url), self.assertRaises(ValueError):
+                    client.NativeERPChannelClient(config, _test_channel_url=url)
+
+    def test_v2_guest_hello_is_target_bound_and_transport_bounded(self):
+        client_path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_client"]
+        spec = importlib.util.spec_from_file_location("orch21_guest_v2_handshake", client_path)
+        client = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = client
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        with patch.dict(sys.modules, {'httpx': types.ModuleType('httpx'),
+                                      'websockets': types.ModuleType('websockets')}):
+            spec.loader.exec_module(client)
+
+        class IdentityResponse:
+            status_code = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def aiter_bytes(self):
+                yield b'{"message":"ai-developer@abitcons.com"}'
+
+        class FakeHTTP:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            def stream(self, method, path, **_):
+                self.identity_request = (method, path)
+                return IdentityResponse()
+
+        class FakeChannel:
+            def __init__(self):
+                self.sent = []
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_):
+                return False
+
+            async def send(self, value):
+                self.sent.append(json.loads(value))
+
+            async def recv(self):
+                return json.dumps({"type": "ready", "protocol_version": 2,
+                                   "target_id": "target-fixture"})
+
+            def __aiter__(self):
+                async def empty():
+                    if False:
+                        yield None
+                return empty()
+
+        observed = {}
+        http = FakeHTTP()
+        channel = FakeChannel()
+
+        def connect(url, **kwargs):
+            observed["url"] = url
+            observed["kwargs"] = kwargs
+            return channel
+
+        def secret(path):
+            if path == "/tmp/native":
+                return json.dumps({
+                    "schema_version": 1, "erp_user": client.SERVICE_USER,
+                    "api_key": "api_key_12345678", "api_secret": "api_secret_12345678",
+                })
+            if path == "/tmp/control":
+                return "c" * 32
+            raise AssertionError("unexpected credential path")
+
+        with patch.object(client, "APPROVED_OWNER_ID", "owner-fixture"), \
+             patch.object(client, "APPROVED_TARGET_ID", "target-fixture"), \
+             patch.object(client, "APPROVED_ROUTE_EPOCH", 2), \
+             patch.object(client, "APPROVED_CONTROL_TOKEN_PATH", "/tmp/control"), \
+             patch.object(client, "private_text", side_effect=secret), \
+             patch.object(client.httpx, "AsyncClient", return_value=http, create=True), \
+             patch.object(client.websockets, "connect", side_effect=connect, create=True):
+            config = client.ClientConfig(
+                bridge_id="bridge-fixture", local_base="http://127.0.0.1:8000",
+                native_token_file="/tmp/native", control_token_file="/tmp/control",
+                owner_id="owner-fixture", target_id="target-fixture", route_epoch=2)
+            asyncio.run(client.NativeERPChannelClient(config).run_once())
+        self.assertEqual(http.identity_request,
+                         ("GET", "/api/method/frappe.auth.get_logged_user"))
+        self.assertEqual(observed["url"], V2_WSS)
+        self.assertEqual(channel.sent, [{
+            "type": "hello", "protocol_version": 2, "bridge_id": "bridge-fixture",
+            "site": client.SITE, "service_user": client.SERVICE_USER,
+            "target_id": "target-fixture",
+        }])
+        self.assertEqual(observed["kwargs"]["max_size"], 4 * 1024 * 1024)
+        self.assertEqual(observed["kwargs"]["max_queue"], 8)
+        self.assertIsNone(observed["kwargs"]["proxy"])
+        self.assertIsNone(observed["kwargs"]["compression"])
+
+    def test_v2_deployment_sources_are_separate_and_remain_held(self):
+        repo = SOURCE.parents[2]
+        path = lambda label: repo / release.V2_SOURCE_PATHS[label]
+        self.assertNotEqual(path("erp_client"), CHANNEL_SOURCE)
+        self.assertNotEqual(release.sha256_file(path("erp_client")),
+                            release.sha256_file(CHANNEL_SOURCE))
+        config = json.loads(path("erp_config_contract").read_text())
+        self.assertEqual(config["properties"]["protocol_version"], {"const": 2})
+        self.assertEqual(set(config["required"]), set(config["properties"]))
+        self.assertFalse(config["additionalProperties"])
+        for label, launcher in (("core_unit", "run-owner-route-v2.py"),
+                                ("core_worker_unit", "run-owner-worker-v2.py"),
+                                ("erp_unit", "run_client_v2.py")):
+            text = path(label).read_text()
+            self.assertIn("ExecStart=", text)
+            self.assertIn(launcher, text)
+            self.assertIn("Restart=no", text)
+            self.assertNotIn("ExecStop=", text)
+        proxy = path("proxy").read_text()
+        self.assertIn("location = " + V2_PATH, proxy)
+        self.assertIn('if ($http_upgrade != "websocket") { return 403; }', proxy)
+        self.assertIn("return 503;", proxy)
+        self.assertNotIn("proxy_pass", proxy)
+        rollback = json.loads(path("erp_rollback_plan").read_text())
+        self.assertEqual(rollback["action"], "remove_new_v2_only")
+        self.assertEqual(set(rollback["restore_erp_image_roles"]),
+                         release.V2_ERP_IMAGE_ROLES)
+        self.assertEqual(set(rollback["preserve_erp_container_roles"]),
+                         {"db", "redis_cache", "redis_queue", "websocket"})
+        self.assertIn(release.CORE_SERVICE, rollback["preserve_services"])
+        self.assertIn("abit-erp-agentic-channel.service", rollback["preserve_services"])
+        self.assertFalse(rollback["automatic_replay"])
+        self.assertEqual(rollback["uncertain_outcome"],
+                         "hold_for_original_receipt_reconciliation")
+        for label in ("erp_client", "erp_launcher", "erp_stop"):
+            self.assertIsNone(release._v2_source_literal(path(label), "APPROVED_OWNER_ID"))
+        worker = path("core_worker_launcher").read_text()
+        self.assertIn("raise SystemExit", worker)
+        self.assertNotIn("subprocess", worker)
+        self.assertIsNone(release.APPROVED_CORE_ACTIVATION)
+
     def test_v2_source_inventory_requires_exact_reviewed_files(self):
         _, source, _, _, _, _ = self.files()
         value = v2_manifest()
@@ -461,6 +726,33 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseBlocked, "source pin differs: core_app.APPROVED_OWNER_UID"):
             release.verify_v2_release_sources(alternate, source)
         pin_path.write_bytes(original)
+        v2_client = repo / release.V2_SOURCE_PATHS["erp_client"]
+        v2_original = v2_client.read_bytes()
+        changed_rpc = v2_original.replace(
+            b"frappe.client.get_value", b"frappe.client.get_value_extra", 1)
+        self.assertNotEqual(changed_rpc, v2_original)
+        v2_client.write_bytes(changed_rpc)
+        alternate = copy.deepcopy(value)
+        altered_sha = hashlib.sha256(changed_rpc).hexdigest()
+        alternate["owner_route_v2"]["source_sha256"]["erp_client"] = altered_sha
+        alternate["owner_route_v2"]["guest"]["module_sha256"] = altered_sha
+        with self.assertRaisesRegex(release.ReleaseBlocked, "native RPC allowlists differ"):
+            release.verify_v2_release_sources(alternate, source)
+        v2_client.write_bytes(v2_original)
+        operator_contract = repo / release.V2_SOURCE_PATHS["activation_contract"]
+        contract_original = operator_contract.read_bytes()
+        changed_contract = contract_original.replace(
+            b'"old_primary_stop_allowed": false',
+            b'"old_primary_stop_allowed": true')
+        self.assertNotEqual(changed_contract, contract_original)
+        operator_contract.write_bytes(changed_contract)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["activation_contract"] = (
+            hashlib.sha256(changed_contract).hexdigest())
+        with self.assertRaisesRegex(
+                release.ReleaseBlocked, "operator sequence or unknown-outcome hold"):
+            release.verify_v2_release_sources(alternate, source)
+        operator_contract.write_bytes(contract_original)
         changed = repo / release.V2_SOURCE_PATHS["core_unit"]
         changed.write_bytes(b"changed unit")
         with self.assertRaisesRegex(release.ReleaseBlocked, "hash changed: core_unit"):
@@ -478,6 +770,34 @@ class ReleaseControllerTests(unittest.TestCase):
             ("epoch", "operator_recovery", "owner_route_v2_readback", "route_epoch", 3),
             ("lease", "operator_recovery", "owner_route_v2_readback",
              "primary_lease_snapshot_sha256", "0" * 64),
+            ("Core WSS token byte hash", "operator_recovery", "owner_route_v2_readback",
+             "erp_v2_control_token_readback_sha256", "0" * 64),
+            ("old project", "operator_recovery", "owner_route_v2_readback",
+             "old_project_invisible_verified", False),
+            ("private new ledger", "operator_recovery", "owner_route_v2_readback",
+             "new_ledger_private_verified", False),
+            ("ERP event route", "operator_recovery", "owner_route_v2_readback",
+             "event_route_verified", False),
+            ("ERP event key bytes", "operator_recovery", "owner_route_v2_readback",
+             "event_secret_readback_sha256", "0" * 64),
+            ("primary PID", "operator_recovery", "owner_route_v2_readback",
+             "old_primary_pid", True),
+            ("primary start ticks", "operator_recovery", "owner_route_v2_readback",
+             "old_primary_start_ticks", 0),
+            ("primary stale PID", "operator_recovery", "owner_route_v2_readback",
+             "old_primary_observed_at_unix", int(time.time()) - 301),
+            ("primary launcher SHA", "operator_recovery", "owner_route_v2_readback",
+             "old_primary_launcher_sha256", "0" * 64),
+            ("primary cmdline SHA", "operator_recovery", "owner_route_v2_readback",
+             "old_primary_cmdline_sha256", "bad"),
+            ("primary PID drift", "operator_recovery", "owner_route_v2_readback",
+             "old_primary_pid_stable_during_readback", False),
+            ("primary open ledger", "operator_recovery", "owner_route_v2_readback",
+             "old_primary_open_ledger_path", "/other/agentic-governance.sqlite"),
+            ("primary FD proof", "operator_recovery", "owner_route_v2_readback",
+             "old_primary_open_fd_verified", False),
+            ("worker old-project fence", "operator_recovery", "owner_route_v2_readback",
+             "worker_old_project_recheck_verified", False),
             ("binding", "erp_channel_client", "owner_route_v2_readback",
              "same_session_binding_verified", False),
             ("legacy", "erp_channel_client", "owner_route_v2_readback",
@@ -513,6 +833,23 @@ class ReleaseControllerTests(unittest.TestCase):
                 candidate[kind][section][key] = wrong
                 with self.assertRaises(release.ReleaseBlocked):
                     release.verify_v2_release_readbacks(candidate, value)
+        for key, wrong in (
+            ("route_installed_verified", False),
+            ("secret_installed_verified", False),
+            ("project_absent_before_install", False),
+            ("project_absent_at_readback", False),
+            ("v1_outbox_absent", False),
+            ("outbox_project_route_absent", False),
+            ("secret_sha256", "0" * 64),
+            ("route_install_readback_sha256", "bad"),
+        ):
+            with self.subTest(event_install=key):
+                candidate = copy.deepcopy(receipts)
+                candidate["erp_dependencies"]["owner_route_v2_readback"][
+                    "event_install"][key] = wrong
+                with self.assertRaisesRegex(
+                        release.ReleaseBlocked, "event route was not proven before Project creation"):
+                    release.verify_v2_release_readbacks(candidate, value)
         bool_container = copy.deepcopy(receipts)
         bool_container["erp_dependencies"]["owner_route_v2_readback"]["containers"]["db"]["preserved"] = 1
         with self.assertRaisesRegex(release.ReleaseBlocked, "image/container/site"):
@@ -530,10 +867,24 @@ class ReleaseControllerTests(unittest.TestCase):
 
     def test_v2_canary_binds_saved_original_digests_and_one_erp_result(self):
         value = v2_manifest()
-        required = {"dot_scope": {"job_id": "job-fixture", "invocation_id": "inv-fixture"}}
+        required = {
+            "dot_scope": {"job_id": "job-fixture", "invocation_id": "inv-fixture"},
+            "erp_dependencies": self.v2_receipts(value)["erp_dependencies"],
+        }
         core = value["owner_route_v2"]["core"]
         receipt = {
             "owner_id": core["owner_id"], "target_id": core["target_id"],
+            "project_id": core["event_project_id"],
+            "event_route_install_readback_sha256": required["erp_dependencies"][
+                "owner_route_v2_readback"]["event_install"]["route_install_readback_sha256"],
+            "event_id": "erp-" + hashlib.sha256(b"first-event").hexdigest(),
+            "project_route_pin_sha256": hashlib.sha256(b"project-route").hexdigest(),
+            "outbox_route_sha256": hashlib.sha256(b"outbox-route").hexdigest(),
+            "outbox_sha256": hashlib.sha256(b"outbox").hexdigest(),
+            "first_event_project_pin_created": True,
+            "outbox_route_choice_pinned": True,
+            "legacy_v1_event_absent": True,
+            "v2_event_ack_verified": True,
             "route_epoch": core["route_epoch"], "session_id": "session-fixture",
             "action_key": "action-fixture", "operation": "record_result",
             "job_id": "job-fixture",
@@ -556,6 +907,16 @@ class ReleaseControllerTests(unittest.TestCase):
             ("job_id", "other"),
             ("invocation_id", "other"), ("site_id", "other"),
             ("deployed_app_commit", "f" * 40),
+            ("project_id", "PROJ-other"),
+            ("event_route_install_readback_sha256", "0" * 64),
+            ("event_id", "erp-invalid"),
+            ("project_route_pin_sha256", "0" * 64),
+            ("outbox_route_sha256", "0" * 64),
+            ("outbox_sha256", "0" * 64),
+            ("first_event_project_pin_created", False),
+            ("outbox_route_choice_pinned", False),
+            ("legacy_v1_event_absent", False),
+            ("v2_event_ack_verified", False),
             ("session_binding_sha256", "0" * 64),
             ("packet_sha256", "0" * 64), ("handoff_sha256", "0" * 64),
             ("result_sha256", "0" * 64), ("original_receipt_sha256", "0" * 64),
@@ -576,7 +937,7 @@ class ReleaseControllerTests(unittest.TestCase):
         value["runtime_root"] = base["runtime_root"]
         value["files"] = base["files"]
         staged_client = source.parents[1] / release.CHANNEL_CLIENT_SOURCE
-        staged_client.write_bytes(v2_source_bytes("erp_client"))
+        self.assertEqual(staged_client.read_bytes(), CHANNEL_BYTES)
         path, digest = self.package(value)
         with patch.object(release, "verify_source_identity", return_value=value["worktree"]["head"]):
             result = release.preflight(path, digest, self.root, self.root, source,
@@ -584,6 +945,26 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertFalse(result["ready"])
         self.assertTrue(any("v2 staged source is missing: core_app" in item
                             for item in result["blockers"]))
+
+    def test_v2_preflight_cannot_use_old_core_adapter_even_with_all_source_staged(self):
+        base, source, _, _, _, _ = self.files()
+        value = v2_manifest()
+        value["runtime_root"] = base["runtime_root"]
+        value["files"] = base["files"]
+        repo = source.parents[1]
+        for label, rel in release.V2_SOURCE_PATHS.items():
+            path = repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(v2_source_bytes(label))
+        path, digest = self.package(value)
+        with patch.object(release, "verify_source_identity",
+                          return_value=value["worktree"]["head"]), \
+             patch.object(release, "APPROVED_CORE_ACTIVATION", object()):
+            result = release.preflight(path, digest, self.root, self.root, source,
+                                       check_services=False)
+        self.assertFalse(result["ready"])
+        self.assertIn("approved separate owner-route v2 activation/rollback adapter is unavailable",
+                      result["blockers"])
 
     def test_v2_never_enters_legacy_stop_start_controller(self):
         value, source, _, _, _, _ = self.files()

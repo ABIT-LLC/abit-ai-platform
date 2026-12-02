@@ -108,3 +108,79 @@ Keep credentials, databases, browser profiles, model files and backups out of Gi
 - https://docs.ollama.com/linux
 - https://docs.ollama.com/faq
 - https://github.com/ollama/ollama/releases/tag/v0.40.13
+
+
+## ORCH-21 protocol-2 source staging
+
+The separate Core owner route and ERP guest protocol-2 source files in this
+directory are review artifacts. They do not install or start a service. The
+existing `abit-ai.service`, serving ERP protocol-1 unit, ERP site, and
+historical leases remain in place.
+
+The Core `run-owner-route-v2.py` launcher selects only
+`open_webui.owner_route_only` on loopback 127.0.0.1:8891. Its backend source
+pins for the authoritative ledger, WebUI database, UID, control/config files,
+signing key, edge key, receipt token, target and public trust remain unset.
+The separate worker launcher exits without claiming work; its reviewed worker
+module and owner/epoch transaction contract are still absent. No unit depends
+on, stops, or restarts the old primary.
+
+The guest `erp_channel_client_v2.py` is a separate native HTTP allowlist
+client. It uses only the fixed
+`wss://abit.ai/api/v1/agentic/erp-channel/v2` endpoint and sends protocol 2
+plus the source-pinned target in its hello. The 3,000,000 byte body,
+4 MiB frame and eight-request concurrency limits are unchanged. Its source
+owner/target/epoch, private config path and control-token path are deliberately
+unset. The private config contract is
+`agentic-gateway/erp_channel_v2-config.schema.json`; no token or ERP API key
+belongs in Git. The v2 unit proposes a separate service identity and path,
+which require an actual guest-host readback before approval. The direct stop
+script has no stop authority; only the signed operator route may stop v2.
+
+`owner-route-v2-proxy.conf` denies non-WebSocket HTTP and holds WebSocket
+upgrades with 503 until a verified upstream and proxy test are source-pinned.
+`owner-route-v2-erp-rollback.json` names only the new v2 services and the
+three ERP application image roles. It preserves the four data/ancillary
+containers, old Core and old ERP channel, and requires original-outcome
+reconciliation and an ERP site backup/restore probe. It performs no action.
+
+The controller's `owner_route_v2` plan must pin every source hash, separate
+guest module/config/token, three image roles, eight container identities,
+same owner/target/epoch, and signed independent readbacks. The Core-side v2 WSS control-token file is separately source-pinned in
+`agentic_erp_runtime.py`. Its signed byte-hash readback must equal the
+guest-local control-token digest. The primary Core receipt-read token path
+and digest are separate source pins. The ERP event source holds one new
+`PROJ-*` ID, matching owner and target, an independent event-secret path
+and digest, and the actual old primary ledger path.
+
+Before any canary Project is created, the ERP site must have the exact
+`abit_agentic_v2_event_routes` entry
+`{project_id, owner_id, target_id, route_epoch}` and the distinct
+`abit_agentic_v2_event_secret` installed. Signed readback must show that
+this Project and its v1 outbox/project route were absent when the v2 route
+was installed. The new Core ledger/roster must be private and the Project
+must be absent from the old primary roster, inbox and invocation tables.
+The old ledger path must be proved from the running `abit-ai.service`
+MainPID, start ticks, source-matching launcher/unit, command digest,
+DATA_DIR and open ledger file identity. A changed PID or ledger identity
+holds activation. The dedicated worker must recheck old-Project
+invisibility before each side effect.
+
+After a separately approved v2 adapter exists, its operator journal must
+record the original immutable command before each owner/epoch CAS, guest
+start, proxy change and ERP image operation. Unknown acknowledgements
+permit only original-command readback and hold; they never authorize a
+second mutation. A first event must atomically create the immutable ERP
+`outbox_project_route`, `outbox_route` and outbox, then the canary
+receipt must bind those digests, the exact earlier route-install readback,
+same owner/target/epoch/session, original packet/handoff/result/receipt,
+one ERP result and zero duplicates. Rollback must hold the new route,
+reconcile unknown operations, stop only v2 units, restore the three
+application images from exact artifacts, and preserve old Core/v1 channel,
+data containers and historical records.
+
+The existing
+stop/start `apply_release` and acceptance path reject protocol 2. A separate
+approved operator adapter, completed worker and proxy, reviewed production
+pins, signed backup/QA/approval receipts, and an exact deployed canary are
+still required before release.

@@ -43,21 +43,51 @@ ALL_RECEIPTS = {**REQUIRED_RECEIPTS, **POST_RELEASE_RECEIPTS}
 CORE_SERVICE = "abit-ai.service"
 PROTECTED_SERVICES = ("aibit-linux-relay-watchdog.service", "abit-ai-erp-review-qa.service")
 CHANNEL_CLIENT_SOURCE = "deployment/linux/abit-ai/agentic-gateway/erp_channel_client.py"
-# A separate v2 route requires these exact source-controlled units/proxy. They
-# are intentionally absent until reviewed implementation; preflight must hold.
+# A separate v2 route requires this exact source-controlled inventory. Some
+# files are held templates; source pins, signed readbacks and a v2 adapter are
+# still required. Presence of an artifact never authorizes activation.
 V2_SOURCE_PATHS = {
     "core_app": "backend/open_webui/owner_route_only.py",
     "core_gateway": "backend/open_webui/routers/agentic_owner_gateway.py",
     "core_primary": "backend/open_webui/utils/agentic_relay_scope_v2.py",
+    "core_erp_runtime": "backend/open_webui/utils/agentic_erp_runtime.py",
+    "core_legacy_unit": "deployment/linux/abit-ai/abit-ai.service",
+    "core_legacy_launcher": "deployment/linux/abit-ai/run-production.py",
+    "core_launcher": "deployment/linux/abit-ai/run-owner-route-v2.py",
+    "core_worker_launcher": "deployment/linux/abit-ai/run-owner-worker-v2.py",
     "core_unit": "deployment/linux/abit-ai/abit-ai-owner-route-v2.service",
     "core_worker_unit": "deployment/linux/abit-ai/abit-ai-owner-worker-v2.service",
-    "erp_client": CHANNEL_CLIENT_SOURCE,
+    "erp_client": "deployment/linux/abit-ai/agentic-gateway/erp_channel_client_v2.py",
+    "erp_config_contract": "deployment/linux/abit-ai/agentic-gateway/erp_channel_v2-config.schema.json",
     "erp_unit": "deployment/linux/abit-ai/abit-erp-agentic-channel-v2.service",
     "erp_launcher": "deployment/linux/abit-ai/agentic-gateway/run_client_v2.py",
     "erp_stop": "deployment/linux/abit-ai/agentic-gateway/stop_client_v2.py",
     "proxy": "deployment/linux/abit-ai/owner-route-v2-proxy.conf",
     "erp_rollback_plan": "deployment/linux/abit-ai/owner-route-v2-erp-rollback.json",
+    "activation_contract": "deployment/linux/abit-ai/owner-route-v2-operator-contract.json",
 }
+V2_ACTIVATION_SEQUENCE = (
+    "verify_exact_source_and_signed_role_receipts",
+    "prove_old_primary_pid_start_cmdline_launcher_and_open_ledger",
+    "prove_old_project_absent_from_primary_roster_inbox_invocations_and_v1_outbox",
+    "backup_core_and_erp_site_with_restore_probe",
+    "stage_three_erp_application_images_and_eight_container_readback",
+    "install_erp_v2_route_and_independent_secret_before_project",
+    "create_private_v2_core_ledger_roster_and_held_owner_route",
+    "install_separate_core_route_worker_guest_and_wss_proxy",
+    "prove_same_owner_target_epoch_and_worker_pre_effect_fence",
+    "enable_held_route_with_original_command_id_and_epoch_cas",
+    "create_distinct_canary_project_and_first_immutable_v2_event_pin",
+    "verify_original_packet_handoff_receipt_one_erp_result_zero_duplicates",
+)
+V2_ROLLBACK_SEQUENCE = (
+    "reconcile_original_uncertain_command_without_replay",
+    "hold_v2_owner_route_with_new_epoch_cas",
+    "stop_only_new_v2_guest_worker_and_route_units",
+    "restore_three_erp_application_images_from_pinned_artifacts",
+    "verify_eight_container_roles_and_preserved_site_records",
+    "verify_old_primary_and_legacy_erp_channel_still_running",
+)
 V2_ERP_IMAGE_ROLES = frozenset(("backend_worker", "scheduler", "frontend"))
 V2_ERP_CONTAINER_ROLES = frozenset((
     "backend", "agentic_governance_worker", "scheduler", "frontend",
@@ -488,6 +518,8 @@ def verify_v2_release_plan(manifest: dict) -> dict:
                  "service", "worker_service", "primary_service", "primary_preserved",
                  "primary_lease_snapshot_sha256", "owner_uid", "ledger_path",
                  "webui_database_url", "control_token_path", "erp_config_path",
+                 "erp_v2_control_token_path", "event_project_id", "event_route_path",
+                 "event_secret_path", "event_secret_sha256", "old_ledger_path",
                  "signing_key_path", "edge_key_path", "receipt_token_path",
                  "public_trust_path", "listen_host", "listen_port", "http_loopback_only",
                  "dedicated_worker", "trust")
@@ -496,31 +528,40 @@ def verify_v2_release_plan(manifest: dict) -> dict:
     if (not _v2_exact(core, core_keys)
             or not _v2_name(core["owner_id"]) or not _v2_name(core["target_id"])
             or type(core["route_epoch"]) is not int
-            or not 0 < core["route_epoch"] < 2**63
+            or not 0 < core["route_epoch"] < 2**31
             or core["startup_profile"] != "owner_route_only"
             or core["service"] != "abit-ai-owner-route-v2.service"
             or core["worker_service"] != "abit-ai-owner-worker-v2.service"
             or core["primary_service"] != CORE_SERVICE
             or core["primary_preserved"] is not True
             or not _v2_hash(core["primary_lease_snapshot_sha256"])
+            or type(core["event_project_id"]) is not str
+            or re.fullmatch(r"PROJ-[A-Za-z0-9-]{1,60}", core["event_project_id"]) is None
+            or core["event_route_path"] != "/api/v1/agentic/events/v2"
+            or not _v2_hash(core["event_secret_sha256"])
+            or not _remote_absolute_path(core["old_ledger_path"])
+            or core["old_ledger_path"] == core["ledger_path"]
             or type(core["owner_uid"]) is not int or not 0 <= core["owner_uid"] < 2**31
             or not _remote_absolute_path(core["ledger_path"])
             or PurePosixPath(core["ledger_path"]).name != "agentic-governance.sqlite"
             or type(core["webui_database_url"]) is not str
             or not core["webui_database_url"].startswith("sqlite:////")
             or any(not _remote_absolute_path(core[key]) for key in (
-                "control_token_path", "erp_config_path", "signing_key_path",
-                "edge_key_path", "receipt_token_path", "public_trust_path"))
+                "control_token_path", "erp_config_path", "erp_v2_control_token_path",
+                "event_secret_path", "signing_key_path", "edge_key_path",
+                "receipt_token_path", "public_trust_path"))
             or len({core[key] for key in (
-                "control_token_path", "erp_config_path", "signing_key_path",
-                "edge_key_path", "receipt_token_path", "public_trust_path")}) != 6
+                "control_token_path", "erp_config_path", "erp_v2_control_token_path",
+                "event_secret_path", "signing_key_path", "edge_key_path",
+                "receipt_token_path", "public_trust_path")}) != 8
             or core["listen_host"] != "127.0.0.1"
             or type(core["listen_port"]) is not int or core["listen_port"] != 8891
             or core["http_loopback_only"] is not True
             or core["dedicated_worker"] is not True
             or not _v2_exact(core["trust"], trust_keys)
             or any(not _v2_hash(value) for value in core["trust"].values())
-            or len(set(core["trust"].values())) != len(trust_keys)):
+            or len(set(core["trust"].values())) != len(trust_keys)
+            or core["event_secret_sha256"] in core["trust"].values()):
         raise ReleaseBlocked("owner route v2 Core owner, lease, worker or trust pin is invalid")
     guest = plan["guest"]
     guest_keys = ("host_id", "site_id", "protocol_version", "service",
@@ -552,19 +593,28 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or len({guest[key] for key in (
                 "module_path", "launcher_path", "stop_path", "unit_path",
                 "config_path", "control_token_path", "proxy_path")}) != 7
+            or PurePosixPath(guest["module_path"]).name != "erp_channel_client_v2.py"
+            or PurePosixPath(guest["launcher_path"]).name != "run_client_v2.py"
+            or PurePosixPath(guest["stop_path"]).name != "stop_client_v2.py"
+            or not (PurePosixPath(guest["module_path"]).parent
+                    == PurePosixPath(guest["launcher_path"]).parent
+                    == PurePosixPath(guest["stop_path"]).parent)
             or PurePosixPath(guest["unit_path"]).name != guest["service"]
             or any(not _v2_hash(guest[key]) for key in (
                 "module_sha256", "launcher_sha256", "stop_sha256", "unit_sha256",
                 "config_sha256", "control_token_sha256", "proxy_sha256",
                 "rollback_plan_sha256"))
             or guest["module_sha256"] != source_hashes["erp_client"]
-            or guest["module_sha256"] != manifest["erp_channel_client"]["source_sha256"]
+            or guest["module_sha256"] == manifest["erp_channel_client"]["source_sha256"]
             or guest["launcher_sha256"] != source_hashes["erp_launcher"]
             or guest["stop_sha256"] != source_hashes["erp_stop"]
             or guest["unit_sha256"] != source_hashes["erp_unit"]
             or guest["proxy_sha256"] != source_hashes["proxy"]
             or guest["rollback_plan_sha256"] != source_hashes["erp_rollback_plan"]):
         raise ReleaseBlocked("owner route v2 guest channel, proxy or rollback plan is invalid")
+    if guest["control_token_sha256"] in (
+            core["event_secret_sha256"], *core["trust"].values()):
+        raise ReleaseBlocked("owner route v2 guest control secret reuses another trust role")
     v2_paths = {guest[key] for key in (
         "module_path", "launcher_path", "stop_path", "unit_path",
         "config_path", "control_token_path", "proxy_path")}
@@ -715,6 +765,11 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
         },
         "core_gateway": {
             "V2_TARGET_ID": core["target_id"],
+            "V2_EVENT_PROJECT_ID": core["event_project_id"],
+            "V2_EVENT_OWNER_ID": core["owner_id"],
+            "V2_EVENT_SECRET_FILE": core["event_secret_path"],
+            "V2_EVENT_SECRET_SHA256": core["event_secret_sha256"],
+            "V2_EVENT_OLD_LEDGER_PATH": core["old_ledger_path"],
             "V2_SIGNING_KEY_FILE": core["signing_key_path"],
             "V2_SIGNING_KEY_SHA256": trust["signing_public_sha256"],
             "V2_EDGE_KEY_FILE": core["edge_key_path"],
@@ -727,6 +782,31 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             "PUBLIC_TRUST_FILE": core["public_trust_path"],
             "PUBLIC_TARGET_ID": core["target_id"],
             "PUBLIC_KEY_SHA256": trust["primary_public_pin_sha256"],
+            "RECEIPT_READ_TOKEN_FILE": core["receipt_token_path"],
+            "RECEIPT_READ_TOKEN_SHA256": trust["receipt_read_token_sha256"],
+        },
+        "core_erp_runtime": {
+            "V2_CONTROL_FILE": core["erp_v2_control_token_path"],
+        },
+        "erp_client": {
+            "APPROVED_OWNER_ID": core["owner_id"],
+            "APPROVED_TARGET_ID": core["target_id"],
+            "APPROVED_ROUTE_EPOCH": core["route_epoch"],
+            "APPROVED_CONFIG_PATH": plan["guest"]["config_path"],
+            "APPROVED_CONTROL_TOKEN_PATH": plan["guest"]["control_token_path"],
+        },
+        "erp_launcher": {
+            "APPROVED_OWNER_ID": core["owner_id"],
+            "APPROVED_TARGET_ID": core["target_id"],
+            "APPROVED_ROUTE_EPOCH": core["route_epoch"],
+            "APPROVED_CONFIG_PATH": plan["guest"]["config_path"],
+            "APPROVED_CONTROL_TOKEN_PATH": plan["guest"]["control_token_path"],
+            "APPROVED_CLIENT_PATH": plan["guest"]["module_path"],
+        },
+        "erp_stop": {
+            "APPROVED_OWNER_ID": core["owner_id"],
+            "APPROVED_ROUTE_EPOCH": core["route_epoch"],
+            "V2_UNIT": plan["guest"]["service"],
         },
     }
     for label, pins in expected.items():
@@ -744,6 +824,42 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
     if ("wss://abit.ai/api/v1/agentic/erp-channel/v2" not in literal_strings
             or "/api/v1/agentic/erp-channel/v2" not in literal_strings):
         raise ReleaseBlocked("owner route v2 guest client lacks its fixed WSS identity")
+    core_app = _safe_release_path(repo, V2_SOURCE_PATHS["core_app"])
+    try:
+        core_literals = {node.value for node in ast.walk(
+            ast.parse(_read_regular(core_app, 1024 * 1024)))
+                         if isinstance(node, ast.Constant) and type(node.value) is str}
+    except (OSError, SyntaxError, ValueError) as error:
+        raise ReleaseBlocked("owner route v2 Core event source is unavailable") from error
+    if "/events/v2" not in core_literals:
+        raise ReleaseBlocked("owner route v2 Core source lacks its fixed event path")
+    legacy_client = _safe_release_path(repo, CHANNEL_CLIENT_SOURCE)
+    if channel_rpc_digests(client) != channel_rpc_digests(legacy_client):
+        raise ReleaseBlocked("owner route v2 guest native RPC allowlists differ from serving v1")
+    try:
+        operator_contract = json.loads(_read_regular(
+            _safe_release_path(repo, V2_SOURCE_PATHS["activation_contract"])),
+            object_pairs_hook=_unique_object)
+    except (OSError, ValueError, TypeError) as error:
+        raise ReleaseBlocked("owner route v2 operator contract is unavailable") from error
+    contract_keys = (
+        "schema", "status", "activation_sequence", "rollback_sequence",
+        "unknown_acknowledgement", "old_primary_stop_allowed",
+        "legacy_fallback_allowed", "automatic_replay_allowed",
+        "self_signed_qa_or_release_allowed",
+    )
+    if (not _v2_exact(operator_contract, contract_keys)
+            or operator_contract["schema"] != "abit.orch21.owner-route-v2.operator-contract.v1"
+            or operator_contract["status"] !=
+               "held_until_separate_operator_adapter_and_worker_are_reviewed"
+            or operator_contract["activation_sequence"] != list(V2_ACTIVATION_SEQUENCE)
+            or operator_contract["rollback_sequence"] != list(V2_ROLLBACK_SEQUENCE)
+            or operator_contract["unknown_acknowledgement"] !=
+               "hold_and_read_original_command_only"
+            or any(operator_contract[key] is not False for key in (
+                "old_primary_stop_allowed", "legacy_fallback_allowed",
+                "automatic_replay_allowed", "self_signed_qa_or_release_allowed"))):
+        raise ReleaseBlocked("owner route v2 operator sequence or unknown-outcome hold differs")
 
 
 def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
@@ -753,12 +869,48 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
     guest = receipts.get("erp_channel_client", {}).get("owner_route_v2_readback")
     erp = receipts.get("erp_dependencies", {}).get("owner_route_v2_readback")
     if (not _v2_exact(core, (*plan["core"], "source_sha256",
-                             "lease_preservation_verified", "old_primary_running"))
+                             "lease_preservation_verified", "old_primary_running",
+                             "erp_v2_control_token_readback_sha256",
+                             "old_project_invisible_verified", "new_ledger_private_verified",
+                             "event_route_verified", "event_secret_readback_sha256",
+                             "old_primary_pid", "old_primary_start_ticks",
+                             "old_primary_cmdline_sha256", "old_primary_observed_at_unix",
+                             "old_primary_data_dir", "old_primary_launcher_path",
+                             "old_primary_launcher_sha256", "old_primary_unit_sha256",
+                             "old_primary_open_ledger_path",
+                             "old_primary_ledger_dev_inode_sha256",
+                             "old_primary_service_pid_verified",
+                             "old_primary_pid_stable_during_readback",
+                             "old_primary_open_fd_verified",
+                             "worker_old_project_recheck_verified"))
             or any(type(core[key]) is not type(value) or core[key] != value
                    for key, value in plan["core"].items())
             or core["source_sha256"] != plan["source_sha256"]
             or core["lease_preservation_verified"] is not True
-            or core["old_primary_running"] is not True):
+            or core["old_primary_running"] is not True
+            or core["erp_v2_control_token_readback_sha256"] != plan["guest"]["control_token_sha256"]
+            or core["old_project_invisible_verified"] is not True
+            or core["new_ledger_private_verified"] is not True
+            or core["event_route_verified"] is not True
+            or core["event_secret_readback_sha256"] != plan["core"]["event_secret_sha256"]
+            or type(core["old_primary_pid"]) is not int or core["old_primary_pid"] < 2
+            or type(core["old_primary_start_ticks"]) is not int
+            or core["old_primary_start_ticks"] < 1
+            or not _v2_hash(core["old_primary_cmdline_sha256"])
+            or type(core["old_primary_observed_at_unix"]) is not int
+            or not -30 <= int(time.time()) - core["old_primary_observed_at_unix"] <= 300
+            or core["old_primary_data_dir"] != str(PurePosixPath(
+                plan["core"]["old_ledger_path"]).parent)
+            or core["old_primary_launcher_path"] !=
+               "/srv/abit-dev-linux/abit-ai/deployment/run-production.py"
+            or core["old_primary_launcher_sha256"] != plan["source_sha256"]["core_legacy_launcher"]
+            or core["old_primary_unit_sha256"] != plan["source_sha256"]["core_legacy_unit"]
+            or core["old_primary_open_ledger_path"] != plan["core"]["old_ledger_path"]
+            or not _v2_hash(core["old_primary_ledger_dev_inode_sha256"])
+            or core["old_primary_service_pid_verified"] is not True
+            or core["old_primary_pid_stable_during_readback"] is not True
+            or core["old_primary_open_fd_verified"] is not True
+            or core["worker_old_project_recheck_verified"] is not True):
         raise ReleaseBlocked("owner route v2 signed Core owner/lease readback is missing or changed")
     if (not _v2_exact(guest, (*plan["guest"], "channel_connected",
                               "same_session_binding_verified",
@@ -783,7 +935,7 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
         raise ReleaseBlocked("owner route v2 signed guest client/proxy readback is missing or changed")
     if (not _v2_exact(erp, ("host_id", "site_id", "images", "containers", "site",
                             "three_image_artifacts_verified", "eight_container_readback_verified",
-                            "legacy_site_records_preserved"))
+                            "legacy_site_records_preserved", "event_install"))
             or erp["host_id"] != plan["guest"]["host_id"]
             or erp["site_id"] != plan["guest"]["site_id"]
             or canonical_json(erp["images"]) != canonical_json(plan["images"])
@@ -793,6 +945,35 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                 "three_image_artifacts_verified", "eight_container_readback_verified",
                 "legacy_site_records_preserved"))):
         raise ReleaseBlocked("owner route v2 signed ERP image/container/site readback is missing or changed")
+    # ERP's unknown Project path remains v1 until the site route and separate
+    # key are installed. This signed readback must precede Project creation.
+    event = erp["event_install"]
+    expected_route = {
+        "project_id": plan["core"]["event_project_id"],
+        "owner_id": plan["core"]["owner_id"],
+        "target_id": plan["core"]["target_id"],
+        "route_epoch": plan["core"]["route_epoch"],
+    }
+    if (not _v2_exact(event, (
+            "project_id", "config_key", "secret_key", "route",
+            "secret_sha256", "route_installed_verified", "secret_installed_verified",
+            "project_absent_before_install", "project_absent_at_readback",
+            "v1_outbox_absent", "outbox_project_route_absent",
+            "route_install_readback_sha256"))
+            or event["project_id"] != plan["core"]["event_project_id"]
+            or event["config_key"] != "abit_agentic_v2_event_routes"
+            or event["secret_key"] != "abit_agentic_v2_event_secret"
+            or not _v2_exact(event["route"], expected_route)
+            or any(type(event["route"][key]) is not type(value)
+                   or event["route"][key] != value
+                   for key, value in expected_route.items())
+            or event["secret_sha256"] != plan["core"]["event_secret_sha256"]
+            or any(event[key] is not True for key in (
+                "route_installed_verified", "secret_installed_verified",
+                "project_absent_before_install", "project_absent_at_readback",
+                "v1_outbox_absent", "outbox_project_route_absent"))
+            or not _v2_hash(event["route_install_readback_sha256"])):
+        raise ReleaseBlocked("owner route v2 ERP event route was not proven before Project creation")
     backup = receipts.get("backup", {}).get("erp_site_v2")
     backup_keys = ("host_id", "site_id", "before_snapshot_sha256",
                    "restore_probe_sha256", "artifacts", "stopped_writer_consistent",
@@ -825,7 +1006,16 @@ def verify_v2_canary(receipt: dict, manifest: dict, required: dict) -> None:
     """Require the saved original result and no duplicate effect for one v2 job."""
     plan = verify_v2_release_plan(manifest)
     core = plan["core"]
+    try:
+        event_install_sha256 = required["erp_dependencies"]["owner_route_v2_readback"][
+            "event_install"]["route_install_readback_sha256"]
+    except (KeyError, TypeError):
+        raise ReleaseBlocked("owner route v2 canary lacks its earlier ERP event route install receipt") from None
+    if not _v2_hash(event_install_sha256):
+        raise ReleaseBlocked("owner route v2 canary has no bounded ERP route install digest")
     expected = {"owner_id": core["owner_id"], "target_id": core["target_id"],
+                "project_id": core["event_project_id"],
+                "event_route_install_readback_sha256": event_install_sha256,
                 "route_epoch": core["route_epoch"],
                 "job_id": required["dot_scope"]["job_id"],
                 "invocation_id": required["dot_scope"]["invocation_id"],
@@ -838,7 +1028,15 @@ def verify_v2_canary(receipt: dict, manifest: dict, required: dict) -> None:
             or not _v2_name(receipt.get("operation"))
             or any(not _v2_hash(receipt.get(key)) for key in (
                 "session_binding_sha256", "packet_sha256", "handoff_sha256",
-                "result_sha256", "original_receipt_sha256"))
+                "result_sha256", "original_receipt_sha256",
+                "project_route_pin_sha256", "outbox_route_sha256",
+                "outbox_sha256"))
+            or type(receipt.get("event_id")) is not str
+            or re.fullmatch(r"erp-[a-f0-9]{64}", receipt["event_id"]) is None
+            or receipt.get("first_event_project_pin_created") is not True
+            or receipt.get("outbox_route_choice_pinned") is not True
+            or receipt.get("legacy_v1_event_absent") is not True
+            or receipt.get("v2_event_ack_verified") is not True
             or receipt.get("signed_receipt_verified") is not True
             or receipt.get("original_receipt_verified") is not True
             or receipt.get("readback_verified") is not True
@@ -1067,10 +1265,20 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
             verify_erp_governance_worker_freshness(receipts["erp_dependencies"])
         except Exception as error:
             blockers.append(str(error))
-    if APPROVED_CORE_ACTIVATION is None:
+    protocol_v2 = (manifest.get("execution_architecture") or {}).get(
+        "owner_route_protocol") == 2
+    if protocol_v2:
+        # The old stop/start adapter cannot transfer the separate ledger,
+        # owner epoch, ERP event route, or three-image rollback. A reviewed
+        # v2 operator adapter and worker contract are not yet implemented.
+        blockers.append("approved separate owner-route v2 activation/rollback adapter is unavailable")
+    elif APPROVED_CORE_ACTIVATION is None:
         blockers.append("approved authenticated Core-only activation adapter is unavailable")
     if check_services:
-        for service in (CORE_SERVICE,) + PROTECTED_SERVICES:
+        core_services = (CORE_SERVICE,) + PROTECTED_SERVICES
+        if protocol_v2:
+            core_services += ("abit-ai-owner-route-v2.service", "abit-ai-owner-worker-v2.service")
+        for service in core_services:
             result = subprocess.run(["systemctl", "is-active", service], capture_output=True, text=True)
             if result.returncode != 0 or result.stdout.strip() != "active":
                 blockers.append(f"required service is not active: {service}")

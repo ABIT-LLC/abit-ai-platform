@@ -1,0 +1,24 @@
+[Unit]
+Description=ABiT AI separate owner route protocol 2
+After=network-online.target
+Wants=network-online.target
+# Independent of abit-ai.service: never stop or restart the primary process.
+
+[Service]
+Type=simple
+User=mcpdev
+Group=mcpdev
+WorkingDirectory=/srv/abit-dev-linux/abit-ai
+Environment=PYTHONPATH=/srv/abit-dev-linux/abit-ai/current/runtime
+ExecStart=/srv/abit-dev-linux/abit-ai/venv/bin/python /srv/abit-dev-linux/abit-ai/deployment/linux/abit-ai/run-owner-route-v2.py
+Restart=no
+TimeoutStopSec=90
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/abit-dev-linux/abit-ai/data
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

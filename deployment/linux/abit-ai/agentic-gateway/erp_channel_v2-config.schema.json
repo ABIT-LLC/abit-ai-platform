@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ABiT ERP protocol-2 guest private configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "bridge_id",
+    "local_base",
+    "native_token_file",
+    "control_token_file",
+    "owner_id",
+    "target_id",
+    "route_epoch",
+    "protocol_version",
+    "site",
+    "service_user"
+  ],
+  "properties": {
+    "bridge_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_.:-]{8,160}$"
+    },
+    "local_base": {
+      "type": "string",
+      "pattern": "^http://127[.]0[.]0[.]1:[0-9]+/?$"
+    },
+    "native_token_file": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "control_token_file": {
+      "type": "string",
+      "pattern": "^/"
+    },
+    "owner_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "target_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$"
+    },
+    "route_epoch": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "protocol_version": {
+      "const": 2
+    },
+    "site": {
+      "const": "erp.abit.ai"
+    },
+    "service_user": {
+      "const": "ai-developer@abitcons.com"
+    }
+  }
+}

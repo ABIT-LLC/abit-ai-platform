@@ -95,6 +95,28 @@ ROUTE_SCHEMA_SQL = '''
                 created_at INTEGER NOT NULL,
                 FOREIGN KEY(invocation_id) REFERENCES governance_invocation(invocation_id)
               );
+              -- This fence is enforced by SQLite, including in a still-running
+              -- primary process whose Python source predates owner routing.
+              CREATE TRIGGER IF NOT EXISTS owner_route_held_no_new_invocation
+                BEFORE INSERT ON governance_invocation
+                WHEN EXISTS(
+                  SELECT 1 FROM owner_route r
+                  JOIN governance_agent a ON a.owner_id=r.owner
+                  WHERE a.agent_id=NEW.agent_id AND r.state='held'
+                )
+                BEGIN SELECT RAISE(ABORT,'Owner route is held'); END;
+              CREATE TRIGGER IF NOT EXISTS owner_route_pin_new_invocation
+                AFTER INSERT ON governance_invocation
+                BEGIN
+                  INSERT INTO owner_route_invocation
+                    (invocation_id,owner,connection_hash,target_id,
+                     route_epoch,key_sha256,created_at)
+                  SELECT NEW.invocation_id,r.owner,r.connection_hash,
+                         r.target_id,r.epoch,r.key_sha256,NEW.created_at
+                  FROM owner_route r
+                  JOIN governance_agent a ON a.owner_id=r.owner
+                  WHERE a.agent_id=NEW.agent_id AND r.state='enabled';
+                END;
               CREATE TRIGGER IF NOT EXISTS owner_route_invocation_no_update
                 BEFORE UPDATE ON owner_route_invocation
                 BEGIN SELECT RAISE(ABORT,'Owner invocation route pin is immutable'); END;

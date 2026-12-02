@@ -90,6 +90,53 @@ class DurableLedger(unittest.TestCase):
             )
             self.assertEqual(verify.stdout.strip(), 'visible')
 
+    def test_old_primary_sql_insert_is_pinned_and_fenced_by_sqlite(self):
+        from open_webui.utils.agentic_owner_route_protocol import ensure_route_schema
+
+        with g.connect(self.db) as db:
+            ensure_route_schema(db)
+            agent = db.execute(
+                "SELECT agent_id FROM governance_agent WHERE erp_project=? AND role='developer'",
+                (P,),
+            ).fetchone()[0]
+            db.execute("INSERT INTO owner_route VALUES(?,?,?,?,?,?)",
+                       (OWNER, 'a' * 64, 'owner-target-2', 2, 'enabled', 'b' * 64))
+            db.execute('BEGIN IMMEDIATE')
+            db.execute(
+                """INSERT INTO governance_invocation
+                   (invocation_id,erp_project,erp_task,from_role,target_role,
+                    agent_id,context_hash,context,task_revision,state,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ('old-primary-insert-0001', P, T, 'project_manager',
+                 'developer', agent, 'a' * 64, 'original', 'rev-1', 'queued', 1, 1),
+            )
+            pin = db.execute(
+                "SELECT target_id,route_epoch FROM owner_route_invocation WHERE invocation_id=?",
+                ('old-primary-insert-0001',),
+            ).fetchone()
+            self.assertEqual(tuple(pin), ('owner-target-2', 2))
+            with self.assertRaises(sqlite3.DatabaseError):
+                db.execute(
+                    "UPDATE governance_invocation SET state='running' WHERE invocation_id=?",
+                    ('old-primary-insert-0001',),
+                )
+            db.rollback()
+            self.assertIsNone(db.execute(
+                "SELECT 1 FROM owner_route_invocation WHERE invocation_id=?",
+                ('old-primary-insert-0001',),
+            ).fetchone())
+            db.execute("UPDATE owner_route SET state='held' WHERE owner=?", (OWNER,))
+            with self.assertRaises(sqlite3.DatabaseError):
+                db.execute(
+                    '''INSERT INTO governance_invocation
+                       (invocation_id,erp_project,erp_task,from_role,target_role,
+                        agent_id,context_hash,context,task_revision,state,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)''',
+                    ('old-primary-insert-0002', P, T, 'project_manager',
+                     'developer', agent, 'a' * 64, 'original', 'rev-1',
+                     'queued', 1, 1),
+                )
+
     def test_new_owner_invocation_is_atomically_pinned_and_primary_cannot_claim(self):
         from open_webui.utils.agentic_owner_route_protocol import ensure_route_schema
 

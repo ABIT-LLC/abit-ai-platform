@@ -565,13 +565,16 @@ def _enqueue(
         ),
     )
     if route is not None:
-        db.execute(
-            '''INSERT INTO owner_route_invocation
-               (invocation_id,owner,connection_hash,target_id,route_epoch,key_sha256,created_at)
-               VALUES(?,?,?,?,?,?,?)''',
-            (invocation_id, route['owner'], route['connection_hash'],
-             route['target_id'], route['epoch'], route['key_sha256'], now),
-        )
+        # SQLite's insertion trigger binds this row even for an old primary
+        # process. Verify its exact same-transaction pin before acknowledging.
+        pinned = db.execute(
+            'SELECT * FROM owner_route_invocation WHERE invocation_id=?',
+            (invocation_id,),
+        ).fetchone()
+        if pinned is None or any(pinned[key] != route[key] for key in (
+                'owner', 'connection_hash', 'target_id', 'key_sha256'
+        )) or pinned['route_epoch'] != route['epoch']:
+            raise ValueError('New owner invocation lacks its exact atomic route pin')
     if event_id:
         _ack_event(db, event_id, invocation_id, project)
     _event(

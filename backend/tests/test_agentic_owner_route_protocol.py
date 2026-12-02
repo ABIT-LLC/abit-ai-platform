@@ -148,13 +148,13 @@ class RouteContract(unittest.TestCase):
             active = db.execute(
                 'SELECT * FROM owner_route WHERE owner=?', (OWNER_A,),
             ).fetchone()
-            db.execute(
-                """INSERT INTO owner_route_invocation
-                   (invocation_id,owner,connection_hash,target_id,route_epoch,
-                    key_sha256,created_at) VALUES(?,?,?,?,?,?,?)""",
-                (ident, OWNER_A, CONN_A, TARGET, active['epoch'],
-                 self.pin, 1),
-            )
+            pinned = db.execute(
+                'SELECT * FROM owner_route_invocation WHERE invocation_id=?',
+                (ident,),
+            ).fetchone()
+            self.assertEqual((pinned['owner'], pinned['target_id'],
+                              pinned['route_epoch'], pinned['key_sha256']),
+                             (OWNER_A, TARGET, active['epoch'], self.pin))
 
     def test_new_owner_begins_held_and_exact_cas_is_idempotent(self):
         held = self.registry.operator_cas(**self.command())

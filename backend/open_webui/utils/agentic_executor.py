@@ -191,7 +191,7 @@ class DotAdapter:
         registered = next((v for v in ledger.roster(row['erp_project'], self.db_path) if v['agent_id'] == row['agent_id']), None)
         if not registered:
             raise ValueError('No registered owner for this scoped relay invocation')
-        return await require_relay_scope(row, packet, registered['owner_id'], run_id=run_id)
+        return await require_relay_scope(row, packet, registered['owner_id'], run_id=run_id, db_path=self.db_path)
 
     async def preflight(self, row, packet):
         return await self.scope_check(row, packet)

@@ -42,6 +42,7 @@ class PMRelayScope(unittest.IsolatedAsyncioTestCase):
         self.actual_sends = 0
         self.status = 200
         self.raw = None
+        self.chunk_size = None
         self.mutate = None
         self.account = AsyncMock(return_value="a" * 64)
         self.credentials = Mock(return_value=("fixture-only-auth", "fixture-user"))

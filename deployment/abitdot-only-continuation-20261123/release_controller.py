@@ -74,6 +74,7 @@ V2_SOURCE_PATHS = {
     "erp_client": "deployment/linux/abit-ai/agentic-gateway/erp_channel_client_v2.py",
     "erp_config_contract": "deployment/linux/abit-ai/agentic-gateway/erp_channel_v2-config.schema.json",
     "erp_unit": "deployment/linux/abit-ai/abit-erp-agentic-channel-v2.service",
+    "erp_eight_operator": "deployment/linux/abit-ai/erp_eight_service_operator.py",
     "erp_launcher": "deployment/linux/abit-ai/agentic-gateway/run_client_v2.py",
     "erp_stop": "deployment/linux/abit-ai/agentic-gateway/stop_client_v2.py",
     "proxy": "deployment/linux/abit-ai/owner-route-v2-proxy-active.conf",
@@ -132,6 +133,8 @@ V2_EVENT_HTTP_PROXY_CONTRACT = {
     "redirects_allowed": False,
 }
 V2_RELAY_CONTROL_FILE = "/srv/abit-dev-linux/abit-ai/config/erp-assignment/owner-route-control-token-v2"
+V2_PRIVATE_CORE_DATA_DIR = "/srv/abit-dev-linux/abit-ai/data/owner-route-v2"
+V2_WSS_CONTROL_FILE = V2_PRIVATE_CORE_DATA_DIR + "/control-token-v2"
 V2_EVENT_CLIENT_CA_SHA256 = "5609796520e77e4ffe29979b6a879528d5e9f98c65565f5655199df7fba0ed77"
 V2_EVENT_CLIENT_CERT_SHA256 = "308258bbe21f9cdb8ecd325d957478757d73feb880b566d515080574c5d65ae1"
 V2_EVENT_CLIENT_KEY_SHA256 = "544ab64a9d3349e3b5421ec792de6ef33af2abc7ec8a4098438f97e1a7bb705b"
@@ -648,7 +651,8 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or not _v2_primary_identity(core["old_primary_identity"],
                                         source_hashes["core_legacy_launcher"])
             or type(core["owner_uid"]) is not int or not 0 <= core["owner_uid"] < 2**31
-            or not _remote_absolute_path(core["ledger_path"])
+            or core["ledger_path"] != V2_PRIVATE_CORE_DATA_DIR + "/agentic-governance.sqlite"
+            or core["erp_v2_control_token_path"] != V2_WSS_CONTROL_FILE
             or core["control_token_path"] != V2_RELAY_CONTROL_FILE
             or not _remote_absolute_path(core["private_webui_db_path"])
             or not _remote_absolute_path(core["old_primary_webui_db_path"])
@@ -685,6 +689,7 @@ def verify_v2_release_plan(manifest: dict) -> dict:
                   "legacy_service", "legacy_preserved", "endpoint", "module_path",
                   "launcher_path", "stop_path", "unit_path", "config_path",
                   "control_token_path", "post_journal_path",
+                  "operator_path", "operator_sha256",
                   "service_uid", "service_gid", "journal_state_dir",
                   "post_journal_backup_sha256",
                   "event_tls_client_ca_sha256", "event_tls_client_certificate_sha256",
@@ -709,6 +714,8 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or type(guest["service_gid"]) is not int or guest["service_gid"] < 1
             or guest["journal_state_dir"] != "/var/lib/abit-erp-agentic-channel-v2"
             or guest["post_journal_path"] != guest["journal_state_dir"] + "/post.sqlite"
+            or guest["operator_path"] != "/root/erp_eight_service_operator.py"
+            or guest["operator_sha256"] != source_hashes["erp_eight_operator"]
             or guest["endpoint"] != "/api/v1/agentic/erp-channel/v2"
             or guest["proxy_http_denied"] is not True
             or not _v2_hash(guest["post_journal_backup_sha256"])
@@ -729,11 +736,11 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or any(not _remote_absolute_path(guest[key]) for key in (
                 "module_path", "launcher_path", "stop_path", "unit_path",
                 "config_path", "control_token_path", "post_journal_path",
-                "proxy_path"))
+                "operator_path", "proxy_path"))
             or len({guest[key] for key in (
                 "module_path", "launcher_path", "stop_path", "unit_path",
                 "config_path", "control_token_path", "post_journal_path",
-                "proxy_path")}) != 8
+                "operator_path", "proxy_path")}) != 9
             or PurePosixPath(guest["module_path"]).name != "erp_channel_client_v2.py"
             or PurePosixPath(guest["launcher_path"]).name != "run_client_v2.py"
             or PurePosixPath(guest["stop_path"]).name != "stop_client_v2.py"
@@ -1358,6 +1365,11 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                              "operator_helper_installed_sha256",
                              "provider_connection_verified",
                              "erp_v2_control_token_readback_sha256",
+                             "erp_v2_control_parent_path",
+                             "erp_v2_control_parent_uid",
+                             "erp_v2_control_parent_mode",
+                             "erp_v2_control_file_uid",
+                             "erp_v2_control_file_mode",
                              "relay_control_token_readback_sha256",
                              "old_project_invisible_verified", "new_ledger_private_verified",
                              "event_route_verified", "event_secret_readback_sha256",
@@ -1395,6 +1407,15 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
             or not _v2_route_row(core["held_route_row"], plan["core"], "held",
                                   plan["core"]["held_route_epoch"])
             or core["erp_v2_control_token_readback_sha256"] != plan["guest"]["control_token_sha256"]
+            or core["erp_v2_control_parent_path"] != V2_PRIVATE_CORE_DATA_DIR
+            or type(core["erp_v2_control_parent_uid"]) is not int
+            or core["erp_v2_control_parent_uid"] != plan["core"]["owner_uid"]
+            or type(core["erp_v2_control_parent_mode"]) is not int
+            or core["erp_v2_control_parent_mode"] != 0o700
+            or type(core["erp_v2_control_file_uid"]) is not int
+            or core["erp_v2_control_file_uid"] != plan["core"]["owner_uid"]
+            or type(core["erp_v2_control_file_mode"]) is not int
+            or core["erp_v2_control_file_mode"] != 0o600
             or core["relay_control_token_readback_sha256"] !=
                plan["core"]["trust"]["relay_control_token_sha256"]
             or core["old_project_invisible_verified"] is not True
@@ -1468,6 +1489,9 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                               "ssh_known_hosts_readback_sha256",
                               "post_journal_private_verified",
                               "service_user_exists_verified",
+                              "operator_installed_sha256",
+                              "operator_file_uid",
+                              "operator_file_mode",
                               "journal_state_dir_owner_uid",
                               "journal_state_dir_owner_gid",
                               "journal_state_dir_mode",
@@ -1512,6 +1536,11 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                    for key in ("event_tls_client_cert_file_mode", "event_tls_client_key_file_mode"))
             or guest["post_journal_private_verified"] is not True
             or guest["service_user_exists_verified"] is not True
+            or guest["operator_installed_sha256"] != plan["guest"]["operator_sha256"]
+            or type(guest["operator_file_uid"]) is not int
+            or guest["operator_file_uid"] != 0
+            or type(guest["operator_file_mode"]) is not int
+            or guest["operator_file_mode"] != 0o600
             or type(guest["journal_state_dir_owner_uid"]) is not int
             or type(guest["journal_state_dir_owner_gid"]) is not int
             or guest["journal_state_dir_owner_uid"] != plan["guest"]["service_uid"]

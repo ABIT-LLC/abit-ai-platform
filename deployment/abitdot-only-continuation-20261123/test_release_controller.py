@@ -181,7 +181,7 @@ def v2_source_bytes(label):
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
         staged = real.read_text()
         pins = {
-            "APPROVED_LEDGER_PATH": "/srv/abit/data/agentic-governance.sqlite",
+            "APPROVED_LEDGER_PATH": release.V2_PRIVATE_CORE_DATA_DIR + "/agentic-governance.sqlite",
             "APPROVED_OWNER_UID": 1000,
             "APPROVED_OWNER_ID": "owner-fixture",
             "APPROVED_TARGET_ID": "target-fixture",
@@ -197,12 +197,13 @@ def v2_source_bytes(label):
             staged = staged.replace(old, name + " = " + repr(value), 1)
         return staged.encode()
     if label == "core_erp_runtime":
-        return b"from pathlib import Path\nV2_CONTROL_FILE = Path('/srv/abit/config/channel-control-v2')\n"
+        return ("from pathlib import Path\nV2_CONTROL_FILE = Path('" +
+                release.V2_WSS_CONTROL_FILE + "')\n").encode()
     sha = lambda name: hashlib.sha256(name.encode()).hexdigest()
     if label == "core_app":
         return (f"""from pathlib import Path
-APPROVED_LEDGER_PATH = Path('/srv/abit/data/agentic-governance.sqlite')
-APPROVED_WEBUI_DATABASE_URL = 'sqlite:////srv/abit/data/webui.db'
+APPROVED_LEDGER_PATH = Path('{release.V2_PRIVATE_CORE_DATA_DIR}/agentic-governance.sqlite')
+APPROVED_WEBUI_DATABASE_URL = 'sqlite:///{release.V2_PRIVATE_CORE_DATA_DIR}/webui.db'
 APPROVED_CONTROL_TOKEN_FILE = Path('{release.V2_RELAY_CONTROL_FILE}')
 APPROVED_ERP_CONFIG_FILE = Path('/srv/abit/config/erp-v2.json')
 APPROVED_OWNER_UID = 1000
@@ -297,16 +298,16 @@ def v2_manifest():
             "worker_service": "abit-ai-owner-worker-v2.service",
             "primary_service": release.CORE_SERVICE, "primary_preserved": True,
             "primary_lease_snapshot_sha256": hashlib.sha256(b"leases").hexdigest(),
-            "owner_uid": 1000, "ledger_path": "/srv/abit/data/agentic-governance.sqlite",
-            "webui_database_url": "sqlite:////srv/abit/data/webui.db",
-            "private_webui_db_path": "/srv/abit/data/webui.db",
+            "owner_uid": 1000, "ledger_path": release.V2_PRIVATE_CORE_DATA_DIR + "/agentic-governance.sqlite",
+            "webui_database_url": "sqlite:///" + release.V2_PRIVATE_CORE_DATA_DIR + "/webui.db",
+            "private_webui_db_path": release.V2_PRIVATE_CORE_DATA_DIR + "/webui.db",
             "old_primary_webui_db_path": "/srv/abit/old-data/webui.db",
             "private_webui_db_backup_sha256": hashlib.sha256(
                 b"private webui backup").hexdigest(),
             "private_webui_db_restore_probe_sha256": hashlib.sha256(
                 b"private webui restore probe").hexdigest(),
             "control_token_path": release.V2_RELAY_CONTROL_FILE,
-            "erp_v2_control_token_path": "/srv/abit/config/channel-control-v2",
+            "erp_v2_control_token_path": release.V2_WSS_CONTROL_FILE,
             "event_project_id": "PROJ-fixture",
             "event_route_path": "/api/v1/agentic/events/v2",
             "event_secret_path": "/srv/abit/config/erp-event-v2-key",
@@ -339,6 +340,8 @@ def v2_manifest():
             "config_path": "/srv/erp/channel-v2-separate/config.json",
             "control_token_path": "/srv/erp/channel-v2-separate/control-token",
             "post_journal_path": "/var/lib/abit-erp-agentic-channel-v2/post.sqlite",
+            "operator_path": "/root/erp_eight_service_operator.py",
+            "operator_sha256": source_hashes["erp_eight_operator"],
             "service_uid": 1001, "service_gid": 1001,
             "journal_state_dir": "/var/lib/abit-erp-agentic-channel-v2",
             "post_journal_backup_sha256": hashlib.sha256(
@@ -523,6 +526,11 @@ class ReleaseControllerTests(unittest.TestCase):
                     "state": "held",
                 },
                 "erp_v2_control_token_readback_sha256": guest["control_token_sha256"],
+                "erp_v2_control_parent_path": release.V2_PRIVATE_CORE_DATA_DIR,
+                "erp_v2_control_parent_uid": core["owner_uid"],
+                "erp_v2_control_parent_mode": 0o700,
+                "erp_v2_control_file_uid": core["owner_uid"],
+                "erp_v2_control_file_mode": 0o600,
                 "relay_control_token_readback_sha256":
                     core["trust"]["relay_control_token_sha256"],
                 "old_project_invisible_verified": True,
@@ -612,6 +620,9 @@ class ReleaseControllerTests(unittest.TestCase):
                 "ssh_known_hosts_readback_sha256": guest["ssh_known_hosts_sha256"],
                 "post_journal_private_verified": True,
                 "service_user_exists_verified": True,
+                "operator_installed_sha256": guest["operator_sha256"],
+                "operator_file_uid": 0,
+                "operator_file_mode": 0o600,
                 "journal_state_dir_owner_uid": guest["service_uid"],
                 "journal_state_dir_owner_gid": guest["service_gid"],
                 "journal_state_dir_mode": 0o700,
@@ -686,6 +697,10 @@ class ReleaseControllerTests(unittest.TestCase):
                 primary_lease_snapshot_sha256="0" * 64)),
             ("Core WSS token path overlap", lambda m: m["owner_route_v2"]["core"].update(
                 erp_v2_control_token_path=m["owner_route_v2"]["core"]["control_token_path"])),
+            ("Core WSS token public dir", lambda m: m["owner_route_v2"]["core"].update(
+                erp_v2_control_token_path="/srv/abit-dev-linux/abit-ai/config/erp-assignment/control-token-v2")),
+            ("Core ledger private dir", lambda m: m["owner_route_v2"]["core"].update(
+                ledger_path="/srv/abit-dev-linux/abit-ai/data/agentic-governance.sqlite")),
             ("event project", lambda m: m["owner_route_v2"]["core"].update(
                 event_project_id="unscoped")),
             ("old ledger", lambda m: m["owner_route_v2"]["core"].update(
@@ -711,6 +726,10 @@ class ReleaseControllerTests(unittest.TestCase):
                 event_tls_client_key_sha256="0" * 64)),
             ("mTLS fixed container key", lambda m: m["owner_route_v2"]["guest"].update(
                 event_tls_client_key_container_path="/run/secrets/other.pem")),
+            ("guest operator SHA", lambda m: m["owner_route_v2"]["guest"].update(
+                operator_sha256="0" * 64)),
+            ("guest operator path", lambda m: m["owner_route_v2"]["guest"].update(
+                operator_path="/tmp/erp_eight_service_operator.py")),
             ("old unit", lambda m: m["owner_route_v2"]["guest"].update(
                 service=m["erp_channel_client"]["remote_unit"])),
             ("proxy", lambda m: m["owner_route_v2"]["guest"].update(proxy_http_denied=False)),
@@ -1122,6 +1141,12 @@ class ReleaseControllerTests(unittest.TestCase):
             ("epoch", "operator_recovery", "owner_route_v2_readback", "route_epoch", 3),
             ("lease", "operator_recovery", "owner_route_v2_readback",
              "primary_lease_snapshot_sha256", "0" * 64),
+            ("Core WSS parent UID", "operator_recovery", "owner_route_v2_readback",
+             "erp_v2_control_parent_uid", 0),
+            ("Core WSS parent mode", "operator_recovery", "owner_route_v2_readback",
+             "erp_v2_control_parent_mode", 0o750),
+            ("Core WSS token mode", "operator_recovery", "owner_route_v2_readback",
+             "erp_v2_control_file_mode", 0o644),
             ("Core WSS token byte hash", "operator_recovery", "owner_route_v2_readback",
              "erp_v2_control_token_readback_sha256", "0" * 64),
             ("connection proof", "operator_recovery", "owner_route_v2_readback",
@@ -1204,6 +1229,10 @@ class ReleaseControllerTests(unittest.TestCase):
              "event_tls_client_bind_readonly_verified", False),
             ("mTLS chain", "erp_channel_client", "owner_route_v2_readback",
              "event_tls_client_chain_verified", False),
+            ("guest operator installed hash", "erp_channel_client", "owner_route_v2_readback",
+             "operator_installed_sha256", "0" * 64),
+            ("guest operator owner", "erp_channel_client", "owner_route_v2_readback",
+             "operator_file_uid", 1000),
             ("guest journal private", "erp_channel_client", "owner_route_v2_readback",
              "post_journal_private_verified", False),
             ("guest journal uncertain", "erp_channel_client", "owner_route_v2_readback",

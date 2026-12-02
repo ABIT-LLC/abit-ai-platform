@@ -11,7 +11,7 @@ _CHANNEL = None
 _FINGERPRINT = None
 _CHANNEL_V2 = None
 _FINGERPRINT_V2 = None
-V2_CONTROL_FILE = Path('/srv/abit-dev-linux/abit-ai/config/erp-assignment/control-token-v2')
+V2_CONTROL_FILE = Path('/srv/abit-dev-linux/abit-ai/data/owner-route-v2/control-token-v2')
 
 
 def configured_channel():

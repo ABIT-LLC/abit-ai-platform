@@ -12,6 +12,9 @@ parameters:
   - name: expectedErp22Commit
     type: string
     default: MUST_SET_AT_QUEUE
+  - name: expectedErpMainCommit
+    type: string
+    default: MUST_SET_AT_QUEUE
 pool:
   name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
 variables:
@@ -250,6 +253,56 @@ jobs:
         displayName: Verify exact ERPNext PR22 source and Python/Node suites
         env:
           EXPECTED_ERP22_COMMIT: ${{ parameters.expectedErp22Commit }}
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 20
+      - bash: |
+          set -euo pipefail
+          expected="$EXPECTED_ERP_MAIN_COMMIT"
+          [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || { echo "exact expectedErpMainCommit parameter required" >&2; exit 2; }
+          erp_root="$(Agent.TempDirectory)/orch21-erp-main"
+          test "$(gh api repos/ABIT-LLC/AI_ERPNEXT --jq '(.id == 1480614709) and (.full_name == "ABIT-LLC/AI_ERPNEXT") and (.private == true) and (.fork == false) and (.archived == false)')" = true
+          test "$(gh api repos/ABIT-LLC/AI_ERPNEXT/pulls/33 --jq "(.merged == true) and (.merge_commit_sha == \"$expected\") and (.head.sha == \"0779b75ff5cdb35f569a89ffb0dc677e94281e73\")")" = true
+          gh repo clone ABIT-LLC/AI_ERPNEXT "$erp_root" -- --no-checkout --depth 1
+          cd "$erp_root"
+          git checkout --detach "$expected"
+          test "$(git rev-parse HEAD)" = "$expected"
+          test "$(git rev-parse 'HEAD^{tree}')" = 21c74856a965645d4b3112e2ddb0cc9852ec0c9e
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          AGOV_FRAPPE_DECORATOR_CONTAINER='' "$ABIT_PYTHON" -m unittest discover -s tests -p 'test_*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erpnext-main.log"
+          node --test tests/test_agentic_approval_plan_ui.cjs tests/test_task_progress.cjs tests/test_agentic_dashboard_ui.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erpnext-main-node.log"
+          "$ABIT_PYTHON" - <<'ERP_MAIN_SUMMARY'
+          import json, os, pathlib, re, subprocess
+          logs = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs'
+          data = (logs / 'erpnext-main.log').read_text()
+          node = (logs / 'erpnext-main-node.log').read_text()
+          counts = re.findall(r'^Ran (\d+) tests? in ', data, re.M)
+          skips = re.findall(r'^(test_[A-Za-z0-9_]+) .* \.\.\. skipped ', data, re.M)
+          allowed = ['test_actual_frappe_decorator_and_dispatch_allow_only_get_before_authentication']
+          node_counts = re.findall(r'^\S+ tests (\d+)$', node, re.M)
+          node_passes = re.findall(r'^\S+ pass (\d+)$', node, re.M)
+          node_fails = re.findall(r'^\S+ fail (\d+)$', node, re.M)
+          summary = {
+              'commit': subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
+              'tree': subprocess.check_output(['git', 'rev-parse', 'HEAD^{tree}'], text=True).strip(),
+              'tests': int(counts[-1]) if counts else None,
+              'skipped': skips,
+              'passed': bool(re.search(r'^OK(?: \(skipped=1\))?$', data, re.M)),
+              'node_tests': int(node_counts[-1]) if node_counts else None,
+              'node_passed': int(node_passes[-1]) if node_passes else None,
+              'node_failed': int(node_fails[-1]) if node_fails else None,
+          }
+          assert summary['commit'] == os.environ['EXPECTED_ERP_MAIN_COMMIT']
+          assert summary['tests'] >= 572 and summary['passed'] and set(skips) <= set(allowed), summary
+          assert summary['node_tests'] == summary['node_passed'] == 3 and summary['node_failed'] == 0, summary
+          assert all(marker in node for marker in ('PASS 4 approval/UI cases', 'PASS 36 dashboard UI cases', '12 renderer cases PASS')), summary
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21' / 'erpnext-main-summary.json'
+          target.parent.mkdir(parents=True, exist_ok=True)
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          ERP_MAIN_SUMMARY
+        displayName: Verify exact merged ERPNext main including PR33 v2 mTLS and no-replay
+        env:
+          EXPECTED_ERP_MAIN_COMMIT: ${{ parameters.expectedErpMainCommit }}
           ABIT_PYTHON: $(ABIT_PYTHON)
         timeoutInMinutes: 20
       - bash: |

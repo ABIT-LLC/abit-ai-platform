@@ -1,5 +1,6 @@
 """Isolated release gate and unknown-outcome tests; never touch live Core or ERP."""
 import base64
+import copy
 import hashlib
 import importlib.util
 import json
@@ -33,7 +34,29 @@ def manifest(commit="a" * 40):
         },
         "execution_architecture": {"AI_executor": "ABiTdot only", "fallback_cli": None},
         "native_governance_pr20_head": "2" * 40,
-        "native_governance_pr22_head": "3" * 40,
+        "native_governance_pr22_head": "4" * 40,
+        "native_erp_source": {
+            "repository": "ABIT-LLC/AI_ERPNEXT", "repository_id": 1480614709,
+            "pull_requests": {
+                "pm_autonomous_pickup": {
+                    "number": 17, "head_ref": "fix/pm-autonomous-pickup-20261117",
+                    "head_sha": "2" * 40,
+                },
+                "governance_runtime_truth": {
+                    "number": 19, "head_ref": "fix/governance-runtime-truth-20261121",
+                    "head_sha": "4" * 40,
+                },
+            },
+        },
+        "native_erp_deployment": {
+            "repository": "ABIT-LLC/AI_ERPNEXT", "repository_id": 1480614709,
+            "app_commit": "4" * 40,
+            "source_readback_sha256": "8" * 64,
+            "artifact_sha256": "9" * 64,
+            "ancestry_readback_sha256": "a" * 64,
+            "pm_autonomous_pickup_ancestor": True,
+            "governance_runtime_truth_ancestor": True,
+        },
         "native_erp_site_id": "erp-fixture",
         "erp_channel_client": {
             "source_sha256": hashlib.sha256(b"channel candidate\n").hexdigest(),
@@ -185,6 +208,85 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaises(release.ReleaseBlocked):
             release.load_manifest(path, digest)
 
+    def test_manifest_pins_canonical_erp_prs_and_exact_deployment_provenance(self):
+        value = manifest()
+        path, digest = self.package(value)
+        self.assertEqual(release.load_manifest(path, digest)[0], value)
+        source = value["native_erp_source"]
+        bad_sources = (
+            None, {}, {**source, "repository": "ABiT-Consulting/AI_ERPNEXT"},
+            {**source, "repository_id": 1288563299},
+            {**source, "repository_id": True},
+            {**source, "pull_requests": {
+                **source["pull_requests"],
+                "pm_autonomous_pickup": {
+                    **source["pull_requests"]["pm_autonomous_pickup"], "number": 20}}},
+            {**source, "pull_requests": {
+                **source["pull_requests"],
+                "governance_runtime_truth": {
+                    **source["pull_requests"]["governance_runtime_truth"],
+                    "head_ref": "fix/other",}}},
+            {**source, "pull_requests": {
+                **source["pull_requests"],
+                "governance_runtime_truth": {
+                    **source["pull_requests"]["governance_runtime_truth"],
+                    "head_sha": "7" * 40,}}},
+            {**source, "extra": "unreviewed"},
+        )
+        for bad in bad_sources:
+            with self.subTest(source=bad):
+                altered = copy.deepcopy(value)
+                altered["native_erp_source"] = bad
+                candidate, candidate_sha = self.package(altered)
+                with self.assertRaisesRegex(release.ReleaseBlocked, "canonical ABIT-LLC"):
+                    release.load_manifest(candidate, candidate_sha)
+        for head in (None, True, int("2" * 40), "bad"):
+            with self.subTest(head=head):
+                altered = copy.deepcopy(value)
+                altered["native_governance_pr20_head"] = head
+                candidate, candidate_sha = self.package(altered)
+                with self.assertRaisesRegex(release.ReleaseBlocked, "dependency head"):
+                    release.load_manifest(candidate, candidate_sha)
+        deployment = value["native_erp_deployment"]
+        bad_deployments = (
+            None, {}, {**deployment, "repository": "ABiT-Consulting/AI_ERPNEXT"},
+            {**deployment, "repository_id": 1288563299},
+            {**deployment, "repository_id": True},
+            {**deployment, "app_commit": "bad"},
+            {**deployment, "source_readback_sha256": "bad"},
+            {**deployment, "artifact_sha256": None},
+            {**deployment, "ancestry_readback_sha256": "bad"},
+            {**deployment, "pm_autonomous_pickup_ancestor": False},
+            {**deployment, "governance_runtime_truth_ancestor": False},
+            {**deployment, "extra": "unreviewed"},
+        )
+        for bad in bad_deployments:
+            with self.subTest(deployment=bad):
+                altered = copy.deepcopy(value)
+                altered["native_erp_deployment"] = bad
+                candidate, candidate_sha = self.package(altered)
+                with self.assertRaisesRegex(release.ReleaseBlocked, "deployment source"):
+                    release.load_manifest(candidate, candidate_sha)
+        # A later reviewed merge commit can differ from PR #19, but must be
+        # pinned in the manifest and attested with both ancestry readbacks.
+        integrated = copy.deepcopy(value)
+        integrated["native_erp_deployment"]["app_commit"] = "6" * 40
+        candidate, candidate_sha = self.package(integrated)
+        self.assertEqual(release.load_manifest(candidate, candidate_sha)[0], integrated)
+        receipt = {
+            "pr20_head": integrated["native_governance_pr20_head"],
+            "pr22_head": integrated["native_governance_pr22_head"],
+            "native_erp_source": integrated["native_erp_source"],
+            "deployment_provenance": integrated["native_erp_deployment"],
+            "pr20_deployed": True, "pr22_deployed": True,
+            "migration_readback_verified": True, "site_id": "erp-fixture",
+            "deployed_app_commit": "6" * 40,
+            "deployment_readback_sha256": "5" * 64,
+            "governance_queue_readback": governance_queue_readback(
+                deployed_commit="6" * 40),
+        }
+        release.verify_erp_dependency_readback(receipt, integrated)
+
     def test_operator_binding_requires_typed_epoch_and_no_original_replay(self):
         receipt = {"owner_id": "operator@example.invalid", "maintenance_epoch": 1,
                    "original_request_replayed": False}
@@ -198,12 +300,64 @@ class ReleaseControllerTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 release.operator_binding({**receipt, **change})
 
+    def test_azure_ci_receipt_requires_canonical_erp_repository_and_pr_heads(self):
+        value = manifest()
+        receipt = {
+            "pipeline_run_id": "fixture-azure-run", "agent_id": "fixture-agent",
+            "artifact_sha256": "a" * 64, "tests_passed": True,
+            "native_erp_source": value["native_erp_source"],
+            "erp_repository_id": 1480614709,
+            "erp_repository": "ABIT-LLC/AI_ERPNEXT",
+            "erp_pr17_head": value["native_governance_pr20_head"],
+            "erp_pr19_head": value["native_governance_pr22_head"],
+            "source_route_readback_sha256": "b" * 64,
+            "tested_pm_autonomous_pickup_head": value["native_governance_pr20_head"],
+            "tested_governance_runtime_truth_head": value["native_governance_pr22_head"],
+        }
+        release.verify_azure_ci_source_readback(receipt, value)
+        bad_receipts = (
+            {"native_erp_source": None},
+            {"native_erp_source": []},
+            {"native_erp_source": {**value["native_erp_source"],
+                                   "repository_id": 1288563299}},
+            {"native_erp_source": {**value["native_erp_source"],
+                                   "repository": "ABiT-Consulting/AI_ERPNEXT"}},
+            {"native_erp_source": {**value["native_erp_source"],
+                                   "pull_requests": {
+                                       **value["native_erp_source"]["pull_requests"],
+                                       "pm_autonomous_pickup": {
+                                           **value["native_erp_source"]["pull_requests"]["pm_autonomous_pickup"],
+                                           "number": 20}}}},
+            {"tested_pm_autonomous_pickup_head": "7" * 40},
+            {"tested_governance_runtime_truth_head": "8" * 40},
+            {"erp_repository_id": 1288563299},
+            {"erp_repository_id": True},
+            {"erp_repository": "ABiT-Consulting/AI_ERPNEXT"},
+            {"erp_pr17_head": "7" * 40},
+            {"erp_pr19_head": "8" * 40},
+            {"source_route_readback_sha256": "bad"},
+            {"source_route_readback_sha256": 42},
+            {"artifact_sha256": 123},
+            {"tests_passed": False},
+        )
+        for change in bad_receipts:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                release.verify_azure_ci_source_readback({**receipt, **change}, value)
+        missing_source = copy.deepcopy(value)
+        del missing_source["native_erp_source"]
+        with self.assertRaisesRegex(ValueError, "canonical ERP"):
+            release.verify_azure_ci_source_readback(
+                {key: item for key, item in receipt.items() if key != "native_erp_source"},
+                missing_source)
+
     def test_native_erp_dependency_receipt_requires_exact_deployment_readback(self):
         value = manifest()
         self.assertIn("erp_dependencies", release.REQUIRED_RECEIPTS)
         receipt = {
             "pr20_head": value["native_governance_pr20_head"],
             "pr22_head": value["native_governance_pr22_head"],
+            "native_erp_source": value["native_erp_source"],
+            "deployment_provenance": value["native_erp_deployment"],
             "pr20_deployed": True, "pr22_deployed": True,
             "migration_readback_verified": True, "site_id": "erp-fixture",
             "deployed_app_commit": "4" * 40,
@@ -211,8 +365,34 @@ class ReleaseControllerTests(unittest.TestCase):
             "governance_queue_readback": governance_queue_readback(),
         }
         release.verify_erp_dependency_readback(receipt, value)
+        for absent in ("native_erp_source", "deployment_provenance"):
+            without = {key: item for key, item in receipt.items() if key != absent}
+            with self.subTest(absent=absent), self.assertRaises(ValueError):
+                release.verify_erp_dependency_readback(without, value)
+        missing_source = copy.deepcopy(value)
+        del missing_source["native_erp_source"]
+        with self.assertRaisesRegex(ValueError, "canonical ABIT-LLC"):
+            release.verify_erp_dependency_readback(
+                {key: item for key, item in receipt.items() if key != "native_erp_source"},
+                missing_source)
         for change in (
             {"pr20_head": "6" * 40},
+            {"native_erp_source": None},
+            {"native_erp_source": []},
+            {"native_erp_source": {**value["native_erp_source"],
+                                   "repository_id": 1288563299}},
+            {"deployment_provenance": None},
+            {"deployment_provenance": {**value["native_erp_deployment"],
+                                       "repository_id": 1288563299}},
+            {"deployment_provenance": {**value["native_erp_deployment"],
+                                       "repository_id": True}},
+            {"deployment_provenance": {**value["native_erp_deployment"],
+                                       "app_commit": "6" * 40}},
+            {"deployment_provenance": {**value["native_erp_deployment"],
+                                       "artifact_sha256": "0" * 64}},
+            {"deployment_provenance": {**value["native_erp_deployment"],
+                                       "governance_runtime_truth_ancestor": False}},
+            {"deployed_app_commit": "6" * 40},
             {"pr22_head": "7" * 40},
             {"pr20_deployed": False},
             {"pr22_deployed": False},
@@ -380,7 +560,15 @@ class ReleaseControllerTests(unittest.TestCase):
             "backup": {"artifacts": artifacts},
             "independent_review": {"reviewer_id": "reviewer", "implementer_id": "implementer"},
             "azure_ci": {"pipeline_run_id": "fixture-azure-run", "agent_id": "fixture-agent",
-                         "artifact_sha256": "a" * 64, "tests_passed": True},
+                         "artifact_sha256": "a" * 64, "tests_passed": True,
+                         "native_erp_source": value["native_erp_source"],
+                         "erp_repository_id": 1480614709,
+                         "erp_repository": "ABIT-LLC/AI_ERPNEXT",
+                         "erp_pr17_head": value["native_governance_pr20_head"],
+                         "erp_pr19_head": value["native_governance_pr22_head"],
+                         "source_route_readback_sha256": "b" * 64,
+                         "tested_pm_autonomous_pickup_head": value["native_governance_pr20_head"],
+                         "tested_governance_runtime_truth_head": value["native_governance_pr22_head"]},
             "dot_scope": {"job_id": "job-fixture", "invocation_id": "inv-fixture",
                           "receipt_id": "dot-fixture"},
             "mcp_action": {"job_id": "job-fixture", "invocation_id": "inv-fixture",
@@ -390,6 +578,8 @@ class ReleaseControllerTests(unittest.TestCase):
             "erp_dependencies": {
                 "pr20_head": value["native_governance_pr20_head"],
                 "pr22_head": value["native_governance_pr22_head"],
+                "native_erp_source": value["native_erp_source"],
+                "deployment_provenance": value["native_erp_deployment"],
                 "pr20_deployed": True, "pr22_deployed": True,
                 "migration_readback_verified": True,
                 "site_id": value["native_erp_site_id"],

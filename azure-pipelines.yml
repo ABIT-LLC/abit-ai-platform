@@ -159,8 +159,12 @@ jobs:
           expected="$EXPECTED_ERP_COMMIT"
           [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || { echo "exact expectedErpCommit parameter required" >&2; exit 2; }
           erp_root="$(Agent.TempDirectory)/orch21-erp-pr20"
-          gh repo clone ABIT-LLC/AI_ERPNEXT "$erp_root" -- --branch fix/pm-autonomous-pickup-20261117 --single-branch --depth 1
+          test "$(gh api repos/ABIT-LLC/AI_ERPNEXT --jq '(.id == 1480614709) and (.full_name == "ABIT-LLC/AI_ERPNEXT") and (.private == true) and (.fork == false) and (.archived == false)')" = true
+          test "$(gh api repos/ABIT-LLC/AI_ERPNEXT/pulls/17 --jq "((.state == \"open\") or (.merged == true)) and (.head.repo.id == 1480614709) and (.head.ref == \"fix/pm-autonomous-pickup-20261117\") and (.head.sha == \"$expected\")")" = true
+          gh repo clone ABIT-LLC/AI_ERPNEXT "$erp_root" -- --no-checkout --depth 1
           cd "$erp_root"
+          git fetch --depth 1 origin refs/pull/17/head
+          git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$expected"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
           "$ABIT_PYTHON" -m unittest discover -s tests -p 'test_*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erpnext-pr20.log"
@@ -194,8 +198,12 @@ jobs:
           expected="$EXPECTED_ERP22_COMMIT"
           [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || { echo "exact expectedErp22Commit parameter required" >&2; exit 2; }
           erp_root="$(Agent.TempDirectory)/orch21-erp-pr22"
-          gh repo clone ABIT-LLC/AI_ERPNEXT "$erp_root" -- --branch fix/governance-runtime-truth-20261121 --single-branch --depth 1
+          test "$(gh api repos/ABIT-LLC/AI_ERPNEXT --jq '(.id == 1480614709) and (.full_name == "ABIT-LLC/AI_ERPNEXT") and (.private == true) and (.fork == false) and (.archived == false)')" = true
+          test "$(gh api repos/ABIT-LLC/AI_ERPNEXT/pulls/19 --jq "((.state == \"open\") or (.merged == true)) and (.head.repo.id == 1480614709) and (.head.ref == \"fix/governance-runtime-truth-20261121\") and (.head.sha == \"$expected\")")" = true
+          gh repo clone ABIT-LLC/AI_ERPNEXT "$erp_root" -- --no-checkout --depth 1
           cd "$erp_root"
+          git fetch --depth 1 origin refs/pull/19/head
+          git checkout --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$expected"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
           AGOV_FRAPPE_DECORATOR_CONTAINER='' "$ABIT_PYTHON" -m unittest discover -s tests -p 'test_*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erpnext-pr22.log"

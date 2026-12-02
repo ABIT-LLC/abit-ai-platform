@@ -47,6 +47,48 @@ ERP_GOVERNANCE_QUEUE = "agentic-governance"
 ERP_GOVERNANCE_QUEUE_MIN_TIMEOUT = 600
 ERP_WORKER_READBACK_MAX_AGE_SECONDS = 300
 ERP_WORKER_READBACK_FUTURE_SKEW_SECONDS = 30
+CANONICAL_ERP_REPOSITORY = "ABIT-LLC/AI_ERPNEXT"
+CANONICAL_ERP_REPOSITORY_ID = 1480614709
+
+
+def canonical_erp_source(manifest: dict) -> dict:
+    """Pin the migrated ERP repository and the two reviewed dependency PRs."""
+    return {
+        "repository": CANONICAL_ERP_REPOSITORY,
+        "repository_id": CANONICAL_ERP_REPOSITORY_ID,
+        "pull_requests": {
+            "pm_autonomous_pickup": {
+                "number": 17, "head_ref": "fix/pm-autonomous-pickup-20261117",
+                "head_sha": manifest["native_governance_pr20_head"],
+            },
+            "governance_runtime_truth": {
+                "number": 19, "head_ref": "fix/governance-runtime-truth-20261121",
+                "head_sha": manifest["native_governance_pr22_head"],
+            },
+        },
+    }
+
+
+def valid_canonical_erp_deployment(manifest: dict) -> bool:
+    """Require an exact approved app commit and sealed build/source ancestry evidence."""
+    value = manifest.get("native_erp_deployment")
+    return (isinstance(value, dict)
+            and set(value) == {"repository", "repository_id", "app_commit",
+                               "source_readback_sha256", "artifact_sha256",
+                               "ancestry_readback_sha256",
+                               "pm_autonomous_pickup_ancestor",
+                               "governance_runtime_truth_ancestor"}
+            and value.get("repository") == CANONICAL_ERP_REPOSITORY
+            and type(value.get("repository_id")) is int
+            and value["repository_id"] == CANONICAL_ERP_REPOSITORY_ID
+            and type(value.get("app_commit")) is str
+            and re.fullmatch(r"[0-9a-f]{40}", value["app_commit"]) is not None
+            and all(type(value.get(key)) is str
+                    and re.fullmatch(r"[0-9a-f]{64}", value[key]) is not None
+                    for key in ("source_readback_sha256", "artifact_sha256",
+                                "ancestry_readback_sha256"))
+            and value["pm_autonomous_pickup_ancestor"] is True
+            and value["governance_runtime_truth_ancestor"] is True)
 
 # IT must pin the operator-owned trust location and every role key fingerprint
 # in reviewed source. A caller-selected directory or environment variable is
@@ -164,8 +206,13 @@ def load_manifest(path: Path, expected_sha256: str) -> tuple[dict, str]:
             or "approved" in auth or "manifest_sha256" in auth):
         raise ReleaseBlocked("authorization must come from a fresh detached signed release receipt")
     for name in ("native_governance_pr20_head", "native_governance_pr22_head"):
-        if not re.fullmatch(r"[0-9a-f]{40}", str(manifest.get(name, ""))):
+        head = manifest.get(name)
+        if type(head) is not str or re.fullmatch(r"[0-9a-f]{40}", head) is None:
             raise ReleaseBlocked("exact ERPNext dependency head is missing: " + name)
+    if manifest.get("native_erp_source") != canonical_erp_source(manifest):
+        raise ReleaseBlocked("canonical ABIT-LLC ERP repository and PR mapping are missing or changed")
+    if not valid_canonical_erp_deployment(manifest):
+        raise ReleaseBlocked("exact canonical ERP deployment source and ancestry proof are missing")
     site_id = manifest.get("native_erp_site_id")
     if not isinstance(site_id, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{3,200}", site_id):
         raise ReleaseBlocked("exact ERPNext site ID is missing from release manifest")
@@ -337,11 +384,49 @@ def verify_erp_governance_worker_freshness(receipt: dict, *, now_unix: int | Non
         raise ValueError("ERPNext governance serving worker readback is stale or future-dated")
 
 
+def verify_azure_ci_source_readback(receipt: dict, manifest: dict) -> None:
+    """Bind the signed CI artifact to the canonical ERP PRs tested for this release."""
+    if (not receipt.get("pipeline_run_id") or not receipt.get("agent_id")
+            or type(receipt.get("artifact_sha256")) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", receipt["artifact_sha256"]) is None
+            or receipt.get("tests_passed") is not True):
+        raise ValueError("Azure receipt must prove a real run, assigned agent, artifact and passing tests")
+    try:
+        expected_source = canonical_erp_source(manifest)
+    except (KeyError, TypeError) as error:
+        raise ValueError("Azure receipt lacks canonical ERP source mapping") from error
+    if (manifest.get("native_erp_source") != expected_source
+            or receipt.get("native_erp_source") != expected_source
+            or type(receipt.get("erp_repository_id")) is not int
+            or receipt["erp_repository_id"] != CANONICAL_ERP_REPOSITORY_ID
+            or receipt.get("erp_repository") != CANONICAL_ERP_REPOSITORY
+            or receipt.get("erp_pr17_head") != manifest["native_governance_pr20_head"]
+            or receipt.get("erp_pr19_head") != manifest["native_governance_pr22_head"]
+            or receipt.get("tested_pm_autonomous_pickup_head")
+            != manifest["native_governance_pr20_head"]
+            or receipt.get("tested_governance_runtime_truth_head")
+            != manifest["native_governance_pr22_head"]
+            or type(receipt.get("source_route_readback_sha256")) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", receipt["source_route_readback_sha256"]) is None):
+        raise ValueError("Azure receipt is not bound to the canonical ERP repository and PR heads")
+
+
 def verify_erp_dependency_readback(receipt: dict, manifest: dict) -> None:
     """Require independent site readback of the two exact native dependency heads."""
     if (receipt.get("pr20_head") != manifest["native_governance_pr20_head"]
             or receipt.get("pr22_head") != manifest["native_governance_pr22_head"]):
         raise ValueError("ERPNext dependency readback does not match exact PR heads")
+    try:
+        expected_source = canonical_erp_source(manifest)
+    except (KeyError, TypeError) as error:
+        raise ValueError("ERPNext manifest lacks canonical ABIT-LLC source binding") from error
+    if (manifest.get("native_erp_source") != expected_source
+            or receipt.get("native_erp_source") != expected_source):
+        raise ValueError("ERPNext dependency receipt lacks canonical ABIT-LLC source binding")
+    if (not valid_canonical_erp_deployment(manifest)
+            or receipt.get("deployment_provenance") != manifest["native_erp_deployment"]
+            or receipt.get("deployed_app_commit") != manifest["native_erp_deployment"]["app_commit"]):
+        raise ValueError("ERPNext deployment provenance is not bound to the approved exact source")
     if (receipt.get("pr20_deployed") is not True
             or receipt.get("pr22_deployed") is not True
             or receipt.get("migration_readback_verified") is not True):
@@ -405,8 +490,7 @@ def _verify_required_receipts(manifest: dict, digest: str, receipts_dir: Path,
                 if not receipt.get("reviewer_id") or receipt.get("reviewer_id") == receipt.get("implementer_id"):
                     raise ValueError("independent reviewer must be distinct from the implementer")
             elif kind == "azure_ci":
-                if not receipt.get("pipeline_run_id") or not receipt.get("agent_id") or not re.fullmatch(r"[0-9a-f]{64}", str(receipt.get("artifact_sha256", ""))) or receipt.get("tests_passed") is not True:
-                    raise ValueError("Azure receipt must prove a real run, assigned agent, artifact and passing tests")
+                verify_azure_ci_source_readback(receipt, manifest)
             elif kind in ("dot_scope", "mcp_action"):
                 if not receipt.get("job_id") or not receipt.get("invocation_id") or not receipt.get("receipt_id"):
                     raise ValueError(f"{kind} receipt lacks the original job/invocation/receipt identity")

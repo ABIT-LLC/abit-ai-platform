@@ -111,7 +111,18 @@ def route_trust():
 
 
 def core_original_receipt(value):
-    """Read the original through a fixed authenticated route-only endpoint."""
+    """Read one exact signed admission through Core's route verifier."""
+    # The route-only worker shares the gateway process. A blocking HTTP call
+    # back to its own event loop would time out while the original is held.
+    # Invoke the same private verifier used by /gateway/v2/original-receipt.
+    # Primary Core has no target secret and must use the fixed authenticated
+    # localhost receipt-only route below.
+    if os.getenv('ABIT_CORE_STARTUP_PROFILE') == 'owner_route_only':
+        from open_webui.routers.agentic_owner_gateway import verified_original_receipt_v2
+        from open_webui import owner_route_only
+
+        owner_route_only.require_private_worker_boundary()
+        return verified_original_receipt_v2(value)
     import httpx
 
     if (not isinstance(RECEIPT_READ_TOKEN_SHA256, str)

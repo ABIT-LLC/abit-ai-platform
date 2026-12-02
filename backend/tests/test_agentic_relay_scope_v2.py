@@ -201,6 +201,22 @@ class OwnerRouteV2(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(self.f.module.CapabilityUnavailable):
                 self.v2.core_original_receipt(admission)
 
+    async def test_private_worker_reads_exact_local_route_verifier_without_self_http(self):
+        from open_webui import owner_route_only
+        from open_webui.routers import agentic_owner_gateway as gateway
+
+        self.patch_receipt.stop()
+        value = {'protocol_version': 2, 'scope': {'fixture': 'original'}}
+        expected = {'protocol_version': 2, 'admission_receipt': {'signed': True}}
+        with patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}), \
+             patch.object(owner_route_only, 'require_private_worker_boundary',
+                          return_value={'target_id': self.target}) as boundary, \
+             patch.object(gateway, 'verified_original_receipt_v2',
+                          return_value=expected) as verified:
+            self.assertEqual(self.v2.core_original_receipt(value), expected)
+        boundary.assert_called_once_with()
+        verified.assert_called_once_with(value)
+
     async def test_two_signed_proofs_dispatch_and_duplicate_suppression(self):
         row, packet, envelope = await self.original()
         self.assertEqual([args['json']['protocol_version'] for _, args in self.f.calls], [2, 2])

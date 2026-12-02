@@ -381,6 +381,241 @@ class RouteContract(unittest.TestCase):
                 'SELECT count(*) FROM governance_inbox WHERE erp_project=?',
                 (project,)).fetchone()[0], 1)
 
+    def test_private_dot_journal_is_fixed_mode_and_never_follows_symlink(self):
+        import stat
+        from open_webui import env, owner_route_only
+        from open_webui.utils import erp_dot_execution as dot_execution
+
+        root = Path(self.temp.name)
+        approved = root / 'agentic-governance.sqlite'
+        with patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}), \
+             patch.object(env, 'DATA_DIR', root), \
+             patch.object(dot_execution, 'STATE_DIR', None), \
+             patch.object(owner_route_only, 'APPROVED_LEDGER_PATH', approved), \
+             patch.object(owner_route_only, 'require_private_worker_boundary',
+                          return_value={'owner_id': OWNER_A}):
+            journal = dot_execution.primary_journal_path(create=True)
+            self.assertEqual(journal.parent, root)
+            self.assertEqual(stat.S_IMODE(journal.lstat().st_mode), 0o600)
+            journal.unlink()
+            target = root / 'foreign-target'
+            target.write_bytes(b'foreign')
+            journal.symlink_to(target)
+            with self.assertRaises(ValueError):
+                dot_execution.primary_journal_path(create=True)
+
+    def test_private_recovery_requires_exact_original_scope_and_signed_route(self):
+        import sqlite3
+        from open_webui.utils import agentic_owner_worker as worker
+        from open_webui.utils import erp_dot_execution
+        from open_webui.utils import agentic_relay_scope as relay
+        from open_webui.utils import agentic_relay_scope_v2 as v2
+        from open_webui.utils import abitdot_primary as dot
+        from open_webui.utils.agentic_bridge import digest
+
+        project = 'PROJ-CANARY-RECOVERY'
+        invocation = 'canary-recovery-0001'
+        agent = 'canary-agent-0001'
+        run = 'agov-recovery-0001'
+        packet_hash = 'b' * 64
+        trust = {'owner_id': OWNER_A, 'project_id': project, 'target_id': TARGET}
+        row = {'invocation_id': invocation, 'erp_project': project,
+               'erp_task': 'TASK-CANARY-RECOVERY', 'agent_id': agent,
+               'target_role': 'developer', 'automation_run_id': run,
+               'packet_hash': packet_hash, 'pinned_epoch': 2}
+        scope = {'owner': OWNER_A, 'project_id': project,
+                 'invocation_id': invocation, 'task_id': row['erp_task'],
+                 'agent_id': agent, 'role': 'developer', 'run_id': run,
+                 'work_packet_digest': packet_hash, 'account_id': 'a' * 64}
+        admitted = {'protocol_version': 2, 'scope': scope,
+                    'submission_proof': {'gateway_session_id': SESSION}}
+        envelope = {'owner_id': OWNER_A, 'automation_id': agent,
+                    'run_id': run,
+                    'idempotency_key': dot.dot_primary_key(OWNER_A, agent, run),
+                    'governance_scope': admitted}
+        receipt = {'owner': OWNER_A, 'invocation_id': invocation,
+                   'run_id': run, 'work_packet_digest': packet_hash,
+                   'route_binding': {'binding': {
+                       'owner': OWNER_A, 'target_id': TARGET,
+                       'route_epoch': 2, 'session_id': SESSION}}}
+        journal = self.registry.database.parent / 'abitdot-primary.sqlite'
+        with sqlite3.connect(journal) as db:
+            db.execute('CREATE TABLE dot_primary_runs '
+                       '(id TEXT,owner TEXT,automation_id TEXT,original_run_id TEXT,'
+                       'envelope_json TEXT,status TEXT,scope_receipt_json TEXT)')
+            db.execute('INSERT INTO dot_primary_runs VALUES(?,?,?,?,?,?,?)',
+                       (envelope['idempotency_key'], OWNER_A, agent, run,
+                        json.dumps(envelope), 'unknown', None))
+        journal.chmod(0o600)
+        def lookup(_):
+            return {'protocol_version': 2, 'admission_receipt': receipt}
+        with patch.object(erp_dot_execution, 'primary_journal_path',
+                          return_value=journal), \
+             patch.object(relay, 'handoff_scope', return_value=admitted), \
+             patch.object(v2, 'core_original_receipt', side_effect=lookup):
+            _, fingerprint = worker._private_original_snapshot(
+                self.registry.database, trust, row)
+            self.assertEqual(fingerprint, digest(receipt))
+            receipt['route_binding']['binding']['route_epoch'] = 3
+            with self.assertRaises(worker.WorkerHeld):
+                worker._private_original_snapshot(self.registry.database, trust, row)
+            receipt['route_binding']['binding']['route_epoch'] = 2
+            receipt['work_packet_digest'] = 'c' * 64
+            with self.assertRaises(worker.WorkerHeld):
+                worker._private_original_snapshot(self.registry.database, trust, row)
+
+    def test_read_only_private_publication_never_resubmits_unknown_result(self):
+        from types import SimpleNamespace
+        from open_webui.utils import agentic_owner_worker as worker
+        from open_webui.utils import agentic_result_store as result_store
+        from open_webui.utils.agentic_bridge import digest
+
+        event = {'event_id': 'erp-result-recovery-0001',
+                 'invocation_id': 'canary-recovery-0001',
+                 'run_id': 'agov-recovery-0001',
+                 'project_id': 'PROJ-CANARY-RECOVERY',
+                 'task_id': 'TASK-CANARY-RECOVERY'}
+        row = {'invocation_id': event['invocation_id'],
+               'automation_run_id': event['run_id'],
+               'erp_project': event['project_id'],
+               'erp_task': event['task_id']}
+        saved = {'invocation_id': event['invocation_id'], 'run_id': event['run_id'],
+                 'event': event, 'result': {'outcome': 'pass'},
+                 'result_sha256': digest({'outcome': 'pass'}),
+                 'phase': 'uncertain'}
+        requests = []
+        async def request(method, path, **kwargs):
+            requests.append((method, path, kwargs))
+            return {'message': {'exists': False, 'event_id': event['event_id']}}
+        bridge = SimpleNamespace(erp=SimpleNamespace(request=request),
+                                 secret='synthetic-bridge-secret')
+        self.assertIsNone(asyncio.run(worker._read_only_publication(
+            row, saved, bridge, self.registry.database)))
+        self.assertEqual([item[0] for item in requests], ['GET'])
+        saved['phase'] = 'pending'
+        self.assertIsNone(asyncio.run(worker._read_only_publication(
+            row, saved, bridge, self.registry.database)))
+        self.assertEqual([item[0] for item in requests], ['GET', 'GET'])
+        async def found(method, path, **kwargs):
+            requests.append((method, path, kwargs))
+            return {'message': {'exists': True,
+                                'event_id': event['event_id'],
+                                'content_sha256': digest(event),
+                                'receipt': {'event_id': event['event_id'],
+                                            'task_id': event['task_id'],
+                                            'run_id': event['run_id'],
+                                            'durable': True,
+                                            'modified': 'fixture-modified',
+                                            'status': 'Working'}}}
+        bridge.erp.request = found
+        stored = []
+        with patch.object(result_store, 'publication_receipt',
+                          side_effect=lambda *args, **kwargs:
+                          stored.append((args, kwargs))), \
+             patch.object(result_store, 'get_result',
+                          return_value={**saved, 'phase': 'published',
+                                        'receipt': {'event_id': event['event_id'],
+                                                    'task_id': event['task_id'],
+                                                    'run_id': event['run_id'],
+                                                    'durable': True,
+                                                    'modified': 'fixture-modified',
+                                                    'status': 'Working'}}):
+            receipt = asyncio.run(worker._read_only_publication(
+                row, saved, bridge, self.registry.database))
+        self.assertEqual(receipt['event_id'], event['event_id'])
+        self.assertEqual([item[0] for item in requests], ['GET', 'GET', 'GET'])
+        self.assertEqual(stored[0][0][0], event['invocation_id'])
+        self.assertEqual(stored[0][1]['native_content_sha256'], digest(event))
+        saved['event']['invocation_id'] = 'foreign-original'
+        with self.assertRaises(worker.WorkerHeld):
+            asyncio.run(worker._read_only_publication(
+                row, saved, bridge, self.registry.database))
+        self.assertEqual(len(requests), 3)
+
+    def test_private_recovery_refuses_unsubmitted_original_before_any_observation(self):
+        from types import SimpleNamespace
+        from open_webui import owner_route_only
+        from open_webui.utils import agentic_governance as ledger
+        from open_webui.utils import agentic_recovery
+
+        row = {'invocation_id': 'canary-recovery-0001',
+               'erp_project': 'PROJ-CANARY-RECOVERY',
+               'state': 'uncertain', 'submitted_at': None,
+               'dispatch_attempts': 0, 'automation_run_id': None}
+        bridge = SimpleNamespace(erp=SimpleNamespace(
+            request=lambda *_a, **_k: self.fail('No transport call is allowed')))
+        with patch.object(ledger, 'find', return_value=row), \
+             patch.object(owner_route_only, 'APPROVED_LEDGER_PATH',
+                          self.registry.database), \
+             patch.object(owner_route_only, 'require_private_worker_boundary',
+                          return_value={'project_id': row['erp_project']}):
+            with self.assertRaisesRegex(ValueError, 'one submitted original'):
+                asyncio.run(agentic_recovery.recover_original(
+                    row['invocation_id'], config={}, project_gate=None,
+                    bridge=bridge, db_path=self.registry.database,
+                    submitted_v2=True,
+                    submitted_v2_admission_digest='d' * 64))
+    def test_private_worker_advances_only_matching_published_receipt(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from open_webui.utils import agentic_owner_worker as worker
+        from open_webui.utils import agentic_erp_runtime as runtime
+        from open_webui.utils import agentic_result_store as store
+        from open_webui.utils import agentic_orchestrator as orchestrator
+        from open_webui.utils import agentic_bridge as bridge_module
+        from open_webui.routers import agentic_governance as primary
+        from open_webui.utils.agentic_bridge import digest
+
+        trust = {'owner_id': OWNER_A, 'project_id': 'PROJ-CANARY-RECOVERY',
+                 'target_id': TARGET}
+        receipt = {'event_id': 'erp-result-recovery-0001',
+                   'task_id': 'TASK-CANARY-RECOVERY',
+                   'run_id': 'agov-recovery-0001', 'durable': True,
+                   'modified': 'fixture-modified', 'status': 'Working'}
+        row = {'invocation_id': 'canary-recovery-0001',
+               'automation_run_id': receipt['run_id'], 'pinned_epoch': 2}
+        event = {'event_id': receipt['event_id'],
+                 'task_id': receipt['task_id'],
+                 'run_id': receipt['run_id'],
+                 'invocation_id': row['invocation_id']}
+        saved = {'phase': 'published', 'event': event,
+                 'invocation_id': row['invocation_id'],
+                 'run_id': row['automation_run_id'],
+                 'result': {'outcome': 'pass'},
+                 'result_sha256': digest({'outcome': 'pass'}),
+                 'receipt': receipt}
+        bridge = SimpleNamespace(close=AsyncMock(), secret='synthetic',
+                                 erp=SimpleNamespace(request=AsyncMock(
+                                     side_effect=AssertionError('No ERP request expected'))))
+        advance = AsyncMock()
+        with patch.object(worker, '_boundary',
+                          return_value=(self.registry.database, trust)), \
+             patch.object(worker, '_recoverable_original', return_value=row), \
+             patch.object(worker, '_private_original_snapshot',
+                          return_value=({'status': 'delegated'}, 'd' * 64)), \
+             patch.object(worker, 'native_original_scope',
+                          return_value=nullcontext()), \
+             patch.object(runtime, 'configured_channel_v2',
+                          return_value=SimpleNamespace(
+                              status=lambda: {'connected': True})), \
+             patch.object(primary, '_config', return_value={}), \
+             patch.object(store, 'get_result', return_value=saved), \
+             patch.object(bridge_module, 'ERPBridge', return_value=bridge), \
+             patch.object(orchestrator, 'advance', advance), \
+             patch.object(worker, '_read_only_publication',
+                          new_callable=AsyncMock) as observed:
+            observed.return_value = {**receipt, 'event_id': 'foreign-result'}
+            with self.assertRaises(worker.WorkerHeld):
+                asyncio.run(worker.recover_one_original(None))
+            advance.assert_not_awaited()
+            observed.return_value = receipt
+            self.assertTrue(asyncio.run(worker.recover_one_original(None)))
+            advance.assert_awaited_once()
+            self.assertEqual(advance.call_args.args[:2],
+                             (row['invocation_id'], receipt))
+        bridge.erp.request.assert_not_awaited()
+
     def test_cutover_denies_unresolved_primary_original(self):
         from open_webui.utils import agentic_governance as ledger
 

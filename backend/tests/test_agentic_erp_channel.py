@@ -767,6 +767,75 @@ class DurableNativePost(unittest.IsolatedAsyncioTestCase):
             ).fetchone()[0], 'uncertain'
         )
 
+    async def test_multipart_regenerated_boundary_holds_confirmed_original(self):
+        channel = self.core_channel()
+        frames = []
+
+        class Socket:
+            async def send_text(self, raw):
+                frame = json.loads(raw)
+                frames.append(frame)
+                channel._connection.pending[frame['id']].set_result({
+                    'type': 'response', 'id': frame['id'], 'status': 201,
+                    'headers': {'content-type': 'application/json'},
+                    'body_base64': base64.b64encode(b'{"message":"uploaded"}').decode(),
+                })
+
+        channel._connection = core._Connection(Socket())
+        fields = {'doctype': 'Task', 'docname': 'SYNTHETIC-TASK', 'is_private': '1'}
+        file = {'file': ('evidence.txt', b'exact synthetic evidence', 'text/plain')}
+        async with httpx.AsyncClient(
+            transport=channel.transport(), base_url='https://erp.abit.ai',
+        ) as client:
+            with core.native_post_operation(
+                self.scope, self.step, target_id=self.target, route_epoch=7
+            ):
+                first = await client.post('/api/method/upload_file', data=fields, files=file)
+            self.assertEqual(first.status_code, 201)
+            with core.native_post_operation(
+                self.scope, self.step, target_id=self.target, route_epoch=7
+            ):
+                with self.assertRaises(core.ERPChannelError):
+                    await client.post('/api/method/upload_file', data=fields, files=file)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(
+            sqlite3.connect(self.ledger).execute(
+                'SELECT phase FROM native_post_v2'
+            ).fetchone()[0], 'confirmed'
+        )
+
+    async def test_multipart_regenerated_boundary_never_reissues_uncertain_original(self):
+        channel = self.core_channel(timeout=0.05)
+        frames = []
+
+        class Blackhole:
+            async def send_text(self, raw):
+                frames.append(json.loads(raw))
+
+        channel._connection = core._Connection(Blackhole())
+        fields = {'doctype': 'Task', 'docname': 'SYNTHETIC-TASK', 'is_private': '1'}
+        file = {'file': ('evidence.txt', b'exact synthetic evidence', 'text/plain')}
+        async with httpx.AsyncClient(
+            transport=channel.transport(), base_url='https://erp.abit.ai',
+        ) as client:
+            with core.native_post_operation(
+                self.scope, self.step, target_id=self.target, route_epoch=7
+            ):
+                with self.assertRaises(core.ERPChannelError) as first:
+                    await client.post('/api/method/upload_file', data=fields, files=file)
+            self.assertTrue(first.exception.outcome_uncertain)
+            with core.native_post_operation(
+                self.scope, self.step, target_id=self.target, route_epoch=7
+            ):
+                with self.assertRaises(core.ERPChannelError):
+                    await client.post('/api/method/upload_file', data=fields, files=file)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(
+            sqlite3.connect(self.ledger).execute(
+                'SELECT phase FROM native_post_v2'
+            ).fetchone()[0], 'uncertain'
+        )
+
     async def test_private_journal_mode_and_exact_schema_are_required(self):
         self.ledger.chmod(0o644)
         with self.assertRaises(ValueError):

@@ -18,6 +18,39 @@ from open_webui.utils.erp_dot_workflow import POLICY, task_context
 # journal and dispatch lock are shared with the application.
 STATE_DIR = None
 
+
+def primary_journal_path(*, create=False):
+    """One owner-bound private Dot journal for both dispatch and recovery."""
+    from open_webui.env import DATA_DIR
+
+    root = Path(STATE_DIR or DATA_DIR)
+    if os.getenv('ABIT_CORE_STARTUP_PROFILE') == 'owner_route_only':
+        from open_webui import owner_route_only
+
+        owner_route_only.require_private_worker_boundary()
+        approved = owner_route_only.APPROVED_LEDGER_PATH
+        if not isinstance(approved, Path) or root != approved.parent:
+            raise ValueError('Private Dot journal differs from owner route ledger')
+        journal = root / 'abitdot-primary.sqlite'
+        if create:
+            try:
+                fd = os.open(journal, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                os.close(fd)
+        try:
+            info = journal.lstat()
+        except FileNotFoundError:
+            if create:
+                raise ValueError('Private Dot journal was not created')
+        else:
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600):
+                raise ValueError('Private Dot journal ownership or mode changed')
+        return journal
+    return root / 'abitdot-primary.sqlite'
+
 QA_EVIDENCE_ROOT = Path('/srv/abit-dev-linux/abit-ai/qa-service/evidence')
 
 
@@ -216,7 +249,7 @@ async def dispatch_task_dot(
                 preflight_offer=initial['route_offer'],
                 submission_offer=None,
             )
-    path = Path(STATE_DIR or DATA_DIR) / 'abitdot-primary.sqlite'
+    path = primary_journal_path()
 
     async def send_original(value):
         return await send_via_existing_relay(value, timeout_seconds=3610, stream=True)
@@ -240,6 +273,7 @@ async def dispatch_task_dot(
             raise ERPStateChanged('This governed Task requires its scoped project execution fence')
         if role == 'developer' and not await erp.assigned(fresh):
             raise ERPStateChanged('ERP developer assignment changed while queued; no Dot request was submitted')
+        path = primary_journal_path(create=True)
         for attempt in range(20):
             if before_submit is not None:
                 proof = await before_submit()

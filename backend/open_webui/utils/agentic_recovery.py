@@ -49,17 +49,16 @@ async def observe_original(envelope):
     return (receipt, data) if receipt.get('status') == 'accepted' else (None, None)
 
 
-async def read_original(row, automation):
-    from open_webui.env import DATA_DIR
+async def read_original(row, automation, *, expected_v2_admission_digest=None):
+    from open_webui.utils.erp_dot_execution import primary_journal_path, save_dot_reply
     from open_webui.utils.abitdot_primary import (
         ledger as dot_ledger,
         record_receipt,
         dot_primary_key,
         verify_saved_scope_receipt,
     )
-    from open_webui.utils.erp_dot_execution import save_dot_reply
 
-    path = Path(DATA_DIR) / 'abitdot-primary.sqlite'
+    path = primary_journal_path()
     if not path.is_file():
         return None
     with dot_ledger(path) as db:
@@ -106,12 +105,22 @@ async def read_original(row, automation):
         original['root_message_id'] = observed['root_message_id']
         original['reply_message_id'] = observed['reply_message_id']
     verify_saved_scope_receipt(original)
+    if expected_v2_admission_digest is not None:
+        from open_webui.utils.agentic_bridge import digest
+
+        if (envelope.get('governance_scope', {}).get('protocol_version') != 2
+                or not original.get('scope_receipt_json')
+                or digest(json.loads(original['scope_receipt_json']))
+                != expected_v2_admission_digest):
+            raise ValueError('Observed provider receipt differs from signed original admission')
     await save_dot_reply(automation, row['automation_run_id'], envelope['task']['original_prompt'], original)
     return original
 
 
 async def recover_original(
-    invocation, *, config, project_gate, bridge, app=None, db_path=None, reader=None, adapter=None, automation=None
+    invocation, *, config, project_gate, bridge, app=None, db_path=None, reader=None,
+    adapter=None, automation=None, submitted_v2=False,
+    submitted_v2_admission_digest=None,
 ):
     from open_webui.utils.agentic_executor import complete_original, reconcile_publication, DotAdapter
     from open_webui.utils.agentic_result_store import get_result
@@ -119,10 +128,44 @@ async def recover_original(
     row = ledger.find(invocation, db_path, include_private=True)
     if not row:
         return None
+    if submitted_v2:
+        from open_webui import owner_route_only
+        from open_webui.utils.agentic_bridge import stable_run_id
+        import re
+
+        if (reader is not None or not isinstance(submitted_v2_admission_digest, str)
+                or re.fullmatch(r'[a-f0-9]{64}', submitted_v2_admission_digest) is None):
+            raise ValueError('Private v2 recovery requires its exact signed admission')
+        trust = owner_route_only.require_private_worker_boundary()
+        if (db_path != owner_route_only.APPROVED_LEDGER_PATH
+                or row['erp_project'] != trust['project_id']
+                or row['state'] not in {'running', 'uncertain'}
+                or row['submitted_at'] is None
+                or row['dispatch_attempts'] != 1
+                or row['automation_run_id'] != stable_run_id(invocation)):
+            raise ValueError('Private v2 recovery requires one submitted original')
+        with ledger.connect(db_path) as db:
+            pin = db.execute(
+                'SELECT owner,target_id,route_epoch FROM owner_route_invocation WHERE invocation_id=?',
+                (invocation,),
+            ).fetchone()
+            active = db.execute(
+                'SELECT epoch,state FROM owner_route WHERE owner=?',
+                (trust['owner_id'],),
+            ).fetchone()
+        if (pin is None or pin['owner'] != trust['owner_id']
+                or pin['target_id'] != trust['target_id']
+                or active is None or active['state'] != 'enabled'
+                or pin['route_epoch'] != active['epoch']):
+            raise ValueError('Private v2 recovery route pin differs')
     from open_webui.utils.agentic_execution_fence import historical_cli_owned
     if historical_cli_owned(invocation, db_path):
         return None
     saved = get_result(invocation, db_path)
+    if saved and submitted_v2:
+        # Private v2 publication recovery is GET-only in its dedicated worker.
+        # This generic path could POST a pending result, so never enter it.
+        raise ValueError('Private v2 saved result requires read-only publication recovery')
     if saved:
         # Read-only receipt recovery remains possible after revocation. The
         # caller must re-gate before it dispatches any successor work.
@@ -137,7 +180,9 @@ async def recover_original(
                 return None
             await project_gate(row['erp_project'], config)
         return await reconcile_publication(invocation, bridge, db_path)
-    if row['state'] not in {'uncertain', 'cancel_requested'} or not row['automation_run_id']:
+    if row['state'] not in (
+            {'running', 'uncertain'} if submitted_v2 else {'uncertain', 'cancel_requested'}
+    ) or not row['automation_run_id']:
         return None
     if row['target_role'] == 'it_manager':
         # The trusted action journal, rather than a Dot session, owns IT.
@@ -170,17 +215,29 @@ async def recover_original(
         from open_webui.utils.agentic_external_completion import human_terminal, retire
         configured_ai = {item['erp_user'].casefold() for item in ledger.roster(row['erp_project'], db_path)}
         if human_terminal(terminal_task, configured_ai):
+            if submitted_v2:
+                # This lane observes only the original; a human terminal
+                # transition requires its own reviewed, non-replay adapter.
+                return None
             await retire(row, automation, bridge, db_path=db_path)
             return None  # No model result exists to publish or advance as QA.
-    record = await read_format_correction(
-        row, automation, config=config, project_gate=project_gate, bridge=bridge, db_path=db_path
-    )
-    if record is False:
-        return None  # Protected capture exists, but current authorization is held.
-    if record is None:
-        record = await (reader or read_original)(row, automation)
+    if submitted_v2:
+        # Only the original signed owner-bound Relay observation is admissible.
+        # Protected format correction and pre-submission replay are excluded.
+        record = await read_original(
+            row, automation,
+            expected_v2_admission_digest=submitted_v2_admission_digest,
+        )
+    else:
+        record = await read_format_correction(
+            row, automation, config=config, project_gate=project_gate, bridge=bridge, db_path=db_path
+        )
+        if record is False:
+            return None  # Protected capture exists, but current authorization is held.
+        if record is None:
+            record = await (reader or read_original)(row, automation)
     if not record:
-        if row['submitted_at'] is None and row['state'] == 'uncertain':
+        if not submitted_v2 and row['submitted_at'] is None and row['state'] == 'uncertain':
             return await resume_unsubmitted(
                 row, automation, adapter or DotAdapter(app), bridge, project_gate, config, db_path
             )

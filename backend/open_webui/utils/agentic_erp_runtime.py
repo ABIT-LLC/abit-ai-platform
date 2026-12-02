@@ -104,8 +104,9 @@ def configured_channel_v2():
             or value['protocol_version'] != 2):
         raise ValueError('Route-only Core requires its exact enabled ERP channel v2 identity')
     from open_webui.routers.agentic_owner_gateway import v2_public_trust
-    from open_webui.utils.agentic_erp_channel import ChannelProfile, ReverseERPChannel
+    from open_webui.utils.agentic_erp_channel import ChannelProfile, ReverseERPChannel, NativePostJournal
     from open_webui.utils.agentic_bridge import digest
+    from open_webui.owner_route_only import APPROVED_LEDGER_PATH, require_private_worker_boundary
 
     if value['target_id'] != v2_public_trust()['target_id']:
         raise ValueError('Native ERP channel target differs from fixed Core route')
@@ -113,13 +114,20 @@ def configured_channel_v2():
     if isinstance(legacy, dict) and legacy.get('enabled') is True and legacy.get('bridge_id') == value['bridge_id']:
         raise ValueError('Native ERP channel v2 requires a distinct bridge identity')
     profile = ChannelProfile(**value)
+    private_identity = require_private_worker_boundary()
+    if private_identity.get('target_id') != profile.target_id:
+        raise ValueError('Native ERP channel target differs from private owner route')
     secret = _private_v2_control_secret()
-    signature = digest([value, secret])
+    signature = digest([value, secret, str(APPROVED_LEDGER_PATH)])
     if _CHANNEL_V2 is not None:
         if _FINGERPRINT_V2 != signature:
             raise ValueError('Private ERP channel v2 identity changed; controlled service reload is required')
         return _CHANNEL_V2
-    _CHANNEL_V2 = ReverseERPChannel(profile, secret, request_timeout=8)
+    _CHANNEL_V2 = ReverseERPChannel(
+        profile, secret, request_timeout=8,
+        post_journal=NativePostJournal(APPROVED_LEDGER_PATH),
+        require_private_boundary=require_private_worker_boundary,
+    )
     _FINGERPRINT_V2 = signature
     return _CHANNEL_V2
 

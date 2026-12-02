@@ -8,6 +8,7 @@ prints native requests, replies, credentials or exception details.
 from __future__ import annotations
 import asyncio
 import base64
+import hashlib
 from dataclasses import dataclass
 from email.parser import BytesParser
 from email.policy import default as mime_policy
@@ -16,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sqlite3
 from urllib.parse import parse_qs, parse_qsl, unquote, urlsplit
 
 import httpx
@@ -39,6 +41,7 @@ APPROVED_TARGET_ID = None
 APPROVED_ROUTE_EPOCH = None
 APPROVED_CONFIG_PATH = None
 APPROVED_CONTROL_TOKEN_PATH = None
+APPROVED_POST_JOURNAL_PATH = None  # Reviewed private pre-existing guest SQLite file.
 V2_WSS = 'wss://abit.ai/api/v1/agentic/erp-channel/v2'
 V2_PATH = '/api/v1/agentic/erp-channel/v2'
 
@@ -311,8 +314,168 @@ class ClientConfig:
             raise ValueError('ERP channel requires its reviewed fixed native localhost identity')
 
 
+def _request_fingerprint(method, path, headers, body):
+    body_hash = hashlib.sha256(body).hexdigest()
+    exact = _json([method, path, sorted(headers.items()), body_hash]).encode('utf-8')
+    return hashlib.sha256(exact).hexdigest(), body_hash
+
+
+class GuestPostJournal:
+    """Durable guest-side fence for the original Core request ID across reconnects."""
+
+    def __init__(self, path):
+        if path is None:
+            raise ValueError('Private guest native POST journal source pin is unavailable')
+        self.path = Path(path)
+        self._connect().close()
+
+    def _connect(self):
+        path = self.path
+        if not path.is_absolute():
+            raise ValueError('Private guest native POST journal path must be absolute')
+        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            parent = os.fstat(parent_fd)
+            if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+                    or stat.S_IMODE(parent.st_mode) != 0o700):
+                raise ValueError('Private guest native POST journal directory is unavailable')
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                        or stat.S_IMODE(info.st_mode) != 0o600):
+                    raise ValueError('Private guest native POST journal file is unavailable')
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent_fd)
+        db = sqlite3.connect(str(path), timeout=5, isolation_level=None)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA synchronous=FULL')
+            schema = '''CREATE TABLE guest_post_v2 (
+                request_id TEXT PRIMARY KEY,
+                target_id TEXT NOT NULL,
+                route_epoch INTEGER NOT NULL,
+                owner_id TEXT NOT NULL,
+                fingerprint TEXT NOT NULL,
+                body_sha256 TEXT NOT NULL,
+                phase TEXT NOT NULL CHECK(phase IN ('prepared','sent','confirmed','uncertain')),
+                status INTEGER,
+                response_headers TEXT,
+                response_body BLOB
+            )'''
+            installed = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='guest_post_v2'"
+            ).fetchone()
+            if installed is None:
+                db.execute(schema)
+                installed = db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='guest_post_v2'"
+                ).fetchone()
+            if installed is None or installed['sql'] != schema:
+                raise ValueError('Native ERP POST journal schema differs from reviewed source')
+            extras = db.execute(
+                "SELECT name FROM sqlite_master WHERE tbl_name='guest_post_v2' "
+                "AND type IN ('trigger','index') AND sql IS NOT NULL"
+            ).fetchall()
+            if extras:
+                raise ValueError('Native ERP POST journal has unreviewed triggers or indexes')
+            return db
+        except BaseException:
+            db.close()
+            raise
+
+    def prepare(self, ident, config, fingerprint, body_hash):
+        db = self._connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM guest_post_v2 WHERE request_id=?', (ident,)).fetchone()
+            if row is None:
+                db.execute(
+                    '''INSERT INTO guest_post_v2
+                    (request_id,target_id,route_epoch,owner_id,fingerprint,body_sha256,phase)
+                    VALUES (?,?,?,?,?,?,'prepared')''',
+                    (ident, config.target_id, config.route_epoch, config.owner_id,
+                     fingerprint, body_hash),
+                )
+                db.execute('COMMIT')
+                return 'new', None
+            if (row['target_id'] != config.target_id
+                    or row['route_epoch'] != config.route_epoch
+                    or row['owner_id'] != config.owner_id
+                    or row['fingerprint'] != fingerprint
+                    or row['body_sha256'] != body_hash):
+                raise ValueError('Original native ERP POST request identity changed')
+            if row['phase'] != 'confirmed':
+                db.execute('COMMIT')
+                return row['phase'], None
+            if (not isinstance(row['status'], int)
+                    or not 200 <= row['status'] <= 599
+                    or not isinstance(row['response_body'], bytes)
+                    or len(row['response_body']) > MAX_BODY):
+                raise ValueError('Confirmed native ERP response journal is malformed')
+            headers = json.loads(row['response_headers'])
+            if not isinstance(headers, dict) or safe_headers(headers, RESPONSE_HEADERS) != headers:
+                raise ValueError('Confirmed native ERP response headers are malformed')
+            db.execute('COMMIT')
+            return 'confirmed', (row['status'], headers, row['response_body'])
+        except BaseException:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+            raise
+        finally:
+            db.close()
+
+    def mark_sent(self, ident):
+        self._advance(ident, 'sent', ('prepared',))
+
+    def mark_uncertain(self, ident):
+        self._advance(ident, 'uncertain', ('prepared', 'sent'))
+
+    def _advance(self, ident, phase, choices):
+        db = self._connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            changed = db.execute(
+                'UPDATE guest_post_v2 SET phase=? WHERE request_id=? AND phase IN ('
+                + ','.join('?' for _ in choices) + ')',
+                (phase, ident, *choices),
+            ).rowcount
+            if changed != 1 and phase != 'uncertain':
+                raise ValueError('Guest native ERP POST journal phase changed')
+            db.execute('COMMIT')
+        except BaseException:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+            raise
+        finally:
+            db.close()
+
+    def confirm(self, ident, status, headers, body):
+        db = self._connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            changed = db.execute(
+                '''UPDATE guest_post_v2
+                   SET phase='confirmed',status=?,response_headers=?,response_body=?
+                   WHERE request_id=? AND phase='sent' ''',
+                (status, _json(headers), bytes(body), ident),
+            ).rowcount
+            if changed != 1:
+                raise ValueError('Guest native ERP POST journal cannot confirm a non-sent request')
+            db.execute('COMMIT')
+        except BaseException:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+            raise
+        finally:
+            db.close()
+
+
 class NativeERPChannelClient:
-    def __init__(self, config: ClientConfig, *, _test_channel_url=None):
+    def __init__(self, config: ClientConfig, *, _test_channel_url=None,
+                 _test_post_journal_path=None):
         self.config = config
         self.channel_url = V2_WSS
         if _test_channel_url is not None:
@@ -326,6 +489,11 @@ class NativeERPChannelClient:
             ):
                 raise ValueError('Controlled protocol tests require a loopback channel')
             self.channel_url = _test_channel_url
+        if _test_post_journal_path is not None and _test_channel_url is None:
+            raise ValueError('Controlled guest journal tests require a loopback channel')
+        journal_path = (_test_post_journal_path if _test_post_journal_path is not None
+                        else APPROVED_POST_JOURNAL_PATH)
+        self._post_journal = GuestPostJournal(journal_path) if journal_path is not None else None
         self._http = None
 
     async def dispatch(self, request):
@@ -345,26 +513,62 @@ class NativeERPChannelClient:
         if len(body) > MAX_BODY:
             raise ValueError('Native ERP request exceeds its fixed body protocol')
         validate_body(request['method'], path, headers, body)
+        is_post = request['method'] == 'POST'
+        if is_post:
+            if self._post_journal is None:
+                return {'type': 'error', 'id': ident, 'code': 'native_post_journal_unavailable'}
+            fingerprint, body_hash = _request_fingerprint(request['method'], path, headers, body)
+            try:
+                phase, cached = self._post_journal.prepare(
+                    ident, self.config, fingerprint, body_hash
+                )
+            except (ValueError, sqlite3.Error, OSError):
+                return {'type': 'error', 'id': ident, 'code': 'native_post_identity_unavailable'}
+            if cached is not None:
+                status, result_headers, data = cached
+                return {
+                    'type': 'response', 'id': ident, 'status': status,
+                    'headers': result_headers, 'body_base64': base64.b64encode(data).decode('ascii'),
+                }
+            if phase != 'new':
+                return {'type': 'error', 'id': ident, 'code': 'native_http_outcome_unavailable'}
         try:
+            if is_post:
+                self._post_journal.mark_sent(ident)
             async with self._http.stream(request['method'], path, content=body, headers=headers) as response:
                 data = bytearray()
                 async for chunk in response.aiter_bytes():
                     data.extend(chunk)
                     if len(data) > MAX_BODY:
                         raise ValueError('Native ERP response exceeds its fixed body limit')
+                result_headers = safe_headers(dict(response.headers), RESPONSE_HEADERS)
+                if (type(response.status_code) is not int
+                        or not 200 <= response.status_code <= 599):
+                    raise ValueError('Native ERP HTTP status is outside the fixed protocol')
+                if is_post:
+                    self._post_journal.confirm(ident, response.status_code, result_headers, data)
                 return {
                     'type': 'response',
                     'id': ident,
                     'status': response.status_code,
-                    'headers': safe_headers(dict(response.headers), RESPONSE_HEADERS),
+                    'headers': result_headers,
                     'body_base64': base64.b64encode(data).decode('ascii'),
                 }
-        except (httpx.HTTPError, ValueError):
-            # A native write might have committed. Do not retry or expose raw
-            # exception/body/header data. Existing RPC receipts reconcile it.
+        except (httpx.HTTPError, ValueError, sqlite3.Error, OSError):
+            # A native write might have committed. The same request ID will
+            # never issue another POST; existing native receipts reconcile it.
             return {'type': 'error', 'id': ident, 'code': 'native_http_outcome_unavailable'}
+        finally:
+            if is_post:
+                try:
+                    self._post_journal.mark_uncertain(ident)
+                except (ValueError, sqlite3.Error, OSError):
+                    # A sent record is itself a durable no-replay hold.
+                    pass
 
     async def run_once(self):
+        if self._post_journal is None:
+            raise ValueError('Private guest native POST journal source pin is unavailable')
         value = json.loads(private_text(self.config.native_token_file))
         if (
             not isinstance(value, dict)

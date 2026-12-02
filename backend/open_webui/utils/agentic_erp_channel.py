@@ -1,21 +1,28 @@
 """Optional authenticated reverse HTTP channel to the fixed native ABiT ERP.
 
-This carries existing ERP HTTP requests, not commands or model traffic. Request
-IDs are ephemeral; durable mutation identities remain in the native RPC bodies.
-A disconnected/expired write is uncertain and is never replayed here.
+This carries existing ERP HTTP requests, not commands or model traffic.
+Protocol 1 request IDs are ephemeral. Protocol 2 writes bind a durable original
+operation identity to exact bytes before send; an uncertain write is held.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from email.parser import BytesParser
 from email.policy import default as mime_policy
 import hmac
+import hashlib
 import json
+import os
 import re
 import secrets
+import sqlite3
+import stat
+from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, unquote, urlsplit
 
 import httpx
@@ -277,6 +284,215 @@ class ChannelProfile:
             raise ValueError('Reverse ERP channel requires its exact configured native identity')
 
 
+@dataclass(frozen=True)
+class NativePostOperation:
+    original_scope_id: str
+    stable_step_id: str
+    target_id: str
+    route_epoch: int
+
+
+_NATIVE_POST_OPERATION: ContextVar[NativePostOperation | None] = ContextVar(
+    'native_erp_post_operation', default=None
+)
+
+
+@contextmanager
+def native_post_operation(original_scope_id, stable_step_id, *, target_id, route_epoch):
+    """Bind one logical v2 POST to its immutable ledger scope and step."""
+    if (
+        not isinstance(original_scope_id, str) or not IDENTITY.fullmatch(original_scope_id)
+        or not isinstance(stable_step_id, str) or not IDENTITY.fullmatch(stable_step_id)
+        or not isinstance(target_id, str)
+        or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}', target_id) is None
+        or type(route_epoch) is not int or route_epoch < 1
+        or _NATIVE_POST_OPERATION.get() is not None
+    ):
+        raise ValueError('Native ERP POST requires one immutable owner-bound operation')
+    token = _NATIVE_POST_OPERATION.set(
+        NativePostOperation(original_scope_id, stable_step_id, target_id, route_epoch)
+    )
+    try:
+        yield
+    finally:
+        _NATIVE_POST_OPERATION.reset(token)
+
+
+def _request_fingerprint(method, path, headers, body):
+    body_hash = hashlib.sha256(body).hexdigest()
+    exact = _json([method, path, sorted(headers.items()), body_hash]).encode('utf-8')
+    return hashlib.sha256(exact).hexdigest(), body_hash
+
+
+class NativePostJournal:
+    """Private SQLite intent table in the pre-existing authoritative Core ledger."""
+
+    def __init__(self, path):
+        if path is None:
+            raise ValueError('Private native POST ledger source pin is unavailable')
+        self.path = Path(path)
+        self._connect().close()
+
+    def _connect(self):
+        path = self.path
+        if not path.is_absolute():
+            raise ValueError('Private native POST ledger path must be absolute')
+        parent_fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            parent = os.fstat(parent_fd)
+            if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+                    or stat.S_IMODE(parent.st_mode) != 0o700):
+                raise ValueError('Private native POST ledger directory is unavailable')
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+                        or stat.S_IMODE(info.st_mode) != 0o600):
+                    raise ValueError('Private native POST ledger file is unavailable')
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent_fd)
+        db = sqlite3.connect(str(path), timeout=5, isolation_level=None)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA synchronous=FULL')
+            schema = '''CREATE TABLE native_post_v2 (
+                original_scope_id TEXT NOT NULL,
+                stable_step_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                route_epoch INTEGER NOT NULL,
+                owner_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,
+                request_id TEXT NOT NULL UNIQUE,
+                fingerprint TEXT NOT NULL,
+                body_sha256 TEXT NOT NULL,
+                phase TEXT NOT NULL CHECK(phase IN ('prepared','sent','confirmed','uncertain')),
+                status INTEGER,
+                response_headers TEXT,
+                response_body BLOB,
+                PRIMARY KEY(original_scope_id, stable_step_id)
+            )'''
+            installed = db.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='native_post_v2'"
+            ).fetchone()
+            if installed is None:
+                db.execute(schema)
+                installed = db.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='native_post_v2'"
+                ).fetchone()
+            if installed is None or installed['sql'] != schema:
+                raise ValueError('Native ERP POST journal schema differs from reviewed source')
+            extras = db.execute(
+                "SELECT name FROM sqlite_master WHERE tbl_name='native_post_v2' "
+                "AND type IN ('trigger','index') AND sql IS NOT NULL"
+            ).fetchall()
+            if extras:
+                raise ValueError('Native ERP POST journal has unreviewed triggers or indexes')
+            return db
+        except BaseException:
+            db.close()
+            raise
+
+    def prepare(self, operation, fingerprint, body_hash, *, owner_id, project_id, allow_new):
+        db = self._connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute(
+                'SELECT * FROM native_post_v2 WHERE original_scope_id=? AND stable_step_id=?',
+                (operation.original_scope_id, operation.stable_step_id),
+            ).fetchone()
+            if row is None:
+                if not allow_new:
+                    raise ERPChannelError('Authenticated native ERP channel is unavailable')
+                ident = 'erp-post-' + secrets.token_hex(24)
+                db.execute(
+                    '''INSERT INTO native_post_v2
+                    (original_scope_id, stable_step_id, target_id, route_epoch,
+                     owner_id, project_id, request_id, fingerprint, body_sha256, phase)
+                    VALUES (?,?,?,?,?,?,?,?,?,'prepared')''',
+                    (operation.original_scope_id, operation.stable_step_id,
+                     operation.target_id, operation.route_epoch, owner_id, project_id,
+                     ident, fingerprint, body_hash),
+                )
+                db.execute('COMMIT')
+                return ident, None
+            if (row['target_id'] != operation.target_id
+                    or row['route_epoch'] != operation.route_epoch
+                    or row['owner_id'] != owner_id
+                    or row['project_id'] != project_id
+                    or row['fingerprint'] != fingerprint
+                    or row['body_sha256'] != body_hash):
+                raise ValueError('Original native ERP POST identity changed')
+            if row['phase'] != 'confirmed':
+                raise ERPChannelError(
+                    'Original native ERP HTTP outcome remains uncertain; reconcile its original receipt',
+                    outcome_uncertain=True,
+                )
+            if (not isinstance(row['status'], int)
+                    or not 200 <= row['status'] <= 599
+                    or not isinstance(row['response_body'], bytes)
+                    or len(row['response_body']) > MAX_BODY):
+                raise ValueError('Confirmed native ERP response journal is malformed')
+            headers = json.loads(row['response_headers'])
+            if not isinstance(headers, dict) or safe_headers(headers, RESPONSE_HEADERS) != headers:
+                raise ValueError('Confirmed native ERP response headers are malformed')
+            db.execute('COMMIT')
+            return row['request_id'], (row['status'], headers, row['response_body'])
+        except BaseException:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+            raise
+        finally:
+            db.close()
+
+    def mark_sent(self, ident):
+        self._advance(ident, 'sent', from_phase='prepared')
+
+    def mark_uncertain(self, ident):
+        self._advance(ident, 'uncertain', from_phase=('prepared', 'sent'))
+
+    def _advance(self, ident, phase, *, from_phase):
+        db = self._connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            choices = (from_phase,) if isinstance(from_phase, str) else from_phase
+            changed = db.execute(
+                'UPDATE native_post_v2 SET phase=? WHERE request_id=? AND phase IN ('
+                + ','.join('?' for _ in choices) + ')',
+                (phase, ident, *choices),
+            ).rowcount
+            if changed != 1 and phase != 'uncertain':
+                raise ValueError('Native ERP POST journal phase changed')
+            db.execute('COMMIT')
+        except BaseException:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+            raise
+        finally:
+            db.close()
+
+    def confirm(self, ident, status, headers, body):
+        db = self._connect()
+        try:
+            db.execute('BEGIN IMMEDIATE')
+            changed = db.execute(
+                '''UPDATE native_post_v2
+                   SET phase='confirmed',status=?,response_headers=?,response_body=?
+                   WHERE request_id=? AND phase='sent' ''',
+                (status, _json(headers), bytes(body), ident),
+            ).rowcount
+            if changed != 1:
+                raise ValueError('Native ERP POST journal cannot confirm a non-sent request')
+            db.execute('COMMIT')
+        except BaseException:
+            if db.in_transaction:
+                db.execute('ROLLBACK')
+            raise
+        finally:
+            db.close()
+
+
 class _Connection:
     def __init__(self, websocket):
         self.websocket = websocket
@@ -285,11 +501,14 @@ class _Connection:
 
 
 class ReverseERPChannel:
-    def __init__(self, profile: ChannelProfile, control_secret: str, *, request_timeout=8):
+    def __init__(self, profile: ChannelProfile, control_secret: str, *, request_timeout=8,
+                 post_journal=None, require_private_boundary=None):
         if profile.enabled and (not isinstance(control_secret, str) or len(control_secret) < 32):
             raise ValueError('Reverse ERP channel authentication is unavailable')
         self.profile = profile
         self._secret = control_secret
+        self._post_journal = post_journal
+        self._require_private_boundary = require_private_boundary
         self._connection = None
         self._registration = asyncio.Lock()
         self._slots = asyncio.Semaphore(MAX_CONCURRENCY)
@@ -373,6 +592,22 @@ class ReverseERPChannel:
                         pending.set_result(None)
 
     async def request(self, request):
+        if self.profile.protocol_version == 2:
+            if self._require_private_boundary is None:
+                raise ERPChannelError('Private native ERP route boundary is unavailable', request=request)
+            try:
+                private_identity = self._require_private_boundary()
+                if (not isinstance(private_identity, dict)
+                        or private_identity.get('target_id') != self.profile.target_id
+                        or not isinstance(private_identity.get('owner_id'), str)
+                        or not private_identity['owner_id']
+                        or not isinstance(private_identity.get('project_id'), str)
+                        or not private_identity['project_id']):
+                    raise ValueError('Private native ERP target identity changed')
+            except Exception:
+                raise ERPChannelError(
+                    'Private native ERP route boundary is unavailable', request=request
+                ) from None
         url = request.url
         if url.scheme != 'https' or url.host != SITE or url.port not in (None, 443) or url.userinfo or url.fragment:
             raise ERPChannelError('Reverse channel destination is not the fixed ABiT ERP', request=request)
@@ -392,15 +627,47 @@ class ReverseERPChannel:
             raise ERPChannelError(
                 'ERP channel body or native dispatcher field is not allowed', request=request
             ) from None
+        v2_post = self.profile.protocol_version == 2 and request.method == 'POST'
+        operation = _NATIVE_POST_OPERATION.get() if v2_post else None
+        if v2_post and (operation is None or operation.target_id != self.profile.target_id):
+            raise ERPChannelError('Native ERP POST has no owner-bound original operation', request=request)
+        if v2_post and self._post_journal is None:
+            raise ERPChannelError('Private native ERP POST ledger is unavailable', request=request)
         async with self._slots:
             connection = self._connection
             if not self.profile.enabled:
                 raise ERPChannelError('Native ERP channel is disabled', request=request)
+            if v2_post:
+                fingerprint, body_hash = _request_fingerprint(
+                    request.method, path, headers, bytes(body)
+                )
+                try:
+                    ident, cached = self._post_journal.prepare(
+                        operation, fingerprint, body_hash,
+                        owner_id=private_identity['owner_id'],
+                        project_id=private_identity['project_id'],
+                        allow_new=connection is not None
+                    )
+                except ERPChannelError as error:
+                    raise ERPChannelError(
+                        str(error), request=request, outcome_uncertain=error.outcome_uncertain
+                    ) from None
+                except (ValueError, sqlite3.Error, OSError):
+                    raise ERPChannelError(
+                        'Original native ERP POST identity or ledger is unavailable',
+                        request=request, outcome_uncertain=True,
+                    ) from None
+                if cached is not None:
+                    status, result_headers, data = cached
+                    return httpx.Response(
+                        status, headers=result_headers, content=data, request=request
+                    )
+            else:
+                ident = 'erp-http-' + secrets.token_hex(24)
             if connection is None:
                 if request.method == 'GET':
                     raise ERPReadUnavailable('native_channel_not_connected', request=request)
                 raise ERPChannelError('Authenticated native ERP channel is unavailable', request=request)
-            ident = 'erp-http-' + secrets.token_hex(24)
             future = asyncio.get_running_loop().create_future()
             connection.pending[ident] = future
             payload = {
@@ -417,6 +684,14 @@ class ReverseERPChannel:
                         if request.method == 'GET':
                             raise ERPReadUnavailable('native_read_interrupted', request=request)
                         raise ERPChannelError('Original native ERP channel disconnected', request=request)
+                    if v2_post:
+                        current_identity = self._require_private_boundary()
+                        if (not isinstance(current_identity, dict)
+                                or current_identity.get('target_id') != private_identity['target_id']
+                                or current_identity.get('owner_id') != private_identity['owner_id']
+                                or current_identity.get('project_id') != private_identity['project_id']):
+                            raise ValueError('Private native ERP owner route changed before send')
+                        self._post_journal.mark_sent(ident)
                     await connection.websocket.send_text(_json(payload))
                 response = await asyncio.wait_for(future, self.request_timeout)
                 if response is None and request.method == 'GET':
@@ -434,12 +709,14 @@ class ReverseERPChannel:
                 data = base64.b64decode(response['body_base64'], validate=True)
                 if len(data) > MAX_BODY:
                     raise ValueError('Native ERP response exceeds its 3MB bound')
+                if v2_post:
+                    self._post_journal.confirm(ident, status, result_headers, data)
                 return httpx.Response(status, headers=result_headers, content=data, request=request)
             except asyncio.CancelledError:
                 raise
             except ERPReadUnavailable:
                 raise
-            except (asyncio.TimeoutError, OSError, RuntimeError) as error:
+            except (asyncio.TimeoutError, OSError, RuntimeError, sqlite3.Error) as error:
                 if request.method == 'GET':
                     raise ERPReadUnavailable('native_read_interrupted', request=request) from None
                 raise ERPChannelError(
@@ -453,6 +730,12 @@ class ReverseERPChannel:
                     outcome_uncertain=request.method == 'POST',
                 ) from None
             finally:
+                if v2_post:
+                    try:
+                        self._post_journal.mark_uncertain(ident)
+                    except (ValueError, sqlite3.Error, OSError):
+                        # A sent record remains a safe hold if the ledger cannot be updated.
+                        pass
                 connection.pending.pop(ident, None)
                 if not future.done():
                     future.cancel()

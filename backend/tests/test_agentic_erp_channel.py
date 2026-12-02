@@ -8,6 +8,7 @@ import importlib.util
 import json
 from pathlib import Path
 import socket
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -32,6 +33,7 @@ def load(name, path):
 
 core = load('controlled_erp_channel', ROOT / 'backend/open_webui/utils/agentic_erp_channel.py')
 native = load('controlled_erp_channel_client', ROOT / 'deployment/linux/abit-ai/agentic-gateway/erp_channel_client.py')
+native_v2 = load('controlled_erp_channel_client_v2', ROOT / 'deployment/linux/abit-ai/agentic-gateway/erp_channel_client_v2.py')
 errors = load('controlled_erp_status_errors', ROOT / 'backend/open_webui/utils/erp_status_write.py')
 SECRET = 'synthetic-private-control-no-production-' + 'x' * 32
 TOKEN = 'syntheticApiKey:syntheticApiSecret'
@@ -490,7 +492,13 @@ class Channel(unittest.IsolatedAsyncioTestCase):
             enabled=True, bridge_id=BRIDGE + '-v2', protocol_version=2,
             target_id=target,
         )
-        v2channel = core.ReverseERPChannel(profile, SECRET, request_timeout=1)
+        v2channel = core.ReverseERPChannel(
+            profile, SECRET, request_timeout=1,
+            require_private_boundary=lambda: {
+                'target_id': target, 'owner_id': 'fixture-owner',
+                'project_id': 'PROJ-FIXTURE',
+            },
+        )
         app = FastAPI()
         app.add_api_websocket_route('/api/v1/agentic/erp-channel/v2', v2channel.endpoint)
         sock = socket.socket()
@@ -582,10 +590,20 @@ class Channel(unittest.IsolatedAsyncioTestCase):
         ).hexdigest()
         owner_route = types.ModuleType('open_webui.routers.agentic_owner_gateway')
         owner_route.v2_public_trust = lambda: {'target_id': value['target_id']}
+        owner_runtime = types.ModuleType('open_webui.owner_route_only')
+        ledger = root / 'ledger.sqlite'
+        sqlite3.connect(ledger).close()
+        ledger.chmod(0o600)
+        owner_runtime.APPROVED_LEDGER_PATH = ledger
+        owner_runtime.require_private_worker_boundary = lambda: {
+            'target_id': value['target_id'], 'owner_id': 'fixture-owner',
+            'project_id': 'PROJ-FIXTURE',
+        }
         modules = {
             'open_webui.utils.agentic_erp_channel': core,
             'open_webui.utils.agentic_bridge': bridge,
             'open_webui.routers.agentic_owner_gateway': owner_route,
+            'open_webui.owner_route_only': owner_runtime,
         }
         with patch.dict(sys.modules, modules):
             with patch.dict(os.environ, {'ABIT_ERP_TASK_RESOLUTION_CONFIG': str(config_path)}):
@@ -601,6 +619,283 @@ class Channel(unittest.IsolatedAsyncioTestCase):
                     config_path.chmod(0o644)
                     with self.assertRaisesRegex(ValueError, 'not private'):
                         runtime.configured_channel_v2()
+
+
+class DurableNativePost(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.ledger = self.root / 'private-ledger.sqlite'
+        sqlite3.connect(self.ledger).close()
+        self.ledger.chmod(0o600)
+        self.target = 'fixture-native-target'
+        self.scope = 'event-original-0001'
+        self.step = 'prepare-project-start'
+        self.path = '/api/method/abit_ai_assistant.agentic_control.prepare_project_start'
+        self.profile = core.ChannelProfile(
+            enabled=True, bridge_id=BRIDGE + '-v2', protocol_version=2,
+            target_id=self.target,
+        )
+
+    async def asyncTearDown(self):
+        self.temp.cleanup()
+
+    def core_channel(self, *, timeout=0.1):
+        return core.ReverseERPChannel(
+            self.profile, SECRET, request_timeout=timeout,
+            post_journal=core.NativePostJournal(self.ledger),
+            require_private_boundary=lambda: {
+                'target_id': self.target, 'owner_id': 'fixture-owner',
+                'project_id': 'PROJ-FIXTURE',
+            },
+        )
+
+    async def test_core_confirmed_reply_survives_disconnect_and_changed_intent_denied(self):
+        channel = self.core_channel()
+        frames = []
+
+        class Socket:
+            async def send_text(self, raw):
+                frame = json.loads(raw)
+                frames.append(frame)
+                channel._connection.pending[frame['id']].set_result({
+                    'type': 'response', 'id': frame['id'], 'status': 201,
+                    'headers': {'content-type': 'application/json'},
+                    'body_base64': base64.b64encode(b'{"message":"saved"}').decode(),
+                })
+
+        channel._connection = core._Connection(Socket())
+        async with httpx.AsyncClient(
+            transport=channel.transport(), base_url='https://erp.abit.ai',
+        ) as client:
+            with self.assertRaises(core.ERPChannelError):
+                await client.post(self.path, json={'project': 'P1'})
+            with core.native_post_operation(
+                self.scope, self.step, target_id=self.target, route_epoch=7
+            ):
+                first = await client.post(self.path, json={'project': 'P1'})
+            self.assertEqual((first.status_code, first.json()), (201, {'message': 'saved'}))
+            self.assertEqual(len(frames), 1)
+            channel._connection = None
+            with core.native_post_operation(
+                self.scope, self.step, target_id=self.target, route_epoch=7
+            ):
+                cached = await client.post(self.path, json={'project': 'P1'})
+            self.assertEqual(cached.content, first.content)
+            self.assertEqual(len(frames), 1)
+            with core.native_post_operation(
+                self.scope, self.step, target_id=self.target, route_epoch=7
+            ):
+                with self.assertRaises(core.ERPChannelError):
+                    await client.post(self.path, json={'project': 'P2'})
+            with core.native_post_operation(
+                self.scope, self.step, target_id=self.target, route_epoch=8
+            ):
+                with self.assertRaises(core.ERPChannelError):
+                    await client.post(self.path, json={'project': 'P1'})
+        row = sqlite3.connect(self.ledger).execute(
+            'SELECT phase,request_id,route_epoch FROM native_post_v2'
+        ).fetchone()
+        self.assertEqual(row, ('confirmed', frames[0]['id'], 7))
+
+    async def test_core_lost_reply_is_durable_uncertain_and_never_reissued(self):
+        channel = self.core_channel(timeout=0.05)
+        frames = []
+
+        class Blackhole:
+            async def send_text(self, raw):
+                frames.append(json.loads(raw))
+
+        channel._connection = core._Connection(Blackhole())
+        async with httpx.AsyncClient(
+            transport=channel.transport(), base_url='https://erp.abit.ai',
+        ) as client:
+            with core.native_post_operation(
+                self.scope, self.step, target_id=self.target, route_epoch=7
+            ):
+                with self.assertRaises(core.ERPChannelError) as failure:
+                    await client.post(self.path, json={'project': 'P1'})
+            self.assertTrue(failure.exception.outcome_uncertain)
+        self.assertEqual(len(frames), 1)
+        replacement = self.core_channel()
+        replacement._connection = core._Connection(Blackhole())
+        async with httpx.AsyncClient(
+            transport=replacement.transport(), base_url='https://erp.abit.ai',
+        ) as client:
+            with core.native_post_operation(
+                self.scope, self.step, target_id=self.target, route_epoch=7
+            ):
+                with self.assertRaises(core.ERPChannelError) as repeated:
+                    await client.post(self.path, json={'project': 'P1'})
+            self.assertTrue(repeated.exception.outcome_uncertain)
+        self.assertEqual(len(frames), 1)
+        self.assertEqual(
+            sqlite3.connect(self.ledger).execute(
+                'SELECT phase FROM native_post_v2'
+            ).fetchone()[0], 'uncertain'
+        )
+
+    async def test_private_journal_mode_and_exact_schema_are_required(self):
+        self.ledger.chmod(0o644)
+        with self.assertRaises(ValueError):
+            core.NativePostJournal(self.ledger)
+        self.ledger.chmod(0o600)
+        db = sqlite3.connect(self.ledger)
+        db.execute('CREATE TABLE native_post_v2 (request_id TEXT)')
+        db.commit()
+        db.close()
+        with self.assertRaisesRegex(ValueError, 'schema differs'):
+            core.NativePostJournal(self.ledger)
+
+    async def test_boundary_change_before_send_holds_original_without_native_post(self):
+        checks = 0
+        frames = []
+
+        def boundary():
+            nonlocal checks
+            checks += 1
+            if checks == 2:
+                raise RuntimeError('synthetic old route changed')
+            return {
+                'target_id': self.target, 'owner_id': 'fixture-owner',
+                'project_id': 'PROJ-FIXTURE',
+            }
+
+        channel = core.ReverseERPChannel(
+            self.profile, SECRET, request_timeout=0.1,
+            post_journal=core.NativePostJournal(self.ledger),
+            require_private_boundary=boundary,
+        )
+
+        class Socket:
+            async def send_text(self, raw):
+                frames.append(json.loads(raw))
+
+        channel._connection = core._Connection(Socket())
+        async with httpx.AsyncClient(
+            transport=channel.transport(), base_url='https://erp.abit.ai',
+        ) as client:
+            with core.native_post_operation(
+                self.scope, self.step, target_id=self.target, route_epoch=7
+            ):
+                with self.assertRaises(core.ERPChannelError):
+                    await client.post(self.path, json={'project': 'P1'})
+        self.assertEqual(frames, [])
+        self.assertEqual(
+            sqlite3.connect(self.ledger).execute(
+                'SELECT phase FROM native_post_v2'
+            ).fetchone()[0], 'uncertain'
+        )
+
+    async def test_guest_persists_confirmed_response_and_denies_changed_bytes(self):
+        from unittest.mock import patch
+
+        journal = self.root / 'guest-journal.sqlite'
+        sqlite3.connect(journal).close()
+        journal.chmod(0o600)
+        identity = {
+            'APPROVED_OWNER_ID': 'fixture-owner',
+            'APPROVED_TARGET_ID': self.target,
+            'APPROVED_ROUTE_EPOCH': 7,
+            'APPROVED_CONTROL_TOKEN_PATH': str(self.root / 'control-token'),
+        }
+        frames = []
+        native_calls = []
+
+        def handler(request):
+            native_calls.append((request.method, request.url.path, request.content))
+            return httpx.Response(201, headers={'content-type': 'application/json'},
+                                  content=b'{"message":"guest-saved"}')
+
+        with patch.multiple(native_v2, **identity):
+            config = native_v2.ClientConfig(
+                BRIDGE + '-v2', 'http://127.0.0.1:17890',
+                str(self.root / 'api-token'), identity['APPROVED_CONTROL_TOKEN_PATH'],
+                identity['APPROVED_OWNER_ID'], self.target, 7,
+            )
+            def guest():
+                return native_v2.NativeERPChannelClient(
+                    config,
+                    _test_channel_url='ws://127.0.0.1:17891/api/v1/agentic/erp-channel/v2',
+                    _test_post_journal_path=journal,
+                )
+            frame = {
+                'type': 'request', 'id': 'erp-post-' + 'a' * 48, 'method': 'POST',
+                'path': self.path, 'headers': {'content-type': 'application/json'},
+                'body_base64': base64.b64encode(b'{"project":"P1"}').decode(),
+            }
+            async with httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                         base_url=config.local_base) as http:
+                one = guest()
+                one._http = http
+                first = await one.dispatch(frame)
+                self.assertEqual(first['status'], 201)
+                two = guest()  # A fresh guest instance represents a WS reconnect.
+                two._http = http
+                self.assertEqual(await two.dispatch(frame), first)
+                self.assertEqual(len(native_calls), 1)
+                changed = dict(frame, body_base64=base64.b64encode(
+                    b'{"project":"P2"}'
+                ).decode())
+                self.assertEqual(
+                    (await two.dispatch(changed))['code'],
+                    'native_post_identity_unavailable'
+                )
+                self.assertEqual(len(native_calls), 1)
+        self.assertEqual(
+            sqlite3.connect(journal).execute(
+                'SELECT phase,target_id,route_epoch FROM guest_post_v2'
+            ).fetchone(), ('confirmed', self.target, 7)
+        )
+
+    async def test_guest_lost_native_reply_remains_uncertain_after_reconnect(self):
+        from unittest.mock import patch
+
+        journal = self.root / 'guest-journal.sqlite'
+        sqlite3.connect(journal).close()
+        journal.chmod(0o600)
+        pins = {
+            'APPROVED_OWNER_ID': 'fixture-owner',
+            'APPROVED_TARGET_ID': self.target,
+            'APPROVED_ROUTE_EPOCH': 7,
+            'APPROVED_CONTROL_TOKEN_PATH': str(self.root / 'control-token'),
+        }
+        calls = []
+
+        def lost_response(request):
+            calls.append(request)
+            raise httpx.ReadError('synthetic reply loss', request=request)
+
+        with patch.multiple(native_v2, **pins):
+            config = native_v2.ClientConfig(
+                BRIDGE + '-v2', 'http://127.0.0.1:17890',
+                str(self.root / 'api-token'), pins['APPROVED_CONTROL_TOKEN_PATH'],
+                pins['APPROVED_OWNER_ID'], self.target, 7,
+            )
+            frame = {
+                'type': 'request', 'id': 'erp-post-' + 'b' * 48, 'method': 'POST',
+                'path': self.path, 'headers': {'content-type': 'application/json'},
+                'body_base64': base64.b64encode(b'{"project":"P1"}').decode(),
+            }
+            async with httpx.AsyncClient(transport=httpx.MockTransport(lost_response),
+                                         base_url=config.local_base) as http:
+                for _ in range(2):
+                    guest = native_v2.NativeERPChannelClient(
+                        config,
+                        _test_channel_url='ws://127.0.0.1:17891/api/v1/agentic/erp-channel/v2',
+                        _test_post_journal_path=journal,
+                    )
+                    guest._http = http
+                    self.assertEqual(
+                        (await guest.dispatch(frame))['code'],
+                        'native_http_outcome_unavailable'
+                    )
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            sqlite3.connect(journal).execute(
+                'SELECT phase FROM guest_post_v2'
+            ).fetchone()[0], 'uncertain'
+        )
 
 
 if __name__ == '__main__':

@@ -43,6 +43,9 @@ OLD_PRIMARY_UNIT = 'abit-ai.service'
 OLD_PRIMARY_LAUNCHER = Path('/srv/abit-dev-linux/abit-ai/deployment/run-production.py')
 OLD_PRIMARY_PYTHON = Path('/srv/abit-dev-linux/abit-ai/venv/bin/python')
 APPROVED_OLD_PRIMARY_IDENTITY = None
+# A fresh private ledger may admit only a separately fenced owner worker. This
+# remains false until the signed release proves the private file/old PID split.
+PRIVATE_WORKER_SCHEMA_ENABLED = False
 PROC_ROOT = Path('/proc')
 
 _REQUIRED_ENV = {
@@ -138,7 +141,12 @@ def require_route_only_startup(environ: Mapping[str, str] | None = None):
             ) if isinstance(sql, str)
         }
     needed = {'governance_invocation', 'governance_gateway_session'}
-    if not needed <= present or installed != _ROUTE_SCHEMA_PINS:
+    expected_schema = (
+        {name: pin for name, pin in _ROUTE_SCHEMA_PINS.items()
+         if name != 'owner_route_invocation_no_legacy_claim'}
+        if PRIVATE_WORKER_SCHEMA_ENABLED else _ROUTE_SCHEMA_PINS
+    )
+    if not needed <= present or installed != expected_schema:
         raise RuntimeError('Owner route ledger schema or installed fence differs')
     return ledger
 
@@ -210,7 +218,8 @@ def require_private_worker_boundary():
     """
     from open_webui.routers import agentic_owner_gateway as gateway
 
-    if (not isinstance(APPROVED_OLD_PRIMARY_IDENTITY, dict)
+    if (PRIVATE_WORKER_SCHEMA_ENABLED is not True
+            or not isinstance(APPROVED_OLD_PRIMARY_IDENTITY, dict)
             or set(APPROVED_OLD_PRIMARY_IDENTITY) != {
                 'pid', 'start_ticks', 'cmdline_sha256', 'launcher_sha256',
                 'ledger_dev', 'ledger_ino'

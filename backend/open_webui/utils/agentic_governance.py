@@ -722,13 +722,47 @@ def _owner_invocation_pinned(db, invocation_id):
     ).fetchone() is not None
 
 
-def claim_invocation(invocation_id, run_id=None, *, gate, db_path=None, serialize_project=False, preclaim_attempt=None):
+def claim_invocation(invocation_id, run_id=None, *, gate, db_path=None,
+                     serialize_project=False, preclaim_attempt=None,
+                     dedicated_owner_route=False):
+    if type(dedicated_owner_route) is not bool:
+        raise ValueError('Dedicated worker selector must be explicit')
+    worker_trust = None
+    if dedicated_owner_route:
+        from open_webui import owner_route_only
+
+        worker_trust = owner_route_only.require_private_worker_boundary()
+        expected = owner_route_only.APPROVED_LEDGER_PATH
+        actual = Path(db_path) if db_path is not None else path()
+        if (not owner_route_only.PRIVATE_WORKER_SCHEMA_ENABLED
+                or actual != expected
+                or actual.stat().st_dev != expected.stat().st_dev
+                or actual.stat().st_ino != expected.stat().st_ino):
+            raise ValueError('Dedicated worker cannot claim outside its private ledger')
     with _transaction(db_path) as db:
         row = db.execute("SELECT * FROM governance_invocation WHERE invocation_id=?", (invocation_id,)).fetchone()
         if not row or row['state'] != 'queued':
             return None
-        if _owner_invocation_pinned(db, row['invocation_id']):
+        pinned = _owner_invocation_pinned(db, row['invocation_id'])
+        if pinned != dedicated_owner_route:
             return None
+        if dedicated_owner_route:
+            pin = db.execute(
+                'SELECT * FROM owner_route_invocation WHERE invocation_id=?',
+                (invocation_id,),
+            ).fetchone()
+            route = db.execute(
+                'SELECT * FROM owner_route WHERE owner=?', (pin['owner'],)
+            ).fetchone()
+            if (row['erp_project'] != worker_trust['project_id']
+                    or pin['owner'] != worker_trust['owner_id']
+                    or pin['target_id'] != worker_trust['target_id']
+                    or route is None or route['state'] != 'enabled'
+                    or any(pin[key] != route[key]
+                           for key in ('owner', 'connection_hash',
+                                       'target_id', 'key_sha256'))
+                    or pin['route_epoch'] != route['epoch']):
+                return None
         if row['packet_version'] != 1:
             raise ValueError('Execution requires a versioned WorkPacket; refresh legacy queued work')
         if preclaim_attempt is not None:

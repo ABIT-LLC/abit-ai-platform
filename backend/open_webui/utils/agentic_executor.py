@@ -559,6 +559,18 @@ def _validated_preclaim_packet(row, packet, db_path=None):
 
 
 async def execute(invocation_id, *, project_gate, config, adapter, db_path=None, bridge=None, on_preclaim_deferred=None):
+    dedicated_owner_route = os.getenv('ABIT_CORE_STARTUP_PROFILE') == 'owner_route_only'
+    if dedicated_owner_route:
+        from open_webui import owner_route_only
+
+        owner_route_only.require_private_worker_boundary()
+        expected = owner_route_only.APPROVED_LEDGER_PATH
+        actual = Path(db_path) if db_path is not None else ledger.path()
+        if (not owner_route_only.PRIVATE_WORKER_SCHEMA_ENABLED
+                or actual != expected
+                or actual.stat().st_dev != expected.stat().st_dev
+                or actual.stat().st_ino != expected.stat().st_ino):
+            raise ValueError('Dedicated executor cannot read outside its private ledger')
     row = ledger.find(invocation_id, db_path, include_private=True)
     if not row or row['state'] != 'queued':
         return None
@@ -607,7 +619,8 @@ async def execute(invocation_id, *, project_gate, config, adapter, db_path=None,
             stage = 'claim'
             claimed = ledger.claim_invocation(invocation_id, stable_run_id(invocation_id),
                                               gate=gate, db_path=db_path, serialize_project=True,
-                                              preclaim_attempt=preclaim)
+                                              preclaim_attempt=preclaim,
+                                              dedicated_owner_route=dedicated_owner_route)
             if preclaim is not None:
                 finish_attempt(invocation_id, preclaim, 'claimed' if claimed else 'waiting_project', db_path=db_path)
                 preclaim = None

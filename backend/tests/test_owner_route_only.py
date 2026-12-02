@@ -205,7 +205,8 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
         }
         with patch.multiple(
                 route, APPROVED_LEDGER_PATH=private,
-                APPROVED_OLD_PRIMARY_IDENTITY=None), \
+                APPROVED_OLD_PRIMARY_IDENTITY=None,
+                PRIVATE_WORKER_SCHEMA_ENABLED=False), \
              patch.object(route, 'require_route_only_startup', return_value=private) as startup, \
              patch.object(gateway, '_v2_event_trust', return_value={}) as trust, \
              patch.object(gateway, 'V2_EVENT_OLD_LEDGER_PATH', old), \
@@ -214,6 +215,9 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
                 route.require_private_worker_boundary()
             startup.assert_not_called()
             route.APPROVED_OLD_PRIMARY_IDENTITY = snapshot
+            with self.assertRaisesRegex(RuntimeError, 'identity is unavailable'):
+                route.require_private_worker_boundary()
+            route.PRIVATE_WORKER_SCHEMA_ENABLED = True
             self.assertEqual(route.require_private_worker_boundary(), {})
             startup.assert_called_once()
             trust.assert_called_once()

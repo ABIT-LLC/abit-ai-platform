@@ -60,8 +60,23 @@ def _id(value, pattern):
 
 
 def ensure_route_schema(db):
-    """Create route and immutable session-pin tables in the gateway ledger."""
-    db.executescript(ROUTE_SCHEMA_SQL)
+    """Create the exact shared or source-pinned private route schema."""
+    private = False
+    if os.getenv('ABIT_CORE_STARTUP_PROFILE') == 'owner_route_only':
+        from open_webui import owner_route_only
+
+        if owner_route_only.PRIVATE_WORKER_SCHEMA_ENABLED:
+            approved = owner_route_only.APPROVED_LEDGER_PATH
+            actual = db.execute('PRAGMA database_list').fetchone()[2]
+            if (not isinstance(approved, Path)
+                    or not approved.is_absolute()
+                    or Path(actual).resolve() != approved
+                    or not approved.is_file()
+                    or (Path(actual).stat().st_dev, Path(actual).stat().st_ino)
+                    != (approved.stat().st_dev, approved.stat().st_ino)):
+                raise RouteDenied('Dedicated worker schema requires its private Core ledger')
+            private = True
+    db.executescript(PRIVATE_WORKER_ROUTE_SCHEMA_SQL if private else ROUTE_SCHEMA_SQL)
 
 
 ROUTE_SCHEMA_SQL = '''
@@ -151,6 +166,23 @@ ROUTE_SCHEMA_SQL = '''
                 BEFORE DELETE ON governance_gateway_session_route
                 BEGIN SELECT RAISE(ABORT,'Gateway route binding is immutable'); END;
             '''
+
+
+# The old primary never opens a source-pinned private v2 ledger. Its shared
+# SQLite trigger remains byte-for-byte intact above. A fresh private ledger
+# omits only that trigger so a separately guarded worker can advance pinned
+# invocations. Existing shared ledgers cannot be silently converted because
+# the route-only startup readback rejects an installed extra trigger.
+_PRIVATE_CLAIM_START = ROUTE_SCHEMA_SQL.index(
+    '              -- The already-running primary process has no source-level v2'
+)
+_PRIVATE_CLAIM_END = ROUTE_SCHEMA_SQL.index(
+    '              CREATE TABLE IF NOT EXISTS governance_gateway_session_route',
+    _PRIVATE_CLAIM_START,
+)
+PRIVATE_WORKER_ROUTE_SCHEMA_SQL = (
+    ROUTE_SCHEMA_SQL[:_PRIVATE_CLAIM_START] + ROUTE_SCHEMA_SQL[_PRIVATE_CLAIM_END:]
+)
 
 
 def _unresolved_original_for_owner(db, owner):

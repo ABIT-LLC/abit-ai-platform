@@ -45,6 +45,132 @@ class RouteContract(unittest.TestCase):
         self.private = Ed25519PrivateKey.generate()
         self.pin = route.key_sha256(self.private.public_key())
 
+    def test_private_worker_claims_only_pinned_canary_without_old_primary_visibility(self):
+        from open_webui import owner_route_only
+        from open_webui.utils import agentic_governance as ledger
+        from open_webui.utils import agentic_gateway_sessions as gateway
+        from open_webui.utils import agentic_maintenance as maintenance
+
+        old = self.registry.database
+        old_project = 'PROJ-OLD-0091'
+        project = 'PROJ-CANARY-0091'
+        with ledger.connect(old) as db:
+            self.assertIsNotNone(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='owner_route_invocation_no_legacy_claim'"
+            ).fetchone())
+            db.execute('INSERT INTO governance_agent VALUES(?,?,?,?,?,?)',
+                       ('old-agent-0001', old_project, 'owner@example.test',
+                        'developer', OWNER_A, 1))
+            db.execute(
+                """INSERT INTO governance_invocation
+                   (invocation_id,erp_project,erp_task,from_role,target_role,
+                    agent_id,context_hash,context,task_revision,state,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ('old-running-0001', old_project, 'TASK-OLD-0091',
+                 'project_manager', 'developer', 'old-agent-0001', 'a' * 64,
+                 'original old work', 'rev-1', 'running', 1, 1),
+            )
+        private_dir = Path(self.temp.name) / 'private'
+        private_dir.mkdir(mode=0o700)
+        private = private_dir / 'agentic-governance.sqlite'
+        gate = {'enabled': True, 'pm_task_automation_enabled': True,
+                'project_status': 'Open',
+                'assigned_user': 'ai-projects@abitcons.com',
+                'revision': 'project-rev-1'}
+        trust = {'project_id': project, 'owner_id': OWNER_A, 'target_id': TARGET}
+        with patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}), \
+             patch.multiple(owner_route_only, APPROVED_LEDGER_PATH=private,
+                            PRIVATE_WORKER_SCHEMA_ENABLED=True), \
+             patch.object(ledger, 'path', return_value=private):
+            with gateway.connect(private) as db:
+                self.assertIsNone(db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='owner_route_invocation_no_legacy_claim'"
+                ).fetchone())
+            control = private_dir / 'control-token'
+            control.write_text('synthetic-control-token')
+            control.chmod(0o600)
+            config = private_dir / 'erp-config.json'
+            config.write_text('{}')
+            config.chmod(0o600)
+            database_url = 'sqlite:///' + str(private_dir / 'webui.db')
+            values = {**owner_route_only._REQUIRED_ENV,
+                      'DATA_DIR': str(private_dir),
+                      'DATABASE_URL': database_url,
+                      'ABIT_ERP_CONTROL_TOKEN_FILE': str(control),
+                      'ABIT_ERP_TASK_RESOLUTION_CONFIG': str(config)}
+            with patch.multiple(
+                    owner_route_only,
+                    APPROVED_WEBUI_DATABASE_URL=database_url,
+                    APPROVED_CONTROL_TOKEN_FILE=control,
+                    APPROVED_ERP_CONFIG_FILE=config,
+                    APPROVED_OWNER_UID=os.geteuid()):
+                self.assertEqual(owner_route_only.require_route_only_startup(values), private)
+            private_registry = route.OwnerRouteRegistry(private)
+            private_registry.operator_cas(**self.command())
+            private_registry.operator_cas(**self.command(
+                state='enabled', expected_epoch=1,
+                command_id='private-enable-0002'))
+            ledger.enroll(project, OWNER_A,
+                          {'developer': 'dev@example.test'}, private)
+            ledger.project_control(
+                project, 'enable', actor='owner@example.test',
+                policy_revision=gate['revision'], db_path=private)
+            for number in (1, 2):
+                ident = f'canary-invocation-{number:04d}'
+                task = f'TASK-CANARY-{number:04d}'
+                ledger.enqueue(
+                    invocation_id=ident, project=project, task=task,
+                    from_role='project_manager', target_role='developer',
+                    task_revision='rev-1', context='Exact canary work',
+                    work_packet={'version': 1, 'project_id': project,
+                                 'task_id': task, 'task_revision': 'rev-1'},
+                    gate=gate, actor='synthetic-owner', db_path=private,
+                )
+            with ledger.connect(private) as db:
+                self.assertEqual(db.execute(
+                    'SELECT count(*) FROM owner_route_invocation'
+                ).fetchone()[0], 2)
+            with ledger.connect(old) as db:
+                self.assertIsNone(db.execute(
+                    'SELECT 1 FROM governance_agent WHERE erp_project=?',
+                    (project,)).fetchone())
+                self.assertIsNone(db.execute(
+                    'SELECT 1 FROM governance_invocation WHERE erp_project=?',
+                    (project,)).fetchone())
+            with patch.object(owner_route_only, 'require_private_worker_boundary',
+                              return_value=trust) as boundary, \
+                 patch.object(maintenance, 'acquire', return_value=None):
+                self.assertIsNone(ledger.claim_invocation(
+                    'canary-invocation-0001', 'canary-run-0001',
+                    gate=gate, db_path=private))
+                with self.assertRaisesRegex(ValueError, 'outside its private ledger'):
+                    ledger.claim_invocation(
+                        'old-running-0001', 'old-run-0001', gate=gate,
+                        db_path=old, dedicated_owner_route=True)
+                first = ledger.claim_invocation(
+                    'canary-invocation-0001', 'canary-run-0001',
+                    gate=gate, db_path=private, dedicated_owner_route=True)
+                self.assertEqual(first['state'], 'running')
+                self.assertIsNone(ledger.claim_invocation(
+                    'canary-invocation-0001', 'canary-run-0001',
+                    gate=gate, db_path=private, dedicated_owner_route=True))
+                private_registry.operator_cas(**self.command(
+                    state='held', expected_epoch=2,
+                    command_id='private-held-0003'))
+                self.assertIsNone(ledger.claim_invocation(
+                    'canary-invocation-0002', 'canary-run-0002',
+                    gate=gate, db_path=private, dedicated_owner_route=True))
+                self.assertEqual(boundary.call_count, 4)
+            self.assertEqual(ledger.find(
+                'canary-invocation-0002', private)['state'], 'queued')
+        with ledger.connect(old) as db:
+            self.assertIsNotNone(db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='owner_route_invocation_no_legacy_claim'"
+            ).fetchone())
+            self.assertEqual(db.execute(
+                "SELECT state FROM governance_invocation WHERE invocation_id='old-running-0001'"
+            ).fetchone()[0], 'running')
+
     def test_cutover_denies_unresolved_primary_original(self):
         from open_webui.utils import agentic_governance as ledger
 

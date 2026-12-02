@@ -23,8 +23,9 @@ PREFIX = '/api/v1/agentic'
 HTTP_PATHS = frozenset(
     {PREFIX + '/gateway/v2/' + name
      for name in ('proof', 'admit', 'receipt', 'original-receipt', 'call')}
-    | {PREFIX + '/events/v2'}
+    | {PREFIX + '/events/v2', PREFIX + '/events/v2/receipt'}
 )
+EVENT_RECEIPT_PATH = PREFIX + '/events/v2/receipt'
 WS_PATH = PREFIX + '/erp-channel/v2'
 
 # Activation requires a reviewed source change with exact operator readbacks.
@@ -369,7 +370,8 @@ class OwnerRouteOnlyApp:
             return await self.inner(scope, receive, send)
         if kind == 'http':
             if (self.inner is None or scope.get('path') not in HTTP_PATHS
-                    or scope.get('method') != 'POST'
+                    or scope.get('method') != (
+                        'GET' if scope.get('path') == EVENT_RECEIPT_PATH else 'POST')
                     or not _loopback((scope.get('client') or (None,))[0])
                     or not _loopback((scope.get('server') or (None,))[0])):
                 await send({'type': 'http.response.start', 'status': 503,

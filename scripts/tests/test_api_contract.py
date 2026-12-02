@@ -79,6 +79,8 @@ def original_receipt(): pass
 def call(): pass
 @router.post("/events/v2")
 def event(): pass
+@router.get("/events/v2/receipt")
+def event_receipt(): pass
 """)
         self.write("backend/open_webui/owner_route_only.py", """from fastapi import FastAPI
 from open_webui.routers import agentic_owner_gateway as owner

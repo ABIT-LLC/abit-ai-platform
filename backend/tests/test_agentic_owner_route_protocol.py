@@ -8,6 +8,8 @@ import importlib.util
 import json
 import os
 import subprocess
+import time
+from types import SimpleNamespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -1535,6 +1537,76 @@ process.stdout.write('verified\\n');
                     (body['event_id'],)).fetchone()[0], 1)
             duplicate = call(body)
             self.assertTrue(duplicate['duplicate'])
+
+            def read_original(*, params=None, key=secret, stamp=None,
+                              signature=None, pairs=None):
+                query = params or {
+                    'event_id': body['event_id'],
+                    'body_sha256': digest(body),
+                    'route_binding_sha256': digest(binding),
+                }
+                timestamp = stamp or str(int(time.time()))
+                signed = {**query, 'timestamp': timestamp}
+                mac = hmac.new(
+                    key.encode(),
+                    b'agov-erp-event-read-v2\n' + canonical(signed).encode(),
+                    hashlib.sha256,
+                ).hexdigest()
+                request = SimpleNamespace(
+                    headers={
+                        'x-abit-timestamp': timestamp,
+                        'x-abit-event-id': query['event_id'],
+                        'x-abit-receipt-read-signature': (
+                            mac if signature is None else signature),
+                    },
+                    query_params=SimpleNamespace(
+                        multi_items=lambda: list(query.items()) if pairs is None else pairs),
+                )
+                return asyncio.run(gateway.read_erp_event_receipt_v2(request))
+
+            recovered = read_original()
+            self.assertEqual(recovered['event_id'], body['event_id'])
+            self.assertTrue(recovered['duplicate'])
+            self.assertTrue(recovered['durable'])
+            unsigned = {key: value for key, value in recovered.items()
+                        if key != 'receipt_hmac_sha256'}
+            self.assertEqual(recovered['receipt_hmac_sha256'], hmac.new(
+                secret.encode(), b'agov-erp-event-ack-v2\n' + canonical(unsigned).encode(),
+                hashlib.sha256).hexdigest())
+            with self.assertRaises(HTTPException) as absent:
+                read_original(params={
+                    'event_id': 'erp-' + '0' * 64,
+                    'body_sha256': digest(body),
+                    'route_binding_sha256': digest(binding),
+                })
+            self.assertEqual(absent.exception.status_code, 404)
+            with self.assertRaises(HTTPException) as changed:
+                read_original(params={
+                    'event_id': body['event_id'],
+                    'body_sha256': '0' * 64,
+                    'route_binding_sha256': digest(binding),
+                })
+            self.assertEqual(changed.exception.status_code, 409)
+            for kwargs in (
+                {'key': 'wrong-event-secret-' + 'x' * 40},
+                {'signature': '0' * 64},
+                {'stamp': str(int(time.time()) - 600)},
+            ):
+                with self.subTest(kwargs=kwargs), self.assertRaises(HTTPException) as denied:
+                    read_original(**kwargs)
+                self.assertEqual(denied.exception.status_code, 401)
+            with self.assertRaises(HTTPException) as duplicated_query:
+                read_original(pairs=[
+                    ('event_id', body['event_id']),
+                    ('body_sha256', digest(body)),
+                    ('route_binding_sha256', digest(binding)),
+                    ('event_id', body['event_id']),
+                ])
+            self.assertEqual(duplicated_query.exception.status_code, 409)
+            with ledger.connect(self.registry.database) as db:
+                self.assertEqual(db.execute(
+                    'SELECT count(*) FROM governance_inbox WHERE event_id=?',
+                    (body['event_id'],)).fetchone()[0], 1)
             for field, changed_value in (
                 ('owner_id', 'other-owner-identity-0001'),
                 ('target_id', 'other-core-target'),
@@ -1557,6 +1629,7 @@ process.stdout.write('verified\\n');
                 owner=owner, state='held', expected_epoch=2,
                 command_id='route-command-0003'))
             self.assertTrue(call(body)['duplicate'])
+            self.assertTrue(read_original()['duplicate'])
             changed = {**base, 'revision': 'rev-2', 'source_modified': 'modified-2'}
             new_binding = {**binding, 'event_body_sha256': digest(changed)}
             new_body = {**changed, 'route_binding': new_binding}

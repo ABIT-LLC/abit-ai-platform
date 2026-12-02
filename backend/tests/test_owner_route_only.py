@@ -293,21 +293,25 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await probe('http', route.PREFIX + '/gateway/v2/proof'), [])
         self.assertEqual(await probe('http', route.PREFIX + '/gateway/v2/original-receipt'), [])
         self.assertEqual(await probe('http', route.PREFIX + '/events/v2'), [])
+        self.assertEqual(await probe('http', route.EVENT_RECEIPT_PATH, method='GET'), [])
         self.assertEqual(called, [('http', route.PREFIX + '/gateway/v2/proof'),
                                   ('http', route.PREFIX + '/gateway/v2/original-receipt'),
-                                  ('http', route.PREFIX + '/events/v2')])
+                                  ('http', route.PREFIX + '/events/v2'),
+                                  ('http', route.EVENT_RECEIPT_PATH)])
         for kwargs in (
             {'path': route.PREFIX + '/gateway/proof'},
             {'path': route.PREFIX + '/gateway/v2/proof', 'method': 'GET'},
+            {'path': route.EVENT_RECEIPT_PATH, 'method': 'POST'},
+            {'path': route.EVENT_RECEIPT_PATH, 'method': 'GET', 'client': '8.8.8.8'},
             {'path': route.PREFIX + '/gateway/v2/proof', 'client': '8.8.8.8'},
             {'path': route.PREFIX + '/gateway/v2/proof', 'server': '0.0.0.0'},
         ):
             path = kwargs.pop('path')
             response = await probe('http', path, **kwargs)
             self.assertEqual(response[0]['status'], 503)
-        self.assertEqual(len(called), 3)
-        self.assertEqual(await probe('websocket', route.WS_PATH), [])
         self.assertEqual(len(called), 4)
+        self.assertEqual(await probe('websocket', route.WS_PATH), [])
+        self.assertEqual(len(called), 5)
         blocked = await probe('websocket', route.PREFIX + '/erp-channel')
         self.assertEqual(blocked, [{'type': 'websocket.close', 'code': 4403}])
 

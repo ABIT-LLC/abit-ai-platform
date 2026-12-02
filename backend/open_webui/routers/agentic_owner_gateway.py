@@ -14,6 +14,7 @@ import os
 import re
 import sqlite3
 import stat
+import time
 from pathlib import Path
 
 from fastapi import APIRouter, Header, HTTPException, Request
@@ -449,6 +450,24 @@ async def _gateway_v2_controller(operation, body):
         await bridge.close()
 
 
+def _signed_v2_event_ack(body: dict, binding: dict, secret: str, *, duplicate: bool) -> dict:
+    """Sign the same exact durable event receipt for POST and read-only recovery."""
+    from open_webui.utils.agentic_bridge import canonical, digest
+
+    ack = {
+        'event_id': body['event_id'], 'durable': True, 'duplicate': duplicate,
+        'project_id': binding['project_id'], 'owner_id': binding['owner_id'],
+        'target_id': binding['target_id'], 'route_epoch': binding['route_epoch'],
+        'body_sha256': digest(body), 'route_binding_sha256': digest(binding),
+    }
+    ack['receipt_hmac_sha256'] = hmac.new(
+        secret.encode('ascii'),
+        b'agov-erp-event-ack-v2\n' + canonical(ack).encode('utf-8'),
+        hashlib.sha256,
+    ).hexdigest()
+    return ack
+
+
 @router.post('/events/v2', tags=['Agentic ERP route'], status_code=202)
 async def receive_erp_event_v2(request: Request):
     """Persist one exact signed ERP event; no model or worker starts here."""
@@ -521,18 +540,80 @@ async def receive_erp_event_v2(request: Request):
         raise
     except (ValueError, KeyError, TypeError):
         raise HTTPException(409, 'Exact signed ERP v2 event or route is unavailable') from None
-    ack = {
-        'event_id': body['event_id'], 'durable': True, 'duplicate': not created,
-        'project_id': binding['project_id'], 'owner_id': binding['owner_id'],
-        'target_id': binding['target_id'], 'route_epoch': binding['route_epoch'],
-        'body_sha256': digest(body), 'route_binding_sha256': digest(binding),
-    }
-    ack['receipt_hmac_sha256'] = hmac.new(
+    return _signed_v2_event_ack(body, binding, trust['secret'], duplicate=not created)
+
+
+@router.get('/events/v2/receipt', tags=['Agentic ERP route'])
+async def read_erp_event_receipt_v2(request: Request):
+    """Read one exact original event receipt without repeating its POST."""
+    from open_webui import owner_route_only
+    from open_webui.utils import agentic_governance as ledger
+    from open_webui.utils.agentic_bridge import canonical, digest
+
+    try:
+        trust = owner_route_only.require_private_worker_boundary()
+    except RuntimeError:
+        raise HTTPException(503, 'Approved ERP v2 event route is unavailable') from None
+    pairs = list(request.query_params.multi_items())
+    if (len(pairs) != 3 or {key for key, _ in pairs} != {
+            'event_id', 'body_sha256', 'route_binding_sha256'}):
+        raise HTTPException(409, 'Exact ERP v2 event receipt query is required')
+    query = dict(pairs)
+    event_id = query['event_id']
+    body_hash = query['body_sha256']
+    binding_hash = query['route_binding_sha256']
+    if (re.fullmatch(r'erp-[a-f0-9]{64}', event_id) is None
+            or re.fullmatch(r'[a-f0-9]{64}', body_hash) is None
+            or re.fullmatch(r'[a-f0-9]{64}', binding_hash) is None):
+        raise HTTPException(409, 'Exact ERP v2 event receipt identity is required')
+    stamp = request.headers.get('x-abit-timestamp', '')
+    signature = request.headers.get('x-abit-receipt-read-signature', '')
+    if (request.headers.get('x-abit-event-id') != event_id
+            or re.fullmatch(r'[0-9]{10}', stamp) is None
+            or abs(time.time() - int(stamp)) > 300
+            or re.fullmatch(r'[a-f0-9]{64}', signature) is None):
+        raise HTTPException(401, 'ERP v2 event receipt read is unauthenticated')
+    read_identity = {**query, 'timestamp': stamp}
+    expected = hmac.new(
         trust['secret'].encode('ascii'),
-        b'agov-erp-event-ack-v2\n' + canonical(ack).encode('utf-8'),
+        b'agov-erp-event-read-v2\n' + canonical(read_identity).encode('utf-8'),
         hashlib.sha256,
     ).hexdigest()
-    return ack
+    if not hmac.compare_digest(signature, expected):
+        raise HTTPException(401, 'ERP v2 event receipt read is unauthenticated')
+    try:
+        path = ledger.path()
+        with sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=2) as db:
+            db.row_factory = sqlite3.Row
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')
+            row = db.execute(
+                'SELECT erp_project,payload_hash,payload FROM governance_inbox WHERE event_id=?',
+                (event_id,),
+            ).fetchone()
+    except (OSError, sqlite3.Error):
+        raise HTTPException(503, 'ERP v2 original event receipt is unavailable') from None
+    if row is None:
+        raise HTTPException(404, 'ERP v2 original event receipt is absent')
+    try:
+        body = json.loads(row['payload'])
+        binding = body['route_binding']
+        if (type(body) is not dict or type(binding) is not dict
+                or body.get('event_id') != event_id
+                or body.get('project') != trust['project_id']
+                or row['erp_project'] != trust['project_id']
+                or binding.get('project_id') != trust['project_id']
+                or binding.get('owner_id') != trust['owner_id']
+                or binding.get('target_id') != trust['target_id']
+                or type(binding.get('route_epoch')) is not int
+                or binding['route_epoch'] < 1
+                or row['payload_hash'] != body_hash
+                or digest(body) != body_hash
+                or digest(binding) != binding_hash):
+            raise ValueError('Original ERP v2 event receipt differs')
+    except (KeyError, TypeError, ValueError):
+        raise HTTPException(409, 'ERP v2 original event receipt differs') from None
+    return _signed_v2_event_ack(body, binding, trust['secret'], duplicate=True)
 
 
 @router.post('/gateway/v2/proof', tags=['Agentic scoped gateway'])

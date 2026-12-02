@@ -239,9 +239,10 @@ def check(root: Path, policy_path: Path | None = None):
             expected = {("POST", "/api/v1/agentic/gateway/v2/" + name)
                         for name in ("proof", "admit", "receipt", "original-receipt", "call")}
             expected.add(("POST", "/api/v1/agentic/events/v2"))
+            expected.add(("GET", "/api/v1/agentic/events/v2/receipt"))
             if {(item.method, item.path) for item in sidecar} != expected or any(
                     not item.visible for item in sidecar):
-                errors.append("route-only app must expose exactly six visible v2 POST operations")
+                errors.append("route-only app must expose exact v2 POST and read-only receipt operations")
     operations = primary_operations
     for key in sorted(set(declarations) - reached):
         errors.append(f"unregistered router with HTTP operations: {key}")

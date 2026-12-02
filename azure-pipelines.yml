@@ -65,6 +65,7 @@ jobs:
           npm run api:verify 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/api-verify.log"
           npm run api:verify:integration 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/api-integration.log"
           node --test --test-reporter=tap scripts/test_agentic_gateway_transports.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/gateway-transport.log"
+          node --test --test-reporter=tap scripts/test_agentic_owner_route_send_boundary_v2.cjs scripts/test_agentic_owner_route_transports_v2.cjs scripts/test_agentic_owner_route_config_v2.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/owner-route-v2.log"
           "$ABIT_PYTHON" - <<'GATEWAY_TRANSPORT_SUMMARY'
           import json, os, pathlib, re
           path = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs' / 'gateway-transport.log'
@@ -76,6 +77,15 @@ jobs:
           target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21' / 'gateway-transport-summary.json'
           target.write_text(json.dumps(result, indent=2) + '\n')
           print(json.dumps(result))
+          owner_path = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs' / 'owner-route-v2.log'
+          owner_fields = dict(re.findall(r'^# (tests|pass|fail|cancelled|skipped) (\d+)$', owner_path.read_text(), re.M))
+          owner_counts = {name: int(owner_fields[name]) for name in ('tests', 'pass', 'fail', 'cancelled', 'skipped')}
+          assert owner_counts['tests'] >= 14 and owner_counts['pass'] == owner_counts['tests']
+          assert owner_counts['fail'] == owner_counts['cancelled'] == owner_counts['skipped'] == 0, owner_counts
+          owner_result = {'source_commit': os.environ['BUILD_SOURCEVERSION'], **owner_counts}
+          owner_target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21' / 'owner-route-v2-summary.json'
+          owner_target.write_text(json.dumps(owner_result, indent=2) + '\n')
+          print(json.dumps(owner_result))
           GATEWAY_TRANSPORT_SUMMARY
         displayName: Verify API contract and isolated full-app integration
         env:
@@ -103,7 +113,7 @@ jobs:
           temp = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-module-static'
           out.mkdir(parents=True, exist_ok=True)
           modules = sorted(t.stem for t in tests.glob('test_*.py'))
-          assert len(modules) == 102, f'unexpected backend module count: {len(modules)}'
+          assert len(modules) == 106, f'unexpected backend module count: {len(modules)}'
           results = []
           for module in modules:
               env = os.environ.copy()
@@ -150,7 +160,7 @@ jobs:
               'test_actual_test_namespace_denies_host_files_network_and_git_mutation',
           })
           PYCODE
-        displayName: Verify all 102 backend modules with isolated static fixtures
+        displayName: Verify all 106 backend modules with isolated static fixtures
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)
         timeoutInMinutes: 60

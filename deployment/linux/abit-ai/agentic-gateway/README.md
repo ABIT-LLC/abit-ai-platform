@@ -107,6 +107,31 @@ release procedure and native source/permission checks.
 
 ## Owner route protocol 2 candidate
 
+## Current installed Relay and Edge v2 application points
+
+The currently installed Relay has a read-only `/dot/observe` handler with
+original capture and account binding. `relay-send-boundary-v2-live.patch`
+changes its v1 gateway initialization to the fixed operator-pinned v2 route
+and refreshes the final signed admission into the same composer before Send.
+It does not add a second Send or replace the original observation. The
+separate `relay-send-boundary-v2.patch` applies to the preserved earlier
+Relay stage. The current live Relay source preimage is SHA256
+`ea69efdd4d4abfcd384b54415b72fd3666fd0532dd54e76de2bd138ce075fe45`.
+
+The installed OAuth Edge gateway already intercepts the governed tool and
+augments authenticated discovery. `gateway-v2-live.patch` changes only its
+fixed v2 route loader and discovery descriptor selection; the installed
+`edge.mjs` must be replaced with the exact reviewed v2 source in this folder.
+The current gateway source preimage is SHA256
+`db10fe4c7ee217c2d8a94d8f93678b70547cca9c0fa2c2582d2a6e9f8fffb223`.
+Both patches require exact preimage readback and `patch --fuzz=0`; a changed
+preimage needs a new review. With protocol 2 selected, missing canonical
+owner route pin files stop startup. The v2 observer reads the one original
+receipt through Core `/v2/receipt`, checks the signed binding, and observes
+only the existing browser turn. An expired proof can identify an original
+receipt but cannot admit another Send. The primary Core independently checks
+the exact saved receipt and reply before accepting an outcome.
+
 With `ABIT_ORCH21_OWNER_ROUTE_PROTOCOL=2`, the Core ERP Dot client requests
 two Core-signed proof and route-offer pairs through the authenticated local
 `/dot/scope` relay. It retains one 16-field original scope and sends the exact

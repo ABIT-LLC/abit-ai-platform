@@ -22,9 +22,9 @@ const CONTROL='fixture-control-secret-00000000000000000001';
 const EDGE='fixture-target-secret-000000000000000000001';
 const domain={offer:'abit-orch21-owner-route-proof-v2\n',binding:'abit-orch21-owner-route-admission-v2\n'};
 function sign(label,payload){return {[label]:payload,signature_ed25519:crypto.sign(null,Buffer.from(domain[label]+w.canonical(payload)),key.privateKey).toString('hex')};}
-function sample(){
+function sample(issuedAt=Math.floor(Date.now()/1000)){
   const scope={owner:OWNER,account_id:'a'.repeat(64),dot_id:'fixture-dot',project_id:'PROJ-TEST',task_id:'TASK-TEST',role:'developer',agent_id:'fixture-agent',erp_user:'fixture@example.invalid',repository:'https://example.invalid/repo',environment:'isolated',tool_scopes:['execute_development','read_project'],work_packet_digest:'b'.repeat(64),invocation_id:'fixture-invocation',run_id:'fixture-run',job_id:'aibit_'+'c'.repeat(48)};
-  const now=Math.floor(Date.now()/1000);
+  const now=issuedAt;
   const p={protocol_version:1,scope,scope_digest:w.digest(scope),enforced:true,read_only:true,default_deny:true,enforcement_mode:w.MODE,enforcement_boundary:w.BOUNDARY,excluded_surfaces:w.EXCLUDED,gateway_session_id:'agws_fixture_v2_session_0001',enforced_tool_scopes:scope.tool_scopes,external_write_allowlist:['execute_development'],proof_id:'fixture-proof-id-001',issued_at:now,expires_at:now+30};
   const q={...p,proof_id:'fixture-proof-id-002'};
   const offer=proof=>sign('offer',{protocol_version:2,owner:OWNER,connection_hash:HASH,target_id:TARGET,route_epoch:EPOCH,session_id:proof.gateway_session_id,scope_digest:proof.scope_digest,proof_digest:w.digest(proof),proof_id:proof.proof_id,issued_at:proof.issued_at,expires_at:proof.expires_at,key_sha256:keySha});
@@ -90,6 +90,34 @@ test('Relay verifies signed proof, admission, recovery and exact digest',async()
   const recovered=await f.adapter.observe(body);
   assert.deepEqual(recovered.receipt,result.receipt);
   assert.deepEqual(f.requests.map(x=>new URL(x.url).pathname.split('/gateway/')[1]),['v2/proof','v2/admit','v2/receipt']);
+});
+test('Relay recovers the one original v2 admission after acknowledgement loss without another admit',async()=>{
+  const body=sample(),f=relayFixture(body,(value,routePath)=>{
+    if(routePath==='v2/admit')throw Error('Synthetic lost admission acknowledgement');
+    return value;
+  });
+  await assert.rejects(f.adapter.admit(body));
+  const recovered=await f.adapter.observe(body);
+  assert.deepEqual(recovered.receipt,receipt(body));
+  assert.deepEqual(f.requests.map(x=>new URL(x.url).pathname.split('/gateway/')[1]),['v2/admit','v2/receipt']);
+});
+test('Relay can read an expired original v2 receipt but cannot readmit or accept missing/tampered receipts',async()=>{
+  const body=sample(Math.floor(Date.now()/1000)-120),f=relayFixture(body);
+  await assert.rejects(f.adapter.admit(body));
+  assert.equal(f.requests.length,0);
+  const observed=await f.adapter.observe(body);
+  assert.deepEqual(observed.receipt,receipt(body));
+  assert.equal(f.requests.length,1);
+  for(const mutate of [
+    value=>({...value,admission_receipt:null}),
+    value=>({...value,admission_receipt:{...value.admission_receipt,route_binding:null}}),
+    value=>({...value,admission_receipt:{...value.admission_receipt,work_packet_digest:'0'.repeat(64)}}),
+    value=>({...value,admission_receipt:{...value.admission_receipt,route_binding:{...value.admission_receipt.route_binding,signature_ed25519:'0'.repeat(128)}}}),
+  ]){
+    const bad=relayFixture(body,(value,routePath)=>routePath==='v2/receipt'?mutate(value):value);
+    await assert.rejects(bad.adapter.observe(body));
+    assert.deepEqual(bad.requests.map(x=>new URL(x.url).pathname.split('/gateway/')[1]),['v2/receipt']);
+  }
 });
 test('Relay rejects forged offer, changed owner, target, epoch and receipt before Send',async()=>{
   const body=sample();

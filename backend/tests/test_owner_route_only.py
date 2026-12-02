@@ -103,6 +103,7 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
                     ('DATA_DIR', str(Path(tmp) / 'other')),
                     ('DATABASE_URL', 'sqlite:////tmp/other.db'),
                     ('ABIT_CORE_STARTUP_PROFILE', 'primary'),
+                    ('ABIT_ORCH21_OWNER_ROUTE_PROTOCOL', '1'),
                     ('FROM_INIT_PY', 'True'),
                     ('ENABLE_DB_MIGRATIONS', 'True'),
                     ('ABIT_ERP_TASK_RESOLUTION_CONFIG', str(Path(tmp) / 'other.json')),

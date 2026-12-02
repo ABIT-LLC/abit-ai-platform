@@ -15,14 +15,21 @@ from test_agentic_controls_events import Fixture, P
 
 class Response:
     def __init__(self, fixture, body):
+        self.fixture = fixture
         self.status = fixture.status
         self.raw = fixture.raw
         if self.raw is None:
             self.raw = json.dumps(fixture.proof(body)).encode()
+        self.offset = 0
         self.content = self
 
     async def read(self, limit):
-        return self.raw[:limit]
+        if self.fixture.chunk_size is not None:
+            limit = min(limit, self.fixture.chunk_size)
+        end = min(self.offset + limit, len(self.raw))
+        chunk = self.raw[self.offset:end]
+        self.offset = end
+        return chunk
 
     async def __aenter__(self):
         return self
@@ -65,6 +72,7 @@ class RelayScope(Fixture):
         self.addCleanup(key.stop)
         self.status = 200
         self.raw = None
+        self.chunk_size = None
         self.mutate = None
         self.calls = []
         self.session_options = []

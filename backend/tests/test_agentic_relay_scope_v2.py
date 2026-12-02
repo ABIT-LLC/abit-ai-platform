@@ -362,5 +362,37 @@ class OwnerRouteV2(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload['governance_scope'], envelope['governance_scope'])
 
 
+    async def test_route_only_preflight_requires_v2_before_relay_or_secret_read(self):
+        row = self.f.enqueue()
+        packet = self.f.packet()
+        with patch.dict(os.environ, {
+            'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only',
+            'ABIT_ORCH21_OWNER_ROUTE_PROTOCOL': '1',
+        }):
+            with self.assertRaises(self.f.module.CapabilityUnavailable):
+                await self.f.check(row, packet)
+        self.assertEqual(self.f.calls, [])
+        self.f.credentials.assert_not_called()
+        with patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}):
+            pair = await self.f.check(row, packet)
+        self.assertEqual(pair['protocol_version'], 2)
+        self.assertEqual(self.f.calls[0][1]['json']['protocol_version'], 2)
+
+    async def test_v2_proof_response_has_separate_bounded_read_from_v1(self):
+        row = self.f.enqueue()
+        packet = self.f.packet()
+        pair = await self.f.check(row, packet)
+        raw = json.dumps(pair, ensure_ascii=False).encode() + b' ' * 17000
+        self.assertGreater(len(raw), self.f.module.MAX_PROOF_BYTES)
+        self.assertLessEqual(len(raw), self.f.module.MAX_PROOF_BYTES * 4)
+        self.f.raw = raw
+        self.f.chunk_size = 7
+        self.assertEqual(await self.f.check(row, packet), pair)
+        self.f.raw = json.dumps(pair).encode() + b' ' * (self.f.module.MAX_PROOF_BYTES * 4)
+        with self.assertRaises(self.f.module.CapabilityUnavailable):
+            await self.f.check(row, packet)
+        self.assertEqual(self.f.actual_sends, 0)
+
+
 if __name__ == '__main__':
     unittest.main()

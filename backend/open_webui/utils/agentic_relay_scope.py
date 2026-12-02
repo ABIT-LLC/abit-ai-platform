@@ -320,7 +320,11 @@ async def require_relay_scope(row, packet, owner_id, *, run_id=None, db_path=Non
             ACCOUNT_ID,
         )
         from open_webui.routers.chatgpt_relay import MESSAGE_URL, MESSAGE_TOKEN_FILE, _credentials
+        from open_webui.utils.agentic_relay_scope_v2 import configured_protocol
 
+        version = configured_protocol()
+        if os.getenv('ABIT_CORE_STARTUP_PROFILE') == 'owner_route_only' and version != 2:
+            raise _unavailable()
         binding = packet['binding']
         expected_run = stable_run_id(row['invocation_id'])
         actual_run = run_id or row.get('automation_run_id') or expected_run
@@ -389,19 +393,22 @@ async def require_relay_scope(row, packet, owner_id, *, run_id=None, db_path=Non
         if not isinstance(token, str) or not token:
             raise _unavailable()
         scope = scope_for_packet(row, packet, owner_id, account, dot_id, actual_run)
-        from open_webui.utils.agentic_relay_scope_v2 import configured_protocol
-
-        version = configured_protocol()
         body = {'protocol_version': version, 'scope': scope, 'scope_digest': digest(scope)}
+        proof_limit = MAX_PROOF_BYTES * (4 if version == 2 else 1)
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10), trust_env=False) as client:
             async with client.post(
                 base + '/dot/scope', json=body, headers={'Authorization': 'Bearer ' + token}, allow_redirects=False
             ) as response:
                 if response.status != 200:
                     raise _unavailable()
-                raw = await response.content.read(MAX_PROOF_BYTES + 1)
-                if len(raw) > MAX_PROOF_BYTES:
-                    raise _unavailable()
+                raw = bytearray()
+                while True:
+                    chunk = await response.content.read(min(8192, proof_limit - len(raw) + 1))
+                    if not chunk:
+                        break
+                    raw.extend(chunk)
+                    if len(raw) > proof_limit:
+                        raise _unavailable()
                 proof = json.loads(raw)
         if version == 2:
             from open_webui.utils.agentic_relay_scope_v2 import checked_pair

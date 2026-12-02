@@ -11,6 +11,19 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
+from open_webui.utils.owner_sidecar_startup import (
+    OWNER_SIDECAR_PROFILE,
+    OwnerSidecarHoldMiddleware,
+    held_owner_sidecar_lifespan,
+    read_startup_profile,
+    require_held_sidecar_import_isolation,
+)
+
+# Existing imports below may migrate data, clear static files or construct clients.
+CORE_STARTUP_PROFILE = read_startup_profile()
+if CORE_STARTUP_PROFILE == OWNER_SIDECAR_PROFILE:
+    require_held_sidecar_import_isolation()
+
 import aiohttp
 import anyio.to_thread
 from cryptography.fernet import InvalidToken
@@ -366,6 +379,12 @@ https://github.com/open-webui/open-webui
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if CORE_STARTUP_PROFILE == OWNER_SIDECAR_PROFILE:
+        # Admission stays held until owner routing and isolated consumers are reviewed.
+        async with held_owner_sidecar_lifespan(app):
+            yield
+        return
+
     # Store reference to main event loop for sync->async calls (e.g., embedding generation)
     # This allows sync functions to schedule work on the main loop without blocking health checks
     app.state.main_loop = asyncio.get_running_loop()
@@ -555,6 +574,8 @@ async def recurrence_timeout_handler(request: Request, exc: RecurrenceEvaluation
 
 # Used by readiness checks to gate traffic until startup work is done.
 app.state.startup_complete = False
+app.state.startup_profile = CORE_STARTUP_PROFILE
+app.state.owner_sidecar_held = CORE_STARTUP_PROFILE == OWNER_SIDECAR_PROFILE
 
 # For Open WebUI OIDC/OAuth2
 oauth_manager = OAuthManager(app)
@@ -3155,3 +3176,9 @@ if os.path.exists(FRONTEND_BUILD_DIR):
     )
 else:
     log.warning(f"Frontend build directory not found at '{FRONTEND_BUILD_DIR}'. Serving API only.")
+
+
+# This is deliberately outermost: an unbound sidecar cannot reach any route,
+# WebSocket mount or inner middleware before authenticated owner routing exists.
+if CORE_STARTUP_PROFILE == OWNER_SIDECAR_PROFILE:
+    app.add_middleware(OwnerSidecarHoldMiddleware)

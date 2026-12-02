@@ -159,7 +159,7 @@ jobs:
           expected="$EXPECTED_ERP_COMMIT"
           [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || { echo "exact expectedErpCommit parameter required" >&2; exit 2; }
           erp_root="$(Agent.TempDirectory)/orch21-erp-pr20"
-          gh repo clone ABiT-Consulting/AI_ERPNEXT "$erp_root" -- --branch fix/pm-autonomous-pickup-20261117 --single-branch --depth 1
+          gh repo clone ABIT-LLC/AI_ERPNEXT "$erp_root" -- --branch fix/pm-autonomous-pickup-20261117 --single-branch --depth 1
           cd "$erp_root"
           test "$(git rev-parse HEAD)" = "$expected"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
@@ -194,7 +194,7 @@ jobs:
           expected="$EXPECTED_ERP22_COMMIT"
           [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || { echo "exact expectedErp22Commit parameter required" >&2; exit 2; }
           erp_root="$(Agent.TempDirectory)/orch21-erp-pr22"
-          gh repo clone ABiT-Consulting/AI_ERPNEXT "$erp_root" -- --branch fix/governance-runtime-truth-20261121 --single-branch --depth 1
+          gh repo clone ABIT-LLC/AI_ERPNEXT "$erp_root" -- --branch fix/governance-runtime-truth-20261121 --single-branch --depth 1
           cd "$erp_root"
           test "$(git rev-parse HEAD)" = "$expected"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"

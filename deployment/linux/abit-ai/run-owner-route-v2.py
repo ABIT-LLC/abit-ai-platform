@@ -14,6 +14,7 @@ def main() -> None:
     # These values must be set before any Core package import.
     os.environ.update({
         "ABIT_CORE_STARTUP_PROFILE": "owner_route_only",
+        "ABIT_ORCH21_OWNER_ROUTE_PROTOCOL": "2",
         "PYTHON_DOTENV_DISABLED": "1",
         "FROM_INIT_PY": "False",
         "ENABLE_DB_MIGRATIONS": "False",

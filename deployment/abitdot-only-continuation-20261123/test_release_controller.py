@@ -753,6 +753,31 @@ class ReleaseControllerTests(unittest.TestCase):
                 release.ReleaseBlocked, "operator sequence or unknown-outcome hold"):
             release.verify_v2_release_sources(alternate, source)
         operator_contract.write_bytes(contract_original)
+        for label in ("core_unit", "core_worker_unit",
+                      "core_launcher", "core_worker_launcher"):
+            staged = repo / release.V2_SOURCE_PATHS[label]
+            original = staged.read_bytes()
+            self.assertIn(b"ABIT_ORCH21_OWNER_ROUTE_PROTOCOL", original)
+            altered = original.replace(
+                b"ABIT_ORCH21_OWNER_ROUTE_PROTOCOL=2",
+                b"ABIT_ORCH21_OWNER_ROUTE_PROTOCOL=1")
+            if altered == original:
+                altered = original.replace(
+                    b'ABIT_ORCH21_OWNER_ROUTE_PROTOCOL"] = "2"',
+                    b'ABIT_ORCH21_OWNER_ROUTE_PROTOCOL"] = "1"')
+            if altered == original:
+                altered = original.replace(
+                    b'ABIT_ORCH21_OWNER_ROUTE_PROTOCOL": "2"',
+                    b'ABIT_ORCH21_OWNER_ROUTE_PROTOCOL": "1"')
+            self.assertNotEqual(altered, original, label)
+            staged.write_bytes(altered)
+            alternate = copy.deepcopy(value)
+            alternate["owner_route_v2"]["source_sha256"][label] = (
+                hashlib.sha256(altered).hexdigest())
+            with self.subTest(label=label), self.assertRaisesRegex(
+                    release.ReleaseBlocked, "source-fixed protocol"):
+                release.verify_v2_release_sources(alternate, source)
+            staged.write_bytes(original)
         changed = repo / release.V2_SOURCE_PATHS["core_unit"]
         changed.write_bytes(b"changed unit")
         with self.assertRaisesRegex(release.ReleaseBlocked, "hash changed: core_unit"):

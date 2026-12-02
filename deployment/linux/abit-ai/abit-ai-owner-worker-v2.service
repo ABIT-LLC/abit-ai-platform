@@ -10,6 +10,7 @@ User=mcpdev
 Group=mcpdev
 WorkingDirectory=/srv/abit-dev-linux/abit-ai
 Environment=PYTHONPATH=/srv/abit-dev-linux/abit-ai/current/runtime
+Environment=ABIT_ORCH21_OWNER_ROUTE_PROTOCOL=2
 ExecStart=/srv/abit-dev-linux/abit-ai/venv/bin/python /srv/abit-dev-linux/abit-ai/deployment/linux/abit-ai/run-owner-worker-v2.py
 Restart=no
 NoNewPrivileges=yes

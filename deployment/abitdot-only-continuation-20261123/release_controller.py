@@ -753,6 +753,22 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             raise ReleaseBlocked("owner route v2 staged source is missing: " + label)
         if sha256_file(candidate) != plan["source_sha256"][label]:
             raise ReleaseBlocked("owner route v2 staged source hash changed: " + label)
+    # Both separate Core units and launchers must select protocol 2 before
+    # importing route-only code. The serving v1 unit is deliberately excluded.
+    for label in ("core_unit", "core_worker_unit"):
+        unit = _read_regular(_safe_release_path(repo, V2_SOURCE_PATHS[label]),
+                             1024 * 1024).decode("utf-8")
+        if unit.splitlines().count("Environment=ABIT_ORCH21_OWNER_ROUTE_PROTOCOL=2") != 1:
+            raise ReleaseBlocked("owner route v2 unit lacks its source-fixed protocol: " + label)
+    launchers = {
+        "core_launcher": '"ABIT_ORCH21_OWNER_ROUTE_PROTOCOL": "2",',
+        "core_worker_launcher": 'os.environ["ABIT_ORCH21_OWNER_ROUTE_PROTOCOL"] = "2"',
+    }
+    for label, line in launchers.items():
+        launcher = _read_regular(_safe_release_path(repo, V2_SOURCE_PATHS[label]),
+                                 1024 * 1024).decode("utf-8")
+        if launcher.splitlines().count(("        " if label == "core_launcher" else "    ") + line) != 1:
+            raise ReleaseBlocked("owner route v2 launcher lacks its source-fixed protocol: " + label)
     core = plan["core"]
     trust = core["trust"]
     expected = {

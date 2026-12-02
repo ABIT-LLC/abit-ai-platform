@@ -3,7 +3,7 @@
 @@ -13,6 +13,7 @@
  const { safeDotUrl, dotLocationMatches, dotResponseLocationMatches, validateDotHandoff, safeToUseSecondary } = require('./aibit_dot_handoff.cjs');
  const path = require('node:path');
- const governedGateway = require('./agentic-gateway/relay.cjs').createGatewayAdapter();
+ const governedGateway = require('./agentic-gateway/relay.cjs').createGatewayAdapter({routeV2:require('./agentic-gateway/route_config_v2.cjs').loadRelayRouteV2()});
 +const {refreshAdmittedPrompt}=require('./agentic-gateway/send_boundary_v2.cjs');
  const USE_EXISTING_CHROME = Boolean(process.env.CHATGPT_EXISTING_CHROME_USER_DATA_DIR);
  const { withSharedBrowserLock } = require('./shared_chatgpt_browser_lock.cjs');

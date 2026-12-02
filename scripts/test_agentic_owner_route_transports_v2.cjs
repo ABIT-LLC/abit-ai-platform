@@ -19,6 +19,7 @@ const CLIENT='fixture-client', FAMILY='fixture-family';
 const HASH=w.digest([CLIENT,FAMILY]);
 const SECOND_HASH=w.digest(['other-client','other-family']);
 const CONTROL='fixture-control-secret-00000000000000000001';
+const LEGACY_CONTROL='fixture-legacy-control-secret-00000000000001';
 const EDGE='fixture-target-secret-000000000000000000001';
 const domain={offer:'abit-orch21-owner-route-proof-v2\n',binding:'abit-orch21-owner-route-admission-v2\n'};
 function sign(label,payload){return {[label]:payload,signature_ed25519:crypto.sign(null,Buffer.from(domain[label]+w.canonical(payload)),key.privateKey).toString('hex')};}
@@ -40,15 +41,19 @@ function receipt(body){
 }
 const files=fs.mkdtempSync(path.join(os.tmpdir(),'orch21-route-v2-'));
 fs.chmodSync(files,0o700);
-const controlPath=path.join(files,'control'),edgePath=path.join(files,'target-edge');
-fs.writeFileSync(controlPath,CONTROL,{mode:0o600});fs.writeFileSync(edgePath,EDGE,{mode:0o600});
+const controlPath=path.join(files,'control'),v2ControlPath=path.join(files,'control-v2'),edgePath=path.join(files,'target-edge');
+fs.writeFileSync(controlPath,LEGACY_CONTROL,{mode:0o600});fs.writeFileSync(v2ControlPath,CONTROL,{mode:0o600});fs.writeFileSync(edgePath,EDGE,{mode:0o600});
+const V2_CONTROL_FILE='/srv/abit-dev-linux/abit-ai/config/erp-assignment/owner-route-control-token-v2';
+const originalSecretFile=w.secretFile;
+w.secretFile=filename=>originalSecretFile(filename===V2_CONTROL_FILE?v2ControlPath:filename);
 const relayConfig={owner:OWNER,connectionHash:HASH,targetId:TARGET,coreUrl:'http://127.0.0.1:32123',publicKeyRawHex:rawPublic};
 const edgeConfig={connections:{[HASH]:OWNER},targets:{[TARGET]:{coreUrl:'http://127.0.0.1:32123',secretFile:edgePath,publicKeyRawHex:rawPublic}}};
 const response=(data,headers={})=>new Response(JSON.stringify(data),{status:200,headers:{'content-type':'application/json',...headers}});
 function relayFixture(body=sample(),mutate=null){
   let requests=[];const accepted=receipt(body);
   const fetchImpl=async(url,options)=>{
-    requests.push({url,body:JSON.parse(options.body)});
+    assert.equal(options.headers['X-ABIT-ERP-Control'],CONTROL);
+    requests.push({url,body:JSON.parse(options.body),control:options.headers['X-ABIT-ERP-Control']});
     const routePath=new URL(url).pathname.split('/gateway/')[1];
     let value;
     if(routePath==='v2/proof')value={protocol_version:2,proof:body.governance_scope.preflight_proof,route_offer:body.governance_scope.preflight_offer};

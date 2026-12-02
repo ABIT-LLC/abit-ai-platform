@@ -46,7 +46,26 @@
     ],
     "forward_body": "unmodified",
     "core_auth": "signed-event-hmac-sha256",
-    "redirects_allowed": false
+    "redirects_allowed": false,
+    "receipt_read": {
+      "path": "/api/v1/agentic/events/v2/receipt",
+      "method": "GET",
+      "tls_client_verify": "SUCCESS",
+      "core_upstream": "http://127.0.0.1:8891/api/v1/agentic/events/v2/receipt",
+      "query": [
+        "event_id",
+        "body_sha256",
+        "route_binding_sha256"
+      ],
+      "forward_headers": [
+        "X-ABIT-Timestamp",
+        "X-ABIT-Event-ID",
+        "X-ABIT-Receipt-Read-Signature"
+      ],
+      "core_auth": "agov-erp-event-read-v2-hmac-sha256",
+      "body_forwarded": false,
+      "replay_allowed": false
+    }
   },
   "durable_native_request_replay_gate": "source_reviewed_requires_live_journal_and_reconnect_probe"
 }

@@ -60,6 +60,17 @@ V2_SOURCE_PATHS = {
     "core_worker_unit": "deployment/linux/abit-ai/abit-ai-owner-worker-v2.service",
     "core_operator": "deployment/linux/abit-ai/owner-route-v2-core-operator.py",
     "operator_transport": "deployment/abitdot-only-continuation-20261123/v2_operator_transport.py",
+    "core_worker_runtime": "backend/open_webui/utils/agentic_owner_worker.py",
+    "core_recovery": "backend/open_webui/utils/agentic_recovery.py",
+    "core_dot_execution": "backend/open_webui/utils/erp_dot_execution.py",
+    "relay_module": "deployment/linux/abit-ai/agentic-gateway/relay.cjs",
+    "edge_module": "deployment/linux/abit-ai/agentic-gateway/edge.mjs",
+    "route_verifier": "deployment/linux/abit-ai/agentic-gateway/route_v2.cjs",
+    "route_config": "deployment/linux/abit-ai/agentic-gateway/route_config_v2.cjs",
+    "send_boundary": "deployment/linux/abit-ai/agentic-gateway/send_boundary_v2.cjs",
+    "wire_module": "deployment/linux/abit-ai/agentic-gateway/wire.cjs",
+    "relay_live_patch": "deployment/linux/abit-ai/agentic-gateway/relay-send-boundary-v2-live.patch",
+    "edge_live_patch": "deployment/linux/abit-ai/agentic-gateway/gateway-v2-live.patch",
     "erp_client": "deployment/linux/abit-ai/agentic-gateway/erp_channel_client_v2.py",
     "erp_config_contract": "deployment/linux/abit-ai/agentic-gateway/erp_channel_v2-config.schema.json",
     "erp_unit": "deployment/linux/abit-ai/abit-erp-agentic-channel-v2.service",
@@ -106,8 +117,28 @@ V2_EVENT_HTTP_PROXY_CONTRACT = {
     "forward_headers": ["X-ABIT-Timestamp", "X-ABIT-Event-ID", "X-ABIT-Signature"],
     "forward_body": "unmodified",
     "core_auth": "signed-event-hmac-sha256",
+    "receipt_read": {
+        "path": "/api/v1/agentic/events/v2/receipt",
+        "method": "GET",
+        "tls_client_verify": "SUCCESS",
+        "core_upstream": "http://127.0.0.1:8891/api/v1/agentic/events/v2/receipt",
+        "query": ["event_id", "body_sha256", "route_binding_sha256"],
+        "forward_headers": ["X-ABIT-Timestamp", "X-ABIT-Event-ID",
+                            "X-ABIT-Receipt-Read-Signature"],
+        "core_auth": "agov-erp-event-read-v2-hmac-sha256",
+        "body_forwarded": False,
+        "replay_allowed": False,
+    },
     "redirects_allowed": False,
 }
+V2_RELAY_CONTROL_FILE = "/srv/abit-dev-linux/abit-ai/config/erp-assignment/owner-route-control-token-v2"
+V2_EVENT_CLIENT_CA_SHA256 = "5609796520e77e4ffe29979b6a879528d5e9f98c65565f5655199df7fba0ed77"
+V2_EVENT_CLIENT_CERT_SHA256 = "308258bbe21f9cdb8ecd325d957478757d73feb880b566d515080574c5d65ae1"
+V2_EVENT_CLIENT_KEY_SHA256 = "544ab64a9d3349e3b5421ec792de6ef33af2abc7ec8a4098438f97e1a7bb705b"
+V2_EVENT_CLIENT_CERT_GUEST_PATH = "/root/orch21-erp-v2-client-cert.pem"
+V2_EVENT_CLIENT_KEY_GUEST_PATH = "/root/orch21-erp-v2-client-key.pem"
+V2_EVENT_CLIENT_CERT_CONTAINER_PATH = "/run/secrets/orch21-erp-v2-client-cert.pem"
+V2_EVENT_CLIENT_KEY_CONTAINER_PATH = "/run/secrets/orch21-erp-v2-client-key.pem"
 V2_ERP_IMAGE_ROLES = frozenset(("backend_worker", "scheduler", "frontend"))
 V2_ERP_CONTAINER_ROLES = frozenset((
     "backend", "agentic_governance_worker", "scheduler", "frontend",
@@ -568,7 +599,7 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or architecture["owner_route_protocol"] != 2):
         raise ReleaseBlocked("owner route v2 requires exact protocol 2")
     plan = manifest.get("owner_route_v2")
-    if not _v2_exact(plan, ("core", "guest", "images", "containers", "site", "source_sha256")):
+    if not _v2_exact(plan, ("core", "guest", "relay_edge", "images", "containers", "site", "source_sha256")):
         raise ReleaseBlocked("owner route v2 release plan is missing or incomplete")
     source_hashes = plan["source_sha256"]
     if (not _v2_exact(source_hashes, V2_SOURCE_PATHS)
@@ -591,7 +622,8 @@ def verify_v2_release_plan(manifest: dict) -> dict:
                  "public_trust_path", "listen_host", "listen_port", "http_loopback_only",
                  "dedicated_worker", "trust")
     trust_keys = ("signing_public_sha256", "edge_secret_sha256",
-                  "receipt_read_token_sha256", "primary_public_pin_sha256")
+                  "receipt_read_token_sha256", "primary_public_pin_sha256",
+                  "relay_control_token_sha256")
     if (not _v2_exact(core, core_keys)
             or not _v2_name(core["owner_id"]) or not _v2_name(core["target_id"])
             or not _v2_hash(core["connection_hash"])
@@ -617,6 +649,7 @@ def verify_v2_release_plan(manifest: dict) -> dict:
                                         source_hashes["core_legacy_launcher"])
             or type(core["owner_uid"]) is not int or not 0 <= core["owner_uid"] < 2**31
             or not _remote_absolute_path(core["ledger_path"])
+            or core["control_token_path"] != V2_RELAY_CONTROL_FILE
             or not _remote_absolute_path(core["private_webui_db_path"])
             or not _remote_absolute_path(core["old_primary_webui_db_path"])
             or core["private_webui_db_path"] != str(
@@ -652,8 +685,12 @@ def verify_v2_release_plan(manifest: dict) -> dict:
                   "legacy_service", "legacy_preserved", "endpoint", "module_path",
                   "launcher_path", "stop_path", "unit_path", "config_path",
                   "control_token_path", "post_journal_path",
+                  "service_uid", "service_gid", "journal_state_dir",
                   "post_journal_backup_sha256",
                   "event_tls_client_ca_sha256", "event_tls_client_certificate_sha256",
+                  "event_tls_client_key_sha256", "event_tls_client_cert_guest_path",
+                  "event_tls_client_key_guest_path", "event_tls_client_cert_container_path",
+                  "event_tls_client_key_container_path",
                   "ssh_config_sha256", "ssh_known_hosts_sha256",
                   "proxy_path", "proxy_http_denied",
                   "module_sha256", "launcher_sha256", "stop_sha256", "unit_sha256",
@@ -668,11 +705,20 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or guest["legacy_service"] != manifest["erp_channel_client"]["remote_unit"]
             or guest["service"] == guest["legacy_service"]
             or guest["legacy_preserved"] is not True
+            or type(guest["service_uid"]) is not int or guest["service_uid"] < 1
+            or type(guest["service_gid"]) is not int or guest["service_gid"] < 1
+            or guest["journal_state_dir"] != "/var/lib/abit-erp-agentic-channel-v2"
+            or guest["post_journal_path"] != guest["journal_state_dir"] + "/post.sqlite"
             or guest["endpoint"] != "/api/v1/agentic/erp-channel/v2"
             or guest["proxy_http_denied"] is not True
             or not _v2_hash(guest["post_journal_backup_sha256"])
-            or not _v2_hash(guest["event_tls_client_ca_sha256"])
-            or not _v2_hash(guest["event_tls_client_certificate_sha256"])
+            or guest["event_tls_client_ca_sha256"] != V2_EVENT_CLIENT_CA_SHA256
+            or guest["event_tls_client_certificate_sha256"] != V2_EVENT_CLIENT_CERT_SHA256
+            or guest["event_tls_client_key_sha256"] != V2_EVENT_CLIENT_KEY_SHA256
+            or guest["event_tls_client_cert_guest_path"] != V2_EVENT_CLIENT_CERT_GUEST_PATH
+            or guest["event_tls_client_key_guest_path"] != V2_EVENT_CLIENT_KEY_GUEST_PATH
+            or guest["event_tls_client_cert_container_path"] != V2_EVENT_CLIENT_CERT_CONTAINER_PATH
+            or guest["event_tls_client_key_container_path"] != V2_EVENT_CLIENT_KEY_CONTAINER_PATH
             or not _v2_hash(guest["ssh_config_sha256"])
             or not _v2_hash(guest["ssh_known_hosts_sha256"])
             or guest["rollback_action"] != "remove_new_v2_only"
@@ -707,6 +753,68 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or guest["proxy_sha256"] != source_hashes["proxy"]
             or guest["rollback_plan_sha256"] != source_hashes["erp_rollback_plan"]):
         raise ReleaseBlocked("owner route v2 guest channel, proxy or rollback plan is invalid")
+    relay_edge = plan["relay_edge"]
+    relay_keys = ("protocol_version", "owner_id", "target_id", "connection_hash",
+                  "route_epoch", "core_url", "public_key_raw_hex",
+                  "relay_pin_path", "edge_pin_path", "relay_pin_sha256",
+                  "edge_pin_sha256", "edge_secret_path", "edge_secret_sha256",
+                  "relay_runtime_path", "edge_gateway_path",
+                  "relay_candidate_sha256", "edge_gateway_candidate_sha256",
+                  "relay_preimage_sha256", "edge_gateway_preimage_sha256",
+                  "relay_service", "edge_service", "relay_uid", "edge_uid",
+                  "protocol_env")
+    if (not _v2_exact(relay_edge, relay_keys)
+            or type(relay_edge["protocol_version"]) is not int
+            or relay_edge["protocol_version"] != 2
+            or relay_edge["owner_id"] != core["owner_id"]
+            or relay_edge["target_id"] != core["target_id"]
+            or relay_edge["connection_hash"] != core["connection_hash"]
+            or type(relay_edge["route_epoch"]) is not int
+            or relay_edge["route_epoch"] != core["route_epoch"]
+            or relay_edge["core_url"] != "http://127.0.0.1:8891"
+            or type(relay_edge["public_key_raw_hex"]) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", relay_edge["public_key_raw_hex"]) is None
+            or sha256_bytes(bytes.fromhex(relay_edge["public_key_raw_hex"])) !=
+               core["trust"]["signing_public_sha256"]
+            or relay_edge["relay_pin_path"] !=
+               "/srv/abit-dev-linux/relay-runtime/state/owner-route-v2.json"
+            or relay_edge["edge_pin_path"] !=
+               "/var/lib/abit-ai-agentic-gateway/owner-routes-v2.json"
+            or relay_edge["relay_runtime_path"] !=
+               "/srv/abit-dev-linux/relay-runtime/service/aibit_relay.cjs"
+            or relay_edge["edge_gateway_path"] !=
+               "/opt/abit-dev-linux-mcp/src/gateway.js"
+            or relay_edge["relay_service"] != "aibit-linux-relay-watchdog.service"
+            or relay_edge["edge_service"] != "abit-dev-linux-mcp-auth.service"
+            or type(relay_edge["relay_uid"]) is not int or relay_edge["relay_uid"] != 999
+            or type(relay_edge["edge_uid"]) is not int or relay_edge["edge_uid"] != 997
+            or relay_edge["protocol_env"] != "2"
+            or relay_edge["relay_preimage_sha256"] !=
+               "ea69efdd4d4abfcd384b54415b72fd3666fd0532dd54e76de2bd138ce075fe45"
+            or relay_edge["edge_gateway_preimage_sha256"] !=
+               "db10fe4c7ee217c2d8a94d8f93678b70547cca9c0fa2c2582d2a6e9f8fffb223"
+            or type(relay_edge["edge_secret_path"]) is not str
+            or not relay_edge["edge_secret_path"].startswith(
+                "/var/lib/abit-ai-agentic-gateway/")
+            or not _remote_absolute_path(relay_edge["edge_secret_path"])
+            or relay_edge["edge_secret_sha256"] != core["trust"]["edge_secret_sha256"]
+            or any(not _v2_hash(relay_edge[key]) for key in (
+                "relay_pin_sha256", "edge_pin_sha256",
+                "relay_candidate_sha256", "edge_gateway_candidate_sha256"))):
+        raise ReleaseBlocked("owner route v2 Relay/Edge identity is incomplete")
+    relay_pin = {"owner": core["owner_id"],
+                 "connectionHash": core["connection_hash"],
+                 "targetId": core["target_id"],
+                 "coreUrl": relay_edge["core_url"],
+                 "publicKeyRawHex": relay_edge["public_key_raw_hex"]}
+    edge_pin = {"connections": {core["connection_hash"]: core["owner_id"]},
+                "targets": {core["target_id"]: {
+                    "coreUrl": relay_edge["core_url"],
+                    "secretFile": relay_edge["edge_secret_path"],
+                    "publicKeyRawHex": relay_edge["public_key_raw_hex"]}}}
+    if (relay_edge["relay_pin_sha256"] != sha256_bytes(canonical_json(relay_pin))
+            or relay_edge["edge_pin_sha256"] != sha256_bytes(canonical_json(edge_pin))):
+        raise ReleaseBlocked("owner route v2 Relay/Edge pin files differ from exact owner route")
     if guest["control_token_sha256"] in (
             core["event_secret_sha256"], *core["trust"].values()):
         raise ReleaseBlocked("owner route v2 guest control secret reuses another trust role")
@@ -902,6 +1010,26 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
         if sha256_file(candidate) != plan["source_sha256"][label]:
             raise ReleaseBlocked("owner route v2 staged source hash changed: " + label)
     _v2_relay_scope_preflight(_safe_release_path(repo, V2_SOURCE_PATHS["core_relay_scope"]))
+    relay_source = _read_regular(
+        _safe_release_path(repo, V2_SOURCE_PATHS["relay_module"]),
+        1024 * 1024).decode("utf-8")
+    route_config_source = _read_regular(
+        _safe_release_path(repo, V2_SOURCE_PATHS["route_config"]),
+        1024 * 1024).decode("utf-8")
+    edge_source = _read_regular(
+        _safe_release_path(repo, V2_SOURCE_PATHS["edge_module"]),
+        1024 * 1024).decode("utf-8")
+    if ("const V2_CONTROL_FILE = '" + V2_RELAY_CONTROL_FILE + "';" not in relay_source
+            or "w.secretFile(config?V2_CONTROL_FILE:tokenFile)" not in relay_source
+            or "async observe(body)" not in relay_source
+            or "request('v2/receipt',verified.value)" not in relay_source
+            or "const RELAY_PIN='/srv/abit-dev-linux/relay-runtime/state/owner-route-v2.json';"
+               not in route_config_source
+            or "const EDGE_PIN='/var/lib/abit-ai-agentic-gateway/owner-routes-v2.json';"
+               not in route_config_source
+            or "st.uid!==process.getuid()" not in route_config_source
+            or "routes?'v2/call':'call'" not in edge_source):
+        raise ReleaseBlocked("owner route v2 Relay/Edge source lacks fixed owner route or token")
     # Both separate Core units and launchers must select protocol 2 before
     # importing route-only code. The serving v1 unit is deliberately excluded.
     for label in ("core_unit", "core_worker_unit"):
@@ -918,6 +1046,14 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
                                  1024 * 1024).decode("utf-8")
         if launcher.splitlines().count(("        " if label == "core_launcher" else "    ") + line) != 1:
             raise ReleaseBlocked("owner route v2 launcher lacks its source-fixed protocol: " + label)
+    guest_unit = _read_regular(_safe_release_path(repo, V2_SOURCE_PATHS["erp_unit"]),
+                               1024 * 1024).decode("utf-8")
+    for line in ("User=erp-channel-v2", "Group=erp-channel-v2",
+                 "ProtectSystem=strict", "StateDirectory=abit-erp-agentic-channel-v2",
+                 "StateDirectoryMode=0700",
+                 "ReadWritePaths=/var/lib/abit-erp-agentic-channel-v2"):
+        if guest_unit.splitlines().count(line) != 1:
+            raise ReleaseBlocked("guest v2 journal unit lacks private writable state: " + line)
     core = plan["core"]
     trust = core["trust"]
     expected = {
@@ -1010,6 +1146,8 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
                           1024 * 1024).decode("utf-8")
     event_route = proxy.split("location = /api/v1/agentic/events/v2 {")
     event_body = event_route[1].split("\n}", 1)[0] if len(event_route) == 2 else ""
+    receipt_route = proxy.split("location = /api/v1/agentic/events/v2/receipt {")
+    receipt_body = receipt_route[1].split("\n}", 1)[0] if len(receipt_route) == 2 else ""
     channel_route = proxy.split("location = /api/v1/agentic/erp-channel/v2 {")
     channel_body = channel_route[1].split("\n}", 1)[0] if len(channel_route) == 2 else ""
     event_required = (
@@ -1024,6 +1162,20 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
         'proxy_set_header X-ABIT-Signature $http_x_abit_signature;',
         'proxy_pass http://127.0.0.1:8891/api/v1/agentic/events/v2;',
     )
+    receipt_required = (
+        'if ($request_method != "GET") { return 405; }',
+        'if ($ssl_client_verify != "SUCCESS") { return 403; }',
+        'client_max_body_size 1;',
+        'proxy_pass_request_headers off;',
+        'proxy_http_version 1.1;',
+        'proxy_pass_request_body off;',
+        'proxy_set_header Host 127.0.0.1:8891;',
+        'proxy_set_header Content-Length "";',
+        'proxy_set_header X-ABIT-Timestamp $http_x_abit_timestamp;',
+        'proxy_set_header X-ABIT-Event-ID $http_x_abit_event_id;',
+        'proxy_set_header X-ABIT-Receipt-Read-Signature $http_x_abit_receipt_read_signature;',
+        'proxy_pass http://127.0.0.1:8891/api/v1/agentic/events/v2/receipt$is_args$args;',
+    )
     channel_required = (
         'if ($request_method != "GET") { return 405; }',
         'if ($http_upgrade != "websocket") { return 403; }',
@@ -1035,11 +1187,13 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
     )
     common = ('proxy_request_buffering off;', 'proxy_buffering off;',
               'proxy_cache off;', 'proxy_redirect off;', 'proxy_next_upstream off;')
-    if (len(event_route) != 2 or len(channel_route) != 2
-            or "\n}" not in event_route[1] or "\n}" not in channel_route[1]
+    if (len(event_route) != 2 or len(receipt_route) != 2 or len(channel_route) != 2
+            or "\n}" not in event_route[1] or "\n}" not in receipt_route[1]
+            or "\n}" not in channel_route[1]
             or any(event_body.count(item) != 1 for item in (*event_required, *common))
+            or any(receipt_body.count(item) != 1 for item in (*receipt_required, *common))
             or any(channel_body.count(item) != 1 for item in (*channel_required, *common))
-            or proxy.count("proxy_pass http://127.0.0.1:8891/") != 2
+            or proxy.count("proxy_pass http://127.0.0.1:8891/") != 3
             or "return 503;" in proxy
             or "proxy_intercept_errors on;" in proxy
             or "location ^~ /api/v1/agentic/events/v2/ {\n    return 404;\n}" not in proxy
@@ -1061,8 +1215,18 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
                          if isinstance(node, ast.Constant) and type(node.value) is str}
     except (OSError, SyntaxError, ValueError) as error:
         raise ReleaseBlocked("owner route v2 Core event source is unavailable") from error
-    if "/events/v2" not in core_literals:
-        raise ReleaseBlocked("owner route v2 Core source lacks its fixed event path")
+    if ("/events/v2" not in core_literals
+            or "/events/v2/receipt" not in core_literals):
+        raise ReleaseBlocked("owner route v2 Core source lacks its fixed event/receipt paths")
+    gateway = _safe_release_path(repo, V2_SOURCE_PATHS["core_gateway"])
+    try:
+        gateway_literals = {node.value for node in ast.walk(
+            ast.parse(_read_regular(gateway, 1024 * 1024)))
+                            if isinstance(node, ast.Constant) and type(node.value) is str}
+    except (OSError, SyntaxError, ValueError) as error:
+        raise ReleaseBlocked("owner route v2 Core gateway receipt source is unavailable") from error
+    if "/events/v2/receipt" not in gateway_literals:
+        raise ReleaseBlocked("owner route v2 Core gateway lacks read-only receipt path")
     legacy_client = _safe_release_path(repo, CHANNEL_CLIENT_SOURCE)
     if channel_rpc_digests(client) != channel_rpc_digests(legacy_client):
         raise ReleaseBlocked("owner route v2 guest native RPC allowlists differ from serving v1")
@@ -1108,12 +1272,79 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
         raise ReleaseBlocked("owner route v2 operator sequence or unknown-outcome hold differs")
 
 
+def _v2_relay_edge_installed_files(plan: dict) -> dict:
+    hashes = plan["source_sha256"]
+    route = plan["relay_edge"]
+    relay_base = "/srv/abit-dev-linux/relay-runtime/service/agentic-gateway/"
+    edge_base = "/opt/abit-dev-linux-mcp/src/agentic-gateway/"
+    return {
+        route["relay_runtime_path"]: route["relay_candidate_sha256"],
+        route["edge_gateway_path"]: route["edge_gateway_candidate_sha256"],
+        relay_base + "relay.cjs": hashes["relay_module"],
+        relay_base + "route_v2.cjs": hashes["route_verifier"],
+        relay_base + "route_config_v2.cjs": hashes["route_config"],
+        relay_base + "send_boundary_v2.cjs": hashes["send_boundary"],
+        relay_base + "wire.cjs": hashes["wire_module"],
+        edge_base + "edge.mjs": hashes["edge_module"],
+        edge_base + "route_v2.cjs": hashes["route_verifier"],
+        edge_base + "route_config_v2.cjs": hashes["route_config"],
+        edge_base + "wire.cjs": hashes["wire_module"],
+    }
+
+
 def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
     """Bind independent pre-release receipts to the full v2 topology."""
     plan = verify_v2_release_plan(manifest)
     core = receipts.get("operator_recovery", {}).get("owner_route_v2_readback")
     guest = receipts.get("erp_channel_client", {}).get("owner_route_v2_readback")
     erp = receipts.get("erp_dependencies", {}).get("owner_route_v2_readback")
+    relay = receipts.get("operator_recovery", {}).get("relay_edge_v2_readback")
+    relay_plan = plan["relay_edge"]
+    if (not _v2_exact(relay, (*relay_plan, "relay_running", "edge_running",
+                              "relay_process_uid", "edge_process_uid",
+                              "relay_mainpid", "edge_mainpid",
+                              "relay_env_protocol", "edge_env_protocol",
+                              "relay_pin_uid", "edge_pin_uid",
+                              "relay_pin_mode", "edge_pin_mode",
+                              "edge_secret_uid", "edge_secret_mode",
+                              "relay_control_token_uid", "relay_control_token_mode",
+                              "relay_control_token_readback_sha256",
+                              "edge_secret_readback_sha256",
+                              "installed_files", "relay_original_preserved",
+                              "edge_original_preserved",
+                              "owner_account_binding_verified",
+                              "v2_original_receipt_observe_probe_sha256"))
+            or any(type(relay[key]) is not type(value) or relay[key] != value
+                   for key, value in relay_plan.items())
+            or relay["relay_running"] is not True
+            or relay["edge_running"] is not True
+            or relay["relay_original_preserved"] is not True
+            or relay["edge_original_preserved"] is not True
+            or relay["owner_account_binding_verified"] is not True
+            or any(type(relay[key]) is not int or relay[key] < 2
+                   for key in ("relay_mainpid", "edge_mainpid"))
+            or any(type(relay[key]) is not int for key in (
+                "relay_process_uid", "edge_process_uid", "relay_pin_uid",
+                "edge_pin_uid", "edge_secret_uid", "relay_control_token_uid",
+                "relay_pin_mode", "edge_pin_mode", "edge_secret_mode",
+                "relay_control_token_mode"))
+            or any(relay[key] != relay_plan["relay_uid"] for key in (
+                "relay_process_uid", "relay_pin_uid", "relay_control_token_uid"))
+            or any(relay[key] != relay_plan["edge_uid"] for key in (
+                "edge_process_uid", "edge_pin_uid", "edge_secret_uid"))
+            or any(relay[key] != 0o600 for key in (
+                "relay_pin_mode", "edge_pin_mode", "edge_secret_mode",
+                "relay_control_token_mode"))
+            or relay["relay_env_protocol"] != "2"
+            or relay["edge_env_protocol"] != "2"
+            or relay["relay_control_token_readback_sha256"] !=
+               plan["core"]["trust"]["relay_control_token_sha256"]
+            or relay["edge_secret_readback_sha256"] !=
+               plan["core"]["trust"]["edge_secret_sha256"]
+            or not _v2_equal(relay["installed_files"],
+                             _v2_relay_edge_installed_files(plan))
+            or not _v2_hash(relay["v2_original_receipt_observe_probe_sha256"])):
+        raise ReleaseBlocked("owner route v2 Relay/Edge installed owner reply path is unproven")
     if (not _v2_exact(core, (*plan["core"], "source_sha256",
                              "lease_preservation_verified", "old_primary_running",
                              "route_held_verified", "held_route_row",
@@ -1127,6 +1358,7 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                              "operator_helper_installed_sha256",
                              "provider_connection_verified",
                              "erp_v2_control_token_readback_sha256",
+                             "relay_control_token_readback_sha256",
                              "old_project_invisible_verified", "new_ledger_private_verified",
                              "event_route_verified", "event_secret_readback_sha256",
                              "old_primary_pid", "old_primary_start_ticks",
@@ -1163,6 +1395,8 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
             or not _v2_route_row(core["held_route_row"], plan["core"], "held",
                                   plan["core"]["held_route_epoch"])
             or core["erp_v2_control_token_readback_sha256"] != plan["guest"]["control_token_sha256"]
+            or core["relay_control_token_readback_sha256"] !=
+               plan["core"]["trust"]["relay_control_token_sha256"]
             or core["old_project_invisible_verified"] is not True
             or core["new_ledger_private_verified"] is not True
             or core["event_route_verified"] is not True
@@ -1212,11 +1446,31 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                               "event_http_hmac_rejection_verified",
                               "event_http_exact_post_verified",
                               "event_http_proxy_readback_sha256",
+                              "event_receipt_get_mtls_verified",
+                              "event_receipt_get_hmac_rejection_verified",
+                              "event_receipt_get_exact_found_verified",
+                              "event_receipt_get_missing_404_verified",
+                              "event_receipt_get_conflict_409_verified",
+                              "event_receipt_get_no_post_replay_verified",
+                              "event_receipt_get_probe_sha256",
                               "event_tls_client_ca_readback_sha256",
                               "event_tls_client_certificate_readback_sha256",
+                              "event_tls_client_key_readback_sha256",
+                              "event_tls_client_cert_file_uid",
+                              "event_tls_client_key_file_uid",
+                              "event_tls_client_cert_file_mode",
+                              "event_tls_client_key_file_mode",
+                              "event_tls_client_bind_readonly_verified",
+                              "event_tls_client_cert_key_match_verified",
+                              "event_tls_client_chain_verified",
+                              "event_tls_cert_key_probe_sha256",
                               "ssh_config_readback_sha256",
                               "ssh_known_hosts_readback_sha256",
                               "post_journal_private_verified",
+                              "service_user_exists_verified",
+                              "journal_state_dir_owner_uid",
+                              "journal_state_dir_owner_gid",
+                              "journal_state_dir_mode",
                               "post_journal_schema_sha256",
                               "post_journal_backup_readback_sha256",
                               "post_journal_prepared_count",
@@ -1240,7 +1494,30 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
             or guest["event_http_mtls_verified"] is not True
             or guest["event_http_hmac_rejection_verified"] is not True
             or guest["event_http_exact_post_verified"] is not True
+            or any(guest[key] is not True for key in (
+                "event_receipt_get_mtls_verified",
+                "event_receipt_get_hmac_rejection_verified",
+                "event_receipt_get_exact_found_verified",
+                "event_receipt_get_missing_404_verified",
+                "event_receipt_get_conflict_409_verified",
+                "event_receipt_get_no_post_replay_verified",
+                "event_tls_client_bind_readonly_verified",
+                "event_tls_client_cert_key_match_verified",
+                "event_tls_client_chain_verified"))
+            or not _v2_hash(guest["event_receipt_get_probe_sha256"])
+            or not _v2_hash(guest["event_tls_cert_key_probe_sha256"])
+            or any(type(guest[key]) is not int or guest[key] != 1000
+                   for key in ("event_tls_client_cert_file_uid", "event_tls_client_key_file_uid"))
+            or any(type(guest[key]) is not int or guest[key] != 0o600
+                   for key in ("event_tls_client_cert_file_mode", "event_tls_client_key_file_mode"))
             or guest["post_journal_private_verified"] is not True
+            or guest["service_user_exists_verified"] is not True
+            or type(guest["journal_state_dir_owner_uid"]) is not int
+            or type(guest["journal_state_dir_owner_gid"]) is not int
+            or guest["journal_state_dir_owner_uid"] != plan["guest"]["service_uid"]
+            or guest["journal_state_dir_owner_gid"] != plan["guest"]["service_gid"]
+            or type(guest["journal_state_dir_mode"]) is not int
+            or guest["journal_state_dir_mode"] != 0o700
             or not _v2_hash(guest["post_journal_schema_sha256"])
             or guest["post_journal_backup_readback_sha256"] !=
                plan["guest"]["post_journal_backup_sha256"]
@@ -1254,6 +1531,8 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                plan["guest"]["event_tls_client_ca_sha256"]
             or guest["event_tls_client_certificate_readback_sha256"] !=
                plan["guest"]["event_tls_client_certificate_sha256"]
+            or guest["event_tls_client_key_readback_sha256"] !=
+               plan["guest"]["event_tls_client_key_sha256"]
             or guest["ssh_config_readback_sha256"] !=
                plan["guest"]["ssh_config_sha256"]
             or guest["ssh_known_hosts_readback_sha256"] !=
@@ -1365,8 +1644,12 @@ def verify_v2_canary(receipt: dict, manifest: dict, required: dict) -> None:
         raise ReleaseBlocked("owner route v2 canary lacks its earlier ERP event route install receipt") from None
     if not _v2_hash(event_install_sha256):
         raise ReleaseBlocked("owner route v2 canary has no bounded ERP route install digest")
+    account_id = required.get("dot_scope", {}).get("account_id")
+    if not _v2_hash(account_id):
+        raise ReleaseBlocked("owner route v2 canary lacks authenticated original account binding")
     expected = {"owner_id": core["owner_id"], "target_id": core["target_id"],
                 "project_id": core["event_project_id"],
+                "reply_account_id": account_id,
                 "event_route_install_readback_sha256": event_install_sha256,
                 "route_epoch": core["route_epoch"],
                 "job_id": required["dot_scope"]["job_id"],
@@ -1381,6 +1664,7 @@ def verify_v2_canary(receipt: dict, manifest: dict, required: dict) -> None:
             or any(not _v2_hash(receipt.get(key)) for key in (
                 "session_binding_sha256", "packet_sha256", "handoff_sha256",
                 "result_sha256", "original_receipt_sha256",
+                "model_reply_sha256", "relay_observation_sha256",
                 "project_route_pin_sha256", "outbox_route_sha256",
                 "outbox_sha256"))
             or type(receipt.get("event_id")) is not str
@@ -1392,6 +1676,16 @@ def verify_v2_canary(receipt: dict, manifest: dict, required: dict) -> None:
             or receipt.get("signed_receipt_verified") is not True
             or receipt.get("original_receipt_verified") is not True
             or receipt.get("readback_verified") is not True
+            or not _v2_name(receipt.get("reply_root_id"))
+            or not _v2_name(receipt.get("reply_message_id"))
+            or receipt.get("owner_account_authenticated_verified") is not True
+            or receipt.get("relay_v2_original_observation_verified") is not True
+            or receipt.get("edge_v2_original_call_verified") is not True
+            or receipt.get("same_original_reply_root_verified") is not True
+            or type(receipt.get("model_reply_count")) is not int
+            or receipt["model_reply_count"] != 1
+            or type(receipt.get("additional_send_count")) is not int
+            or receipt["additional_send_count"] != 0
             or type(receipt.get("result_count")) is not int or receipt["result_count"] != 1
             or type(receipt.get("duplicate_count")) is not int or receipt["duplicate_count"] != 0):
         raise ReleaseBlocked("owner route v2 canary lacks exact original digest/owner binding or one result")

@@ -17,6 +17,9 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadOnlyPaths=/srv/erp/channel-v2-separate
+StateDirectory=abit-erp-agentic-channel-v2
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/abit-erp-agentic-channel-v2
 UMask=0077
 
 [Install]

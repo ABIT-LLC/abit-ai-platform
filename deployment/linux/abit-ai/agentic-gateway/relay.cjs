@@ -4,6 +4,7 @@ const w = require('./wire.cjs');
 const route = require('./route_v2.cjs');
 const DEFAULT_CORE = 'http://127.0.0.1:8888';
 const CONTROL_FILE = '/srv/abit-dev-linux/abit-ai/config/erp-assignment/control-token';
+const V2_CONTROL_FILE = '/srv/abit-dev-linux/abit-ai/config/erp-assignment/owner-route-control-token-v2';
 const SCOPE_KEYS = ['owner','account_id','dot_id','project_id','task_id','role','agent_id','erp_user','repository','environment','tool_scopes','work_packet_digest','invocation_id','run_id','job_id'];
 const PROOF_KEYS = ['protocol_version','scope','scope_digest','enforced','read_only','default_deny','enforcement_mode','enforcement_boundary','excluded_surfaces','gateway_session_id','enforced_tool_scopes','external_write_allowlist','proof_id','issued_at','expires_at'];
 function scope(value) {
@@ -87,7 +88,7 @@ function createGatewayAdapter({ coreUrl = DEFAULT_CORE, tokenFile = CONTROL_FILE
   const config=routeV2===null?null:route.relayRoute(routeV2);
   const base = w.localBase(config?config.coreUrl:coreUrl);
   const request = (path, body) => w.post(base, path, body,
-    { 'X-ABIT-ERP-Control':w.secretFile(tokenFile) }, { fetchImpl,timeoutMs:30000 });
+    { 'X-ABIT-ERP-Control':w.secretFile(config?V2_CONTROL_FILE:tokenFile) }, { fetchImpl,timeoutMs:30000 });
   return {
     prepare(body) {
       if(config){

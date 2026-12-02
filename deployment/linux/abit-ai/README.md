@@ -121,10 +121,11 @@ The Core `run-owner-route-v2.py` launcher selects only
 `open_webui.owner_route_only` on loopback 127.0.0.1:8891. Its backend source
 pins for the authoritative ledger, WebUI database, UID, control/config files,
 signing key, edge key, receipt token, target and public trust remain unset.
-The separate worker launcher exits without claiming work. Core now has a
-held private-claim boundary, but no reviewed event loop, native action, or
-production worker activation exists. No unit depends
-on, stops, or restarts the old primary.
+The separate worker source has a reviewed private event loop and claim fence.
+With a held owner route, each worker tick returns with zero external effects;
+only a signed enabled E+1 route permits work. Runtime identity, ledger, trust
+and old-primary pins are still unset, so the current source cannot start in
+production. No unit depends on, stops, or restarts the old primary.
 
 The guest `erp_channel_client_v2.py` is a separate native HTTP allowlist
 client. It uses only the fixed
@@ -138,20 +139,26 @@ belongs in Git. The native POST client also requires a distinct source-pinned,
 pre-existing 0600 `guest_post_v2` SQLite journal under a guest-owned 0700
 directory. Its empty baseline is signed and backed up before route enable;
 rollback preserves the latest confirmed and uncertain rows, never restores
-an older snapshot over them, and never retries an uncertain native POST. The v2 unit proposes a separate service identity and path,
-which require an actual guest-host readback before approval. The direct stop
+an older snapshot over them, and never retries an uncertain native POST. The v2
+unit pins a separate `erp-channel-v2` identity and a 0700 systemd state
+directory for its pre-existing 0600 SQLite journal. The guest account does not
+yet exist; exact UID/GID and directory readback must precede startup. The direct stop
 script has no stop authority; only the signed operator route may stop v2.
 
-`owner-route-v2-proxy-active.conf` is the source-reviewed exact event POST
-and WSS route candidate, with only the fixed `127.0.0.1:8891` upstream,
-no proxy retry, redirect or cache, and a strict 200000-byte event limit. The
-event location requires a verified client TLS certificate; the installed TLS
-vhost must supply the separately pinned client CA. Core checks the unmodified
-body and `X-ABIT-Timestamp`, `X-ABIT-Event-ID`, `X-ABIT-Signature` HMAC.
-The old `owner-route-v2-proxy.conf` remains a held 503 template and is not
-an activation route. The release manifest must pin the active source and
-client CA/certificate hashes, and signed live probes must prove mTLS,
-invalid-HMAC rejection and the exact POST/WSS routing before the first event.
+`owner-route-v2-proxy-active.conf` is the source-reviewed exact event POST,
+read-only receipt GET, and WSS route candidate, with only the fixed
+`127.0.0.1:8891` upstream, no proxy retry, redirect or cache, and a strict
+200000-byte event POST limit. Both event locations require a verified client
+TLS certificate; the installed TLS vhost must supply the separately pinned
+client CA. Core checks the unmodified POST body and
+`X-ABIT-Timestamp`, `X-ABIT-Event-ID`, `X-ABIT-Signature` HMAC. The receipt
+GET forwards only the original event ID, body digest, route-binding digest and
+fresh `X-ABIT-Receipt-Read-Signature` HMAC. It cannot create or replay an
+event. The old `owner-route-v2-proxy.conf` remains a held 503 template and is
+not an activation route. The release manifest pins the active source, client
+CA/certificate/key hashes and fixed read-only certificate binds. Signed live
+probes must prove mTLS, invalid-HMAC rejection, exact POST/GET/WSS routing,
+GET 404/409 and no uncertain POST replay before the first event.
 `owner-route-v2-erp-rollback.json` names only the new v2 services and the
 three ERP application image roles. It preserves the four data/ancillary
 containers, old Core and old ERP channel, and requires original-outcome
@@ -177,8 +184,9 @@ was installed. The new Core ledger/roster must be private and the Project
 must be absent from the old primary roster, inbox and invocation tables.
 The held Core route epoch must be exactly one less than the final
 enabled epoch pinned in ERP site config and guest client. Core's private
-worker schema and worker-enable literals must both be reviewed true before
-activation; their current source-held false values block production. The
+worker schema and worker-enable literals are reviewed true behind missing
+runtime identity/trust pins. Signed readback must prove worker dormancy while
+the route is held and enabled-only effects after the original CAS. The
 v2 `webui.db` must sit beside the private ledger, be owned by the route UID
 at 0600, contain the required owner user, and have a distinct inode from the
 old primary WebUI DB. Its signed source/path/inode readback, byte backup and

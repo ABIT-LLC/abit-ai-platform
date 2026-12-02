@@ -27,6 +27,8 @@ CHANNEL_BYTES = CHANNEL_SOURCE.read_bytes()
 CHANNEL_RPC_DIGESTS = release.channel_rpc_digests(CHANNEL_SOURCE)
 V2_WSS = 'wss://abit.ai/api/v1/agentic/erp-channel/v2'
 V2_PATH = '/api/v1/agentic/erp-channel/v2'
+V2_RAW_PUBLIC_HEX = '01' * 32
+V2_SIGNING_PUBLIC_SHA256 = hashlib.sha256(bytes.fromhex(V2_RAW_PUBLIC_HEX)).hexdigest()
 
 
 def channel_receipt(value):
@@ -162,7 +164,7 @@ def v2_source_bytes(label):
                 "APPROVED_CONTROL_TOKEN_PATH": "/srv/erp/channel-v2-separate/control-token"}
                if label != "erp_stop" else {}),
             **({"APPROVED_POST_JOURNAL_PATH":
-                "/srv/erp/channel-v2-separate/post.sqlite"}
+                "/var/lib/abit-erp-agentic-channel-v2/post.sqlite"}
                if label == "erp_client" else {}),
             **({"APPROVED_CLIENT_PATH":
                 "/srv/erp/channel-v2-separate/erp_channel_client_v2.py"}
@@ -184,7 +186,7 @@ def v2_source_bytes(label):
             "APPROVED_OWNER_ID": "owner-fixture",
             "APPROVED_TARGET_ID": "target-fixture",
             "APPROVED_CONNECTION_HASH": hashlib.sha256(b"connection").hexdigest(),
-            "APPROVED_KEY_SHA256": hashlib.sha256(b"signing_public_sha256").hexdigest(),
+            "APPROVED_KEY_SHA256": V2_SIGNING_PUBLIC_SHA256,
             "APPROVED_HELD_EPOCH": 1,
             "APPROVED_FINAL_EPOCH": 2,
             "APPROVED_RELEASE_ID": "ABIT-ORCH-21-fixture-12345678",
@@ -201,24 +203,26 @@ def v2_source_bytes(label):
         return (f"""from pathlib import Path
 APPROVED_LEDGER_PATH = Path('/srv/abit/data/agentic-governance.sqlite')
 APPROVED_WEBUI_DATABASE_URL = 'sqlite:////srv/abit/data/webui.db'
-APPROVED_CONTROL_TOKEN_FILE = Path('/srv/abit/config/control-token-v2')
+APPROVED_CONTROL_TOKEN_FILE = Path('{release.V2_RELAY_CONTROL_FILE}')
 APPROVED_ERP_CONFIG_FILE = Path('/srv/abit/config/erp-v2.json')
 APPROVED_OWNER_UID = 1000
 APPROVED_OLD_PRIMARY_IDENTITY = {v2_primary_identity()!r}
 PRIVATE_WORKER_SCHEMA_ENABLED = True
 OWNER_WORKER_ENABLED = True
 EVENT_PATH = '/events/v2'
+EVENT_RECEIPT_PATH = '/events/v2/receipt'
 """).encode()
     if label == "core_gateway":
         return (f"""from pathlib import Path
 V2_TARGET_ID = 'target-fixture'
+V2_EVENT_RECEIPT_PATH = '/events/v2/receipt'
 V2_EVENT_PROJECT_ID = 'PROJ-fixture'
 V2_EVENT_OWNER_ID = 'owner-fixture'
 V2_EVENT_SECRET_FILE = Path('/srv/abit/config/erp-event-v2-key')
 V2_EVENT_SECRET_SHA256 = '{sha("event_secret_sha256")}'
 V2_EVENT_OLD_LEDGER_PATH = Path('/srv/abit/old-data/agentic-governance.sqlite')
 V2_SIGNING_KEY_FILE = Path('/srv/abit/config/owner-signing-key')
-V2_SIGNING_KEY_SHA256 = '{sha("signing_public_sha256")}'
+V2_SIGNING_KEY_SHA256 = '{V2_SIGNING_PUBLIC_SHA256}'
 V2_EDGE_KEY_FILE = Path('/srv/abit/config/edge-secret')
 V2_EDGE_KEY_SHA256 = '{sha("edge_secret_sha256")}'
 V2_TRUST_OWNER_UID = 1000
@@ -301,7 +305,7 @@ def v2_manifest():
                 b"private webui backup").hexdigest(),
             "private_webui_db_restore_probe_sha256": hashlib.sha256(
                 b"private webui restore probe").hexdigest(),
-            "control_token_path": "/srv/abit/config/control-token-v2",
+            "control_token_path": release.V2_RELAY_CONTROL_FILE,
             "erp_v2_control_token_path": "/srv/abit/config/channel-control-v2",
             "event_project_id": "PROJ-fixture",
             "event_route_path": "/api/v1/agentic/events/v2",
@@ -318,7 +322,8 @@ def v2_manifest():
             "http_loopback_only": True, "dedicated_worker": True,
             "trust": {name: hashlib.sha256(name.encode()).hexdigest() for name in (
                 "signing_public_sha256", "edge_secret_sha256",
-                "receipt_read_token_sha256", "primary_public_pin_sha256")},
+                "receipt_read_token_sha256", "primary_public_pin_sha256",
+                "relay_control_token_sha256")},
         },
         "guest": {
             "host_id": "erp-host-fixture", "site_id": "erp-fixture",
@@ -333,11 +338,18 @@ def v2_manifest():
             "unit_path": "/etc/systemd/system/abit-erp-agentic-channel-v2.service",
             "config_path": "/srv/erp/channel-v2-separate/config.json",
             "control_token_path": "/srv/erp/channel-v2-separate/control-token",
-            "post_journal_path": "/srv/erp/channel-v2-separate/post.sqlite",
+            "post_journal_path": "/var/lib/abit-erp-agentic-channel-v2/post.sqlite",
+            "service_uid": 1001, "service_gid": 1001,
+            "journal_state_dir": "/var/lib/abit-erp-agentic-channel-v2",
             "post_journal_backup_sha256": hashlib.sha256(
                 b"backup guest_post_journal").hexdigest(),
-            "event_tls_client_ca_sha256": hashlib.sha256(b"erp-client-ca").hexdigest(),
-            "event_tls_client_certificate_sha256": hashlib.sha256(b"erp-event-client-cert").hexdigest(),
+            "event_tls_client_ca_sha256": release.V2_EVENT_CLIENT_CA_SHA256,
+            "event_tls_client_certificate_sha256": release.V2_EVENT_CLIENT_CERT_SHA256,
+            "event_tls_client_key_sha256": release.V2_EVENT_CLIENT_KEY_SHA256,
+            "event_tls_client_cert_guest_path": release.V2_EVENT_CLIENT_CERT_GUEST_PATH,
+            "event_tls_client_key_guest_path": release.V2_EVENT_CLIENT_KEY_GUEST_PATH,
+            "event_tls_client_cert_container_path": release.V2_EVENT_CLIENT_CERT_CONTAINER_PATH,
+            "event_tls_client_key_container_path": release.V2_EVENT_CLIENT_KEY_CONTAINER_PATH,
             "ssh_config_sha256": "fc10802b61a46aca46083b870af43d84f98678dc3bfc4ee1e15bdca5a44e5cb9",
             "ssh_known_hosts_sha256": "0941f9e7cb2bf4cb4a93fef2a9acd23f23bede29dab21842cfb4d359b141d38b",
             "proxy_path": "/etc/nginx/sites-enabled/owner-route-v2.conf",
@@ -362,6 +374,43 @@ def v2_manifest():
             "before_snapshot_sha256": hashlib.sha256(b"site-before").hexdigest(),
             "restore_probe_sha256": hashlib.sha256(b"restore-probe").hexdigest(),
         },
+    }
+    core = value["owner_route_v2"]["core"]
+    core["trust"]["signing_public_sha256"] = V2_SIGNING_PUBLIC_SHA256
+    relay_pin = {"owner": core["owner_id"],
+                 "connectionHash": core["connection_hash"],
+                 "targetId": core["target_id"],
+                 "coreUrl": "http://127.0.0.1:8891",
+                 "publicKeyRawHex": V2_RAW_PUBLIC_HEX}
+    edge_secret_path = "/var/lib/abit-ai-agentic-gateway/owner-route-edge-v2"
+    edge_pin = {"connections": {core["connection_hash"]: core["owner_id"]},
+                "targets": {core["target_id"]: {
+                    "coreUrl": "http://127.0.0.1:8891",
+                    "secretFile": edge_secret_path,
+                    "publicKeyRawHex": V2_RAW_PUBLIC_HEX}}}
+    value["owner_route_v2"]["relay_edge"] = {
+        "protocol_version": 2,
+        "owner_id": core["owner_id"], "target_id": core["target_id"],
+        "connection_hash": core["connection_hash"],
+        "route_epoch": core["route_epoch"],
+        "core_url": "http://127.0.0.1:8891",
+        "public_key_raw_hex": V2_RAW_PUBLIC_HEX,
+        "relay_pin_path": "/srv/abit-dev-linux/relay-runtime/state/owner-route-v2.json",
+        "edge_pin_path": "/var/lib/abit-ai-agentic-gateway/owner-routes-v2.json",
+        "relay_pin_sha256": hashlib.sha256(release.canonical_json(relay_pin)).hexdigest(),
+        "edge_pin_sha256": hashlib.sha256(release.canonical_json(edge_pin)).hexdigest(),
+        "edge_secret_path": edge_secret_path,
+        "edge_secret_sha256": core["trust"]["edge_secret_sha256"],
+        "relay_runtime_path": "/srv/abit-dev-linux/relay-runtime/service/aibit_relay.cjs",
+        "edge_gateway_path": "/opt/abit-dev-linux-mcp/src/gateway.js",
+        "relay_candidate_sha256": hashlib.sha256(b"relay-candidate").hexdigest(),
+        "edge_gateway_candidate_sha256": hashlib.sha256(b"edge-candidate").hexdigest(),
+        "relay_preimage_sha256": "ea69efdd4d4abfcd384b54415b72fd3666fd0532dd54e76de2bd138ce075fe45",
+        "edge_gateway_preimage_sha256": "db10fe4c7ee217c2d8a94d8f93678b70547cca9c0fa2c2582d2a6e9f8fffb223",
+        "relay_service": "aibit-linux-relay-watchdog.service",
+        "edge_service": "abit-dev-linux-mcp-auth.service",
+        "relay_uid": 999, "edge_uid": 997,
+        "protocol_env": "2",
     }
     return value
 
@@ -439,6 +488,7 @@ class ReleaseControllerTests(unittest.TestCase):
     def v2_receipts(self, value):
         plan = value["owner_route_v2"]
         core, guest = plan["core"], plan["guest"]
+        relay_plan = plan["relay_edge"]
         artifacts = {}
         for name in ("erp_db", "sites", "private_files", "image_rollback",
                      "service_config", "redis_state", "guest_post_journal"):
@@ -473,6 +523,8 @@ class ReleaseControllerTests(unittest.TestCase):
                     "state": "held",
                 },
                 "erp_v2_control_token_readback_sha256": guest["control_token_sha256"],
+                "relay_control_token_readback_sha256":
+                    core["trust"]["relay_control_token_sha256"],
                 "old_project_invisible_verified": True,
                 "new_ledger_private_verified": True,
                 "event_route_verified": True,
@@ -499,7 +551,31 @@ class ReleaseControllerTests(unittest.TestCase):
                 "old_primary_pid_stable_during_readback": True,
                 "old_primary_open_fd_verified": True,
                 "worker_old_project_recheck_verified": True,
-                "worker_dormant_held_verified": True}},
+                "worker_dormant_held_verified": True},
+                "relay_edge_v2_readback": {
+                    **relay_plan, "relay_running": True, "edge_running": True,
+                    "relay_process_uid": relay_plan["relay_uid"],
+                    "edge_process_uid": relay_plan["edge_uid"],
+                    "relay_mainpid": 1501, "edge_mainpid": 1502,
+                    "relay_env_protocol": "2", "edge_env_protocol": "2",
+                    "relay_pin_uid": relay_plan["relay_uid"],
+                    "edge_pin_uid": relay_plan["edge_uid"],
+                    "relay_pin_mode": 0o600, "edge_pin_mode": 0o600,
+                    "edge_secret_uid": relay_plan["edge_uid"],
+                    "edge_secret_mode": 0o600,
+                    "relay_control_token_uid": relay_plan["relay_uid"],
+                    "relay_control_token_mode": 0o600,
+                    "relay_control_token_readback_sha256":
+                        core["trust"]["relay_control_token_sha256"],
+                    "edge_secret_readback_sha256":
+                        core["trust"]["edge_secret_sha256"],
+                    "installed_files": release._v2_relay_edge_installed_files(plan),
+                    "relay_original_preserved": True,
+                    "edge_original_preserved": True,
+                    "owner_account_binding_verified": True,
+                    "v2_original_receipt_observe_probe_sha256":
+                        hashlib.sha256(b"original-observe-probe").hexdigest(),
+                }},
             "erp_channel_client": {"owner_route_v2_readback": {
                 **guest, "channel_connected": True,
                 "same_session_binding_verified": True,
@@ -512,11 +588,33 @@ class ReleaseControllerTests(unittest.TestCase):
                 "event_http_exact_post_verified": True,
                 "event_http_proxy_readback_sha256": hashlib.sha256(
                     b"exact-event-post-mtls-hmac").hexdigest(),
+                "event_receipt_get_mtls_verified": True,
+                "event_receipt_get_hmac_rejection_verified": True,
+                "event_receipt_get_exact_found_verified": True,
+                "event_receipt_get_missing_404_verified": True,
+                "event_receipt_get_conflict_409_verified": True,
+                "event_receipt_get_no_post_replay_verified": True,
+                "event_receipt_get_probe_sha256": hashlib.sha256(
+                    b"exact-read-only-event-receipt").hexdigest(),
                 "event_tls_client_ca_readback_sha256": guest["event_tls_client_ca_sha256"],
                 "event_tls_client_certificate_readback_sha256": guest["event_tls_client_certificate_sha256"],
+                "event_tls_client_key_readback_sha256": guest["event_tls_client_key_sha256"],
+                "event_tls_client_cert_file_uid": 1000,
+                "event_tls_client_key_file_uid": 1000,
+                "event_tls_client_cert_file_mode": 0o600,
+                "event_tls_client_key_file_mode": 0o600,
+                "event_tls_client_bind_readonly_verified": True,
+                "event_tls_client_cert_key_match_verified": True,
+                "event_tls_client_chain_verified": True,
+                "event_tls_cert_key_probe_sha256": hashlib.sha256(
+                    b"mTLS-cert-key-chain-probe").hexdigest(),
                 "ssh_config_readback_sha256": guest["ssh_config_sha256"],
                 "ssh_known_hosts_readback_sha256": guest["ssh_known_hosts_sha256"],
                 "post_journal_private_verified": True,
+                "service_user_exists_verified": True,
+                "journal_state_dir_owner_uid": guest["service_uid"],
+                "journal_state_dir_owner_gid": guest["service_gid"],
+                "journal_state_dir_mode": 0o700,
                 "post_journal_schema_sha256": hashlib.sha256(
                     b"guest_post_v2-schema").hexdigest(),
                 "post_journal_backup_readback_sha256":
@@ -605,6 +703,14 @@ class ReleaseControllerTests(unittest.TestCase):
             ("guest version", lambda m: m["owner_route_v2"]["guest"].update(protocol_version=1)),
             ("guest path", lambda m: m["owner_route_v2"]["guest"].update(
                 endpoint="/api/v1/agentic/erp-channel")),
+            ("mTLS client CA", lambda m: m["owner_route_v2"]["guest"].update(
+                event_tls_client_ca_sha256="0" * 64)),
+            ("mTLS client cert", lambda m: m["owner_route_v2"]["guest"].update(
+                event_tls_client_certificate_sha256="0" * 64)),
+            ("mTLS client key", lambda m: m["owner_route_v2"]["guest"].update(
+                event_tls_client_key_sha256="0" * 64)),
+            ("mTLS fixed container key", lambda m: m["owner_route_v2"]["guest"].update(
+                event_tls_client_key_container_path="/run/secrets/other.pem")),
             ("old unit", lambda m: m["owner_route_v2"]["guest"].update(
                 service=m["erp_channel_client"]["remote_unit"])),
             ("proxy", lambda m: m["owner_route_v2"]["guest"].update(proxy_http_denied=False)),
@@ -825,7 +931,11 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertIn("location ^~ /api/v1/agentic/events/v2/ {", proxy)
         self.assertIn('if ($http_upgrade != "websocket") { return 403; }', proxy)
         self.assertNotIn("return 503;", proxy)
-        self.assertEqual(proxy.count("proxy_pass http://127.0.0.1:8891/"), 2)
+        self.assertIn("location = /api/v1/agentic/events/v2/receipt {", proxy)
+        self.assertIn("proxy_pass_request_body off;", proxy)
+        self.assertIn("proxy_set_header X-ABIT-Receipt-Read-Signature $http_x_abit_receipt_read_signature;", proxy)
+        self.assertIn("proxy_pass http://127.0.0.1:8891/api/v1/agentic/events/v2/receipt$is_args$args;", proxy)
+        self.assertEqual(proxy.count("proxy_pass http://127.0.0.1:8891/"), 3)
         held_proxy = path("proxy_held").read_text()
         self.assertEqual(held_proxy.count("return 503;"), 2)
         self.assertNotIn("proxy_pass", held_proxy)
@@ -890,8 +1000,8 @@ class ReleaseControllerTests(unittest.TestCase):
         journal_client = repo / release.V2_SOURCE_PATHS["erp_client"]
         journal_original = journal_client.read_bytes()
         altered = journal_original.replace(
-            b"APPROVED_POST_JOURNAL_PATH = '/srv/erp/channel-v2-separate/post.sqlite'",
-            b"APPROVED_POST_JOURNAL_PATH = '/srv/erp/channel-v2-separate/other.sqlite'", 1)
+            b"APPROVED_POST_JOURNAL_PATH = '/var/lib/abit-erp-agentic-channel-v2/post.sqlite'",
+            b"APPROVED_POST_JOURNAL_PATH = '/var/lib/abit-erp-agentic-channel-v2/other.sqlite'", 1)
         self.assertNotEqual(altered, journal_original)
         journal_client.write_bytes(altered)
         alternate = copy.deepcopy(value)
@@ -918,6 +1028,22 @@ class ReleaseControllerTests(unittest.TestCase):
         altered = proxy_original.replace(
             b'if ($ssl_client_verify != "SUCCESS") { return 403; }',
             b'if ($ssl_client_verify != "SUCCESS") { return 200; }', 1)
+        self.assertNotEqual(altered, proxy_original)
+        proxy_path.write_bytes(altered)
+        alternate = copy.deepcopy(value)
+        altered_sha = hashlib.sha256(altered).hexdigest()
+        alternate["owner_route_v2"]["source_sha256"]["proxy"] = altered_sha
+        alternate["owner_route_v2"]["guest"]["proxy_sha256"] = altered_sha
+        with self.assertRaisesRegex(release.ReleaseBlocked, "active proxy lacks exact authenticated routes"):
+            release.verify_v2_release_sources(alternate, source)
+        proxy_path.write_bytes(proxy_original)
+        altered = proxy_original.replace(
+            b'location = /api/v1/agentic/events/v2/receipt {\n'
+            b'    if ($request_method != "GET") { return 405; }\n'
+            b'    if ($ssl_client_verify != "SUCCESS") { return 403; }',
+            b'location = /api/v1/agentic/events/v2/receipt {\n'
+            b'    if ($request_method != "GET") { return 405; }\n'
+            b'    if ($ssl_client_verify != "SUCCESS") { return 200; }', 1)
         self.assertNotEqual(altered, proxy_original)
         proxy_path.write_bytes(altered)
         alternate = copy.deepcopy(value)
@@ -1054,6 +1180,30 @@ class ReleaseControllerTests(unittest.TestCase):
              "event_http_hmac_rejection_verified", False),
             ("exact event POST", "erp_channel_client", "owner_route_v2_readback",
              "event_http_exact_post_verified", False),
+            ("receipt GET mTLS", "erp_channel_client", "owner_route_v2_readback",
+             "event_receipt_get_mtls_verified", False),
+            ("receipt GET HMAC", "erp_channel_client", "owner_route_v2_readback",
+             "event_receipt_get_hmac_rejection_verified", False),
+            ("receipt GET original", "erp_channel_client", "owner_route_v2_readback",
+             "event_receipt_get_exact_found_verified", False),
+            ("receipt GET missing", "erp_channel_client", "owner_route_v2_readback",
+             "event_receipt_get_missing_404_verified", False),
+            ("receipt GET conflict", "erp_channel_client", "owner_route_v2_readback",
+             "event_receipt_get_conflict_409_verified", False),
+            ("receipt no replay", "erp_channel_client", "owner_route_v2_readback",
+             "event_receipt_get_no_post_replay_verified", False),
+            ("receipt probe", "erp_channel_client", "owner_route_v2_readback",
+             "event_receipt_get_probe_sha256", "0" * 64),
+            ("mTLS key digest", "erp_channel_client", "owner_route_v2_readback",
+             "event_tls_client_key_readback_sha256", "0" * 64),
+            ("mTLS key owner", "erp_channel_client", "owner_route_v2_readback",
+             "event_tls_client_key_file_uid", 0),
+            ("mTLS key mode", "erp_channel_client", "owner_route_v2_readback",
+             "event_tls_client_key_file_mode", 0o644),
+            ("mTLS bind", "erp_channel_client", "owner_route_v2_readback",
+             "event_tls_client_bind_readonly_verified", False),
+            ("mTLS chain", "erp_channel_client", "owner_route_v2_readback",
+             "event_tls_client_chain_verified", False),
             ("guest journal private", "erp_channel_client", "owner_route_v2_readback",
              "post_journal_private_verified", False),
             ("guest journal uncertain", "erp_channel_client", "owner_route_v2_readback",
@@ -1118,13 +1268,24 @@ class ReleaseControllerTests(unittest.TestCase):
     def test_v2_canary_binds_saved_original_digests_and_one_erp_result(self):
         value = v2_manifest()
         required = {
-            "dot_scope": {"job_id": "job-fixture", "invocation_id": "inv-fixture"},
+            "dot_scope": {"job_id": "job-fixture", "invocation_id": "inv-fixture",
+                          "account_id": hashlib.sha256(b"owner-account").hexdigest()},
             "erp_dependencies": self.v2_receipts(value)["erp_dependencies"],
         }
         core = value["owner_route_v2"]["core"]
         receipt = {
             "owner_id": core["owner_id"], "target_id": core["target_id"],
             "project_id": core["event_project_id"],
+            "reply_account_id": required["dot_scope"]["account_id"],
+            "reply_root_id": "reply-root-fixture",
+            "reply_message_id": "reply-message-fixture",
+            "model_reply_sha256": hashlib.sha256(b"model-reply").hexdigest(),
+            "relay_observation_sha256": hashlib.sha256(b"relay-observation").hexdigest(),
+            "owner_account_authenticated_verified": True,
+            "relay_v2_original_observation_verified": True,
+            "edge_v2_original_call_verified": True,
+            "same_original_reply_root_verified": True,
+            "model_reply_count": 1, "additional_send_count": 0,
             "event_route_install_readback_sha256": required["erp_dependencies"][
                 "owner_route_v2_readback"]["event_install"]["route_install_readback_sha256"],
             "event_id": "erp-" + hashlib.sha256(b"first-event").hexdigest(),

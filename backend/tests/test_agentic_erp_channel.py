@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import hashlib
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -665,9 +666,11 @@ class DurableNativePost(unittest.IsolatedAsyncioTestCase):
                 })
 
         channel._connection = core._Connection(Socket())
+        bridge_secret = 'fixture-bridge-secret-' + 'k' * 40
         original_headers = {'X-ABIT-Timestamp': '1796225000',
                             'X-ABIT-Signature': 'a' * 64,
-                            'X-ABIT-Event-ID': 'event-original-0001'}
+                            'X-ABIT-Event-ID': 'event-original-0001',
+                            'X-ABIT-Agentic-Bridge': bridge_secret}
         renewed_headers = {**original_headers, 'X-ABIT-Timestamp': '1796227000',
                            'X-ABIT-Signature': 'b' * 64}
         async with httpx.AsyncClient(
@@ -709,11 +712,16 @@ class DurableNativePost(unittest.IsolatedAsyncioTestCase):
             'SELECT phase,request_id,route_epoch FROM native_post_v2'
         ).fetchone()
         self.assertEqual(row, ('confirmed', frames[0]['id'], 7))
-        first_headers = json.loads(sqlite3.connect(self.ledger).execute(
-            'SELECT request_headers FROM native_post_v2'
-        ).fetchone()[0])
-        self.assertEqual(first_headers['x-abit-timestamp'], original_headers['X-ABIT-Timestamp'])
-        self.assertEqual(first_headers['x-abit-signature'], original_headers['X-ABIT-Signature'])
+        audit = sqlite3.connect(self.ledger).execute(
+            'SELECT request_headers_sha256,signature_header_presence FROM native_post_v2'
+        ).fetchone()
+        self.assertEqual(audit, (
+            hashlib.sha256(core._json(sorted(frames[0]['headers'].items())).encode()).hexdigest(),
+            3,
+        ))
+        private_bytes = self.ledger.read_bytes()
+        self.assertNotIn(bridge_secret.encode(), private_bytes)
+        self.assertNotIn(original_headers['X-ABIT-Signature'].encode(), private_bytes)
 
     async def test_core_lost_reply_is_durable_uncertain_and_never_reissued(self):
         channel = self.core_channel(timeout=0.05)
@@ -724,9 +732,11 @@ class DurableNativePost(unittest.IsolatedAsyncioTestCase):
                 frames.append(json.loads(raw))
 
         channel._connection = core._Connection(Blackhole())
+        bridge_secret = 'fixture-bridge-secret-' + 'k' * 40
         original_headers = {'X-ABIT-Timestamp': '1796225000',
                             'X-ABIT-Signature': 'a' * 64,
-                            'X-ABIT-Event-ID': 'event-original-0001'}
+                            'X-ABIT-Event-ID': 'event-original-0001',
+                            'X-ABIT-Agentic-Bridge': bridge_secret}
         renewed_headers = {**original_headers, 'X-ABIT-Timestamp': '1796227000',
                            'X-ABIT-Signature': 'b' * 64}
         async with httpx.AsyncClient(

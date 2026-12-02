@@ -376,7 +376,8 @@ class NativePostJournal:
                 request_id TEXT NOT NULL UNIQUE,
                 fingerprint TEXT NOT NULL,
                 body_sha256 TEXT NOT NULL,
-                request_headers TEXT NOT NULL,
+                request_headers_sha256 TEXT NOT NULL,
+                signature_header_presence INTEGER NOT NULL,
                 phase TEXT NOT NULL CHECK(phase IN ('prepared','sent','confirmed','uncertain')),
                 status INTEGER,
                 response_headers TEXT,
@@ -405,6 +406,12 @@ class NativePostJournal:
             raise
 
     def prepare(self, operation, fingerprint, body_hash, request_headers, *, owner_id, project_id, allow_new):
+        exact_headers = _json(sorted(request_headers.items())).encode('utf-8')
+        headers_sha256 = hashlib.sha256(exact_headers).hexdigest()
+        presence = ((1 if 'x-abit-timestamp' in request_headers else 0)
+                    | (2 if 'x-abit-signature' in request_headers else 0))
+        if presence not in {0, 3}:
+            raise ValueError('Native ERP signed header pair is incomplete')
         db = self._connect()
         try:
             db.execute('BEGIN IMMEDIATE')
@@ -420,11 +427,11 @@ class NativePostJournal:
                     '''INSERT INTO native_post_v2
                     (original_scope_id, stable_step_id, target_id, route_epoch,
                      owner_id, project_id, request_id, fingerprint, body_sha256,
-                     request_headers, phase)
-                    VALUES (?,?,?,?,?,?,?,?,?,?,'prepared')''',
+                     request_headers_sha256, signature_header_presence, phase)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,'prepared')''',
                     (operation.original_scope_id, operation.stable_step_id,
                      operation.target_id, operation.route_epoch, owner_id, project_id,
-                     ident, fingerprint, body_hash, _json(dict(sorted(request_headers.items())))),
+                     ident, fingerprint, body_hash, headers_sha256, presence),
                 )
                 db.execute('COMMIT')
                 return ident, None
@@ -435,16 +442,12 @@ class NativePostJournal:
                     or row['fingerprint'] != fingerprint
                     or row['body_sha256'] != body_hash):
                 raise ValueError('Original native ERP POST identity changed')
-            try:
-                first_headers = json.loads(row['request_headers'])
-                if (not isinstance(first_headers, dict)
-                        or safe_headers(first_headers, REQUEST_HEADERS) != first_headers
-                        or _json(dict(sorted(first_headers.items()))) != row['request_headers']
-                        or (set(first_headers) & _VOLATILE_SIGNATURE_HEADERS)
-                        != (set(request_headers) & _VOLATILE_SIGNATURE_HEADERS)):
-                    raise ValueError('Original native ERP signed header audit changed')
-            except (TypeError, json.JSONDecodeError):
-                raise ValueError('Original native ERP signed header audit is malformed') from None
+            if (not isinstance(row['request_headers_sha256'], str)
+                    or re.fullmatch(r'[a-f0-9]{64}', row['request_headers_sha256']) is None
+                    or type(row['signature_header_presence']) is not int
+                    or row['signature_header_presence'] not in {0, 3}
+                    or row['signature_header_presence'] != presence):
+                raise ValueError('Original native ERP signed header audit changed')
             if row['phase'] != 'confirmed':
                 raise ERPChannelError(
                     'Original native ERP HTTP outcome remains uncertain; reconcile its original receipt',

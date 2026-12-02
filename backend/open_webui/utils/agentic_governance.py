@@ -1180,6 +1180,50 @@ def receive_event(event_id, project, payload, *, actor='erp', db_path=None):
         }, True
 
 
+def receive_v2_event(event, *, db_path=None):
+    """Durably accept one signed, routed ERP event in the private v2 ledger.
+
+    The caller verifies the HMAC, source-pinned old-ledger absence and exact
+    body before this transaction. Duplicates recover their original receipt
+    after a route hold; new intent checks current owner/target/epoch atomically.
+    """
+    binding = event['route_binding']
+    event_id, project = event['event_id'], event['project']
+    encoded = _json(event)
+    if len(encoded.encode('utf-8')) > 200_000:
+        raise ValueError('ERP v2 event exceeds the inbox limit')
+    body_hash = hashlib.sha256(encoded.encode('utf-8')).hexdigest()
+    with _transaction(db_path) as db:
+        prior = db.execute('SELECT * FROM governance_inbox WHERE event_id=?',
+                           (event_id,)).fetchone()
+        if prior:
+            if prior['erp_project'] != project or prior['payload_hash'] != body_hash:
+                raise ValueError('ERP v2 event ID already has different content')
+            return {k: prior[k] for k in prior.keys() if k != 'payload'}, False
+        route = db.execute('SELECT owner,target_id,epoch,state FROM owner_route WHERE owner=?',
+                           (binding['owner_id'],)).fetchone()
+        owners = {row[0] for row in db.execute(
+            'SELECT DISTINCT owner_id FROM governance_agent WHERE erp_project=?',
+            (project,),
+        )}
+        if (route is None or route['state'] != 'enabled'
+                or route['target_id'] != binding['target_id']
+                or route['epoch'] != binding['route_epoch']
+                or owners != {binding['owner_id']}):
+            raise ValueError('ERP v2 event route is held or differs from the project owner')
+        now = int(time.time())
+        db.execute(
+            "INSERT INTO governance_inbox VALUES(?,?,?,?,'pending',NULL,?,?)",
+            (event_id, project, body_hash, encoded, now, now),
+        )
+        _event(db, project, None, 'erp_v2_event_received', 'signed-erp-v2',
+               {'event_id': event_id, 'payload_hash': body_hash,
+                'target_id': binding['target_id'], 'route_epoch': binding['route_epoch']})
+        return {'event_id': event_id, 'erp_project': project,
+                'payload_hash': body_hash, 'state': 'pending',
+                'invocation_id': None, 'received_at': now, 'updated_at': now}, True
+
+
 def _ack_event(db, event_id, invocation_id, project):
     event = db.execute('SELECT * FROM governance_inbox WHERE event_id=?', (event_id,)).fetchone()
     if (

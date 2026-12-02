@@ -238,9 +238,10 @@ def check(root: Path, policy_path: Path | None = None):
             sidecar = operations[len(primary_operations):]
             expected = {("POST", "/api/v1/agentic/gateway/v2/" + name)
                         for name in ("proof", "admit", "receipt", "original-receipt", "call")}
+            expected.add(("POST", "/api/v1/agentic/events/v2"))
             if {(item.method, item.path) for item in sidecar} != expected or any(
                     not item.visible for item in sidecar):
-                errors.append("route-only app must expose exactly five visible v2 POST operations")
+                errors.append("route-only app must expose exactly six visible v2 POST operations")
     operations = primary_operations
     for key in sorted(set(declarations) - reached):
         errors.append(f"unregistered router with HTTP operations: {key}")

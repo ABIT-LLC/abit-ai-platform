@@ -19,8 +19,11 @@ from fastapi import FastAPI, WebSocket
 
 PROFILE = 'owner_route_only'
 PREFIX = '/api/v1/agentic'
-HTTP_PATHS = frozenset(PREFIX + '/gateway/v2/' + name
-                       for name in ('proof', 'admit', 'receipt', 'original-receipt', 'call'))
+HTTP_PATHS = frozenset(
+    {PREFIX + '/gateway/v2/' + name
+     for name in ('proof', 'admit', 'receipt', 'original-receipt', 'call')}
+    | {PREFIX + '/events/v2'}
+)
 WS_PATH = PREFIX + '/erp-channel/v2'
 
 # Activation requires a reviewed source change with exact operator readbacks.
@@ -155,6 +158,7 @@ class OwnerRouteOnlyApp:
         if Path(DATA_DIR) != APPROVED_LEDGER_PATH.parent or ledger_path() != APPROVED_LEDGER_PATH:
             raise RuntimeError('Core gateway ledger path changed after pre-import guard')
         gateway._v2_route_trust()
+        gateway._v2_event_trust()
         gateway._read_receipt_token()
         gateway._config()
         if configured_channel_v2() is None:

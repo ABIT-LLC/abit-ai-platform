@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import sqlite3
 import stat
 from pathlib import Path
 
@@ -59,6 +60,14 @@ V2_SIGNING_KEY_SHA256 = None
 V2_EDGE_KEY_FILE = None
 V2_EDGE_KEY_SHA256 = None
 V2_TRUST_OWNER_UID = None
+
+# A distinct ERP v2 outbox key and one new Project remain source-held until a
+# reviewed event route, private ledger and old-ledger absence are proven.
+V2_EVENT_PROJECT_ID = None
+V2_EVENT_OWNER_ID = None
+V2_EVENT_SECRET_FILE = None
+V2_EVENT_SECRET_SHA256 = None
+V2_EVENT_OLD_LEDGER_PATH = None
 
 # This token permits only a local read of one exact saved original receipt.
 # It cannot admit a session or execute a call. SHA activation stays unset.
@@ -180,6 +189,82 @@ def _v2_route_trust():
         'signer': signer, 'public_key': signer.public_key(),
         'target_id': V2_TARGET_ID, 'edge_secret': edge_secret,
     }
+
+
+def _v2_event_trust():
+    """Read only the pinned v2 event key and prove old-project invisibility."""
+    from open_webui.utils import agentic_governance as ledger
+    from open_webui.utils.agentic_tool_gateway import _open_dir
+
+    if (os.getenv('ABIT_CORE_STARTUP_PROFILE') != 'owner_route_only'
+            or not isinstance(V2_EVENT_PROJECT_ID, str)
+            or re.fullmatch(r'PROJ-[A-Za-z0-9-]{1,60}', V2_EVENT_PROJECT_ID) is None
+            or not isinstance(V2_EVENT_OWNER_ID, str)
+            or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:@+-]{11,159}', V2_EVENT_OWNER_ID) is None
+            or not isinstance(V2_TARGET_ID, str)
+            or re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}', V2_TARGET_ID) is None
+            or not isinstance(V2_EVENT_SECRET_FILE, Path)
+            or not isinstance(V2_EVENT_SECRET_SHA256, str)
+            or re.fullmatch(r'[a-f0-9]{64}', V2_EVENT_SECRET_SHA256) is None
+            or not isinstance(V2_EVENT_OLD_LEDGER_PATH, Path)
+            or type(V2_TRUST_OWNER_UID) is not int
+            or V2_TRUST_OWNER_UID != os.geteuid()):
+        raise HTTPException(503, 'Approved ERP v2 event route is unavailable')
+    try:
+        secret_path = V2_EVENT_SECRET_FILE
+        old_path = V2_EVENT_OLD_LEDGER_PATH
+        if (not secret_path.is_absolute() or '..' in secret_path.parts
+                or secret_path.resolve() != secret_path
+                or not old_path.is_absolute() or '..' in old_path.parts
+                or old_path.resolve() != old_path):
+            raise ValueError('ERP v2 event source paths changed')
+        directory = _open_dir(secret_path.parent)
+        try:
+            parent = os.fstat(directory)
+            if (parent.st_uid != V2_TRUST_OWNER_UID
+                    or stat.S_IMODE(parent.st_mode) != 0o700):
+                raise ValueError('ERP v2 event key parent is not private')
+            fd = os.open(secret_path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                info = os.fstat(fd)
+                if (not stat.S_ISREG(info.st_mode)
+                        or info.st_uid != V2_TRUST_OWNER_UID
+                        or stat.S_IMODE(info.st_mode) != 0o600
+                        or not 32 <= info.st_size <= 256):
+                    raise ValueError('ERP v2 event key metadata changed')
+                raw = os.read(fd, 257)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(directory)
+        secret = raw.decode('ascii').strip()
+        if (not 32 <= len(secret) <= 256 or any(ch.isspace() for ch in secret)
+                or hashlib.sha256(secret.encode('ascii')).hexdigest() != V2_EVENT_SECRET_SHA256):
+            raise ValueError('ERP v2 event key differs from source pin')
+        old_info = old_path.lstat()
+        new_info = ledger.path().stat()
+        if (not stat.S_ISREG(old_info.st_mode)
+                or old_info.st_uid != V2_TRUST_OWNER_UID
+                or stat.S_IMODE(old_info.st_mode) != 0o600
+                or (old_info.st_dev, old_info.st_ino) == (new_info.st_dev, new_info.st_ino)):
+            raise ValueError('ERP v2 event ledger is not isolated from old primary')
+        with sqlite3.connect(old_path.as_uri() + '?mode=ro', uri=True, timeout=2) as old:
+            old.execute('PRAGMA query_only=ON')
+            old.execute('BEGIN')
+            tables = {row[0] for row in old.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )}
+            if not {'governance_agent', 'governance_inbox', 'governance_invocation'} <= tables:
+                raise ValueError('Old primary project inventory is unavailable')
+            for table in ('governance_agent', 'governance_inbox', 'governance_invocation'):
+                column = 'erp_project'
+                if old.execute(f'SELECT 1 FROM {table} WHERE {column}=? LIMIT 1',
+                               (V2_EVENT_PROJECT_ID,)).fetchone():
+                    raise ValueError('ERP v2 project is visible to old primary')
+    except (OSError, UnicodeError, ValueError, sqlite3.Error):
+        raise HTTPException(503, 'Approved ERP v2 event route is unavailable') from None
+    return {'project_id': V2_EVENT_PROJECT_ID, 'owner_id': V2_EVENT_OWNER_ID,
+            'target_id': V2_TARGET_ID, 'secret': secret}
 
 
 class GatewayProofV2Input(BaseModel):
@@ -362,6 +447,80 @@ async def _gateway_v2_controller(operation, body):
         raise HTTPException(409, _erp_failure(error, 'Owner route validation failed')) from None
     finally:
         await bridge.close()
+
+
+@router.post('/events/v2', tags=['Agentic ERP route'], status_code=202)
+async def receive_erp_event_v2(request: Request):
+    """Persist one exact signed ERP event; no model or worker starts here."""
+    from open_webui.utils import agentic_governance as ledger
+    from open_webui.utils.agentic_bridge import canonical, digest, verify_event
+
+    trust = _v2_event_trust()
+    raw = bytearray()
+    async for chunk in request.stream():
+        raw.extend(chunk)
+        if len(raw) > 200_000:
+            raise HTTPException(413, 'ERP v2 event exceeds the existing inbox limit')
+
+    def unique_pairs(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError('ERP v2 event has duplicate JSON fields')
+        return result
+
+    try:
+        body = json.loads(raw, object_pairs_hook=unique_pairs,
+                          parse_constant=lambda value: (_ for _ in ()).throw(ValueError(value)))
+        if (not isinstance(body, dict)
+                or set(body) != {'schema_version', 'type', 'project', 'task',
+                                 'revision', 'payload', 'source_modified',
+                                 'route_binding', 'event_id'}
+                or type(body['schema_version']) is not int or body['schema_version'] != 1
+                or body['type'] not in {'project.changed', 'project.control',
+                                        'task.ready', 'backlog.ready', 'result.recorded'}
+                or body['project'] != trust['project_id']
+                or not isinstance(body['task'], str) or len(body['task']) > 70
+                or not isinstance(body['revision'], str) or not 1 <= len(body['revision']) <= 100
+                or not isinstance(body['source_modified'], str)
+                or not 1 <= len(body['source_modified']) <= 100
+                or not isinstance(body['payload'], dict) or len(body['payload']) > 50
+                or not isinstance(body['event_id'], str)):
+            raise ValueError('Exact ERP v2 event body required')
+        binding = body['route_binding']
+        base = {key: body[key] for key in ('schema_version', 'type', 'project',
+                                           'task', 'revision', 'payload', 'source_modified')}
+        if (not isinstance(binding, dict)
+                or set(binding) != {'protocol_version', 'project_id', 'owner_id',
+                                    'target_id', 'route_epoch', 'event_body_sha256'}
+                or type(binding['protocol_version']) is not int
+                or binding['protocol_version'] != 2
+                or binding['project_id'] != trust['project_id']
+                or binding['owner_id'] != trust['owner_id']
+                or binding['target_id'] != trust['target_id']
+                or type(binding['route_epoch']) is not int or binding['route_epoch'] < 1
+                or binding['event_body_sha256'] != digest(base)
+                or body['event_id'] != 'erp-' + digest({key: value for key, value in body.items()
+                                                       if key != 'event_id'})
+                or len(canonical(body).encode('utf-8')) > 200_000):
+            raise ValueError('ERP v2 event route or immutable body differs')
+        verify_event(body, dict(request.headers), trust['secret'])
+        _, created = ledger.receive_v2_event(body)
+    except HTTPException:
+        raise
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(409, 'Exact signed ERP v2 event or route is unavailable') from None
+    ack = {
+        'event_id': body['event_id'], 'durable': True, 'duplicate': not created,
+        'project_id': binding['project_id'], 'owner_id': binding['owner_id'],
+        'target_id': binding['target_id'], 'route_epoch': binding['route_epoch'],
+        'body_sha256': digest(body), 'route_binding_sha256': digest(binding),
+    }
+    ack['receipt_hmac_sha256'] = hmac.new(
+        trust['secret'].encode('ascii'),
+        b'agov-erp-event-ack-v2\n' + canonical(ack).encode('utf-8'),
+        hashlib.sha256,
+    ).hexdigest()
+    return ack
 
 
 @router.post('/gateway/v2/proof', tags=['Agentic scoped gateway'])

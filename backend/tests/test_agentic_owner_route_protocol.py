@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -883,6 +884,110 @@ process.stdout.write('verified\\n');
                 (sid,),
             ).fetchone())
             self.assertIsNone(route.pinned_admission_route(db, sid))
+
+    def test_v2_event_inbox_is_separate_signed_idempotent_and_held(self):
+        from fastapi import HTTPException
+        from open_webui.routers import agentic_owner_gateway as gateway
+        from open_webui.utils import agentic_governance as ledger
+        from open_webui.utils.agentic_bridge import canonical, digest, signing_headers
+
+        owner = 'owner-identity-0001'
+        project = 'PROJ-0091'
+        secret = 'v2-event-secret-' + 's' * 40
+        old_path = Path(self.temp.name) / 'old-primary.sqlite'
+        with ledger.connect(old_path):
+            pass
+        self.registry.operator_cas(**self.command(owner=owner))
+        self.registry.operator_cas(**self.command(
+            owner=owner, state='enabled', expected_epoch=1,
+            command_id='route-command-0002'))
+        with ledger.connect(self.registry.database) as db:
+            db.execute('INSERT INTO governance_agent VALUES(?,?,?,?,?,?)',
+                       ('event-agent-0001', project, 'owner@example.test',
+                        'developer', owner, 1))
+        secret_file = Path(self.temp.name) / 'v2-event-secret'
+        secret_file.write_text(secret + '\n')
+        secret_file.chmod(0o600)
+        base = {'schema_version': 1, 'type': 'project.changed',
+                'project': project, 'task': '', 'revision': 'rev-1',
+                'payload': {}, 'source_modified': 'modified-1'}
+        binding = {'protocol_version': 2, 'project_id': project,
+                   'owner_id': owner, 'target_id': TARGET, 'route_epoch': 2,
+                   'event_body_sha256': digest(base)}
+        body = {**base, 'route_binding': binding}
+        body['event_id'] = 'erp-' + digest(body)
+
+        class Request:
+            def __init__(self, value, *, key=secret, raw=None):
+                self.headers = signing_headers(value, key)
+                self.raw = raw if raw is not None else canonical(value).encode()
+            async def stream(self):
+                yield self.raw
+
+        def call(value, *, key=secret, raw=None):
+            return asyncio.run(gateway.receive_erp_event_v2(
+                Request(value, key=key, raw=raw)))
+
+        with patch.object(ledger, 'path', return_value=self.registry.database), \
+             patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}), \
+             patch.multiple(gateway,
+                 V2_EVENT_PROJECT_ID=project, V2_EVENT_OWNER_ID=owner,
+                 V2_TARGET_ID=TARGET, V2_EVENT_SECRET_FILE=secret_file,
+                 V2_EVENT_SECRET_SHA256=hashlib.sha256(secret.encode()).hexdigest(),
+                 V2_EVENT_OLD_LEDGER_PATH=old_path,
+                 V2_TRUST_OWNER_UID=os.geteuid()):
+            first = call(body)
+            self.assertEqual((first['event_id'], first['durable'], first['duplicate']),
+                             (body['event_id'], True, False))
+            self.assertEqual(first['body_sha256'], digest(body))
+            self.assertEqual(first['route_binding_sha256'], digest(binding))
+            signature = first.pop('receipt_hmac_sha256')
+            self.assertEqual(signature, hmac.new(
+                secret.encode(), b'agov-erp-event-ack-v2\n' + canonical(first).encode(),
+                hashlib.sha256).hexdigest())
+            first['receipt_hmac_sha256'] = signature
+            with ledger.connect(self.registry.database) as db:
+                self.assertEqual(db.execute(
+                    'SELECT count(*) FROM governance_inbox WHERE event_id=?',
+                    (body['event_id'],)).fetchone()[0], 1)
+            duplicate = call(body)
+            self.assertTrue(duplicate['duplicate'])
+            for field, changed_value in (
+                ('owner_id', 'other-owner-identity-0001'),
+                ('target_id', 'other-core-target'),
+                ('route_epoch', 3),
+                ('event_body_sha256', '0' * 64),
+            ):
+                mutated = {**body, 'route_binding': {**binding, field: changed_value}}
+                mutated['event_id'] = 'erp-' + digest({key: value for key, value in mutated.items()
+                                                     if key != 'event_id'})
+                with self.subTest(field=field), self.assertRaises(HTTPException) as denied:
+                    call(mutated)
+                self.assertEqual(denied.exception.status_code, 409)
+            with self.assertRaises(HTTPException) as wrong_key:
+                call(body, key='wrong-event-secret-' + 'x' * 40)
+            self.assertEqual(wrong_key.exception.status_code, 409)
+            with self.assertRaises(HTTPException) as oversized:
+                call(body, raw=b' ' * 200_001)
+            self.assertEqual(oversized.exception.status_code, 413)
+            self.registry.operator_cas(**self.command(
+                owner=owner, state='held', expected_epoch=2,
+                command_id='route-command-0003'))
+            self.assertTrue(call(body)['duplicate'])
+            changed = {**base, 'revision': 'rev-2', 'source_modified': 'modified-2'}
+            new_binding = {**binding, 'event_body_sha256': digest(changed)}
+            new_body = {**changed, 'route_binding': new_binding}
+            new_body['event_id'] = 'erp-' + digest(new_body)
+            with self.assertRaises(HTTPException) as held:
+                call(new_body)
+            self.assertEqual(held.exception.status_code, 409)
+            with ledger.connect(old_path) as db:
+                db.execute('INSERT INTO governance_agent VALUES(?,?,?,?,?,?)',
+                           ('old-event-agent', project, 'old@example.test',
+                            'developer', owner, 1))
+            with self.assertRaises(HTTPException) as visible:
+                call(body)
+            self.assertEqual(visible.exception.status_code, 503)
 
     def test_v2_session_domain_remains_distinct_even_if_keys_match(self):
         from open_webui.utils import agentic_gateway_sessions as gateway

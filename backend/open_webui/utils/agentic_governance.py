@@ -1240,11 +1240,21 @@ def receive_v2_event(event, *, db_path=None):
             'SELECT DISTINCT owner_id FROM governance_agent WHERE erp_project=?',
             (project,),
         )}
+        first_project_event = (
+            not owners and event['type'] == 'project.changed'
+            and not db.execute(
+                "SELECT 1 FROM governance_inbox WHERE erp_project=? AND state='processed' LIMIT 1",
+                (project,),
+            ).fetchone()
+            and not db.execute(
+                'SELECT 1 FROM governance_invocation WHERE erp_project=? LIMIT 1',
+                (project,),
+            ).fetchone()
+        )
         if (route is None or route['state'] != 'enabled'
                 or route['target_id'] != binding['target_id']
                 or route['epoch'] != binding['route_epoch']
-                or (owners != {binding['owner_id']}
-                    and not (not owners and event['type'] == 'project.changed'))):
+                or (owners != {binding['owner_id']} and not first_project_event)):
             raise ValueError('ERP v2 event route is held or differs from the project owner')
         now = int(time.time())
         db.execute(

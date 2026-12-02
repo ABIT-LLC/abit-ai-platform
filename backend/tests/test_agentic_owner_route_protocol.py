@@ -73,6 +73,9 @@ class RouteContract(unittest.TestCase):
         private_dir = Path(self.temp.name) / 'private'
         private_dir.mkdir(mode=0o700)
         private = private_dir / 'agentic-governance.sqlite'
+        private_webui = private_dir / 'webui.db'
+        private_webui.write_bytes(b'private fixture app database')
+        private_webui.chmod(0o600)
         gate = {'enabled': True, 'pm_task_automation_enabled': True,
                 'project_status': 'Open',
                 'assigned_user': 'ai-projects@abitcons.com',
@@ -180,9 +183,9 @@ class RouteContract(unittest.TestCase):
         project = 'PROJ-CANARY-0093'
         trust = {'project_id': project, 'owner_id': OWNER_A, 'target_id': TARGET}
 
-        def event(kind, task):
+        def event(kind, task, revision='rev-1'):
             base = {'schema_version': 1, 'type': kind, 'project': project,
-                    'task': task, 'revision': 'rev-1', 'payload': {},
+                    'task': task, 'revision': revision, 'payload': {},
                     'source_modified': 'modified-1'}
             binding = {'protocol_version': 2, 'project_id': project,
                        'owner_id': OWNER_A, 'target_id': TARGET,
@@ -193,18 +196,32 @@ class RouteContract(unittest.TestCase):
         first = event('project.changed', '')
         ledger.receive_v2_event(first, db_path=self.registry.database)
         self.assertEqual(worker._pending_event(self.registry.database, trust), first)
-        self.assertIsNone(worker._queued_invocation(self.registry.database, trust))
+        from contextlib import nullcontext
+        from open_webui.utils import agentic_erp_channel as channel
+        with patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}), \
+             patch.object(worker, '_boundary', return_value=(self.registry.database, trust)), \
+             patch.object(channel, 'native_post_operation', return_value=nullcontext()):
+            with worker.native_original_scope(first['event_id'], target_id=TARGET,
+                                              route_epoch=2, bootstrap=True):
+                with worker.native_post_step(worker.native_step('bind-agent', project, 'developer')):
+                    pass
+        with self.assertRaises(worker.WorkerHeld):
+            worker._queued_invocation(self.registry.database, trust)
         ledger.acknowledge_event(first['event_id'], project, actor='fixture',
                                  db_path=self.registry.database)
         later = event('task.ready', 'TASK-CANARY-0093')
         with self.assertRaises(ValueError):
             ledger.receive_v2_event(later, db_path=self.registry.database)
+        with self.assertRaises(ValueError):
+            ledger.receive_v2_event(event('project.changed', '', revision='rev-2'),
+                                    db_path=self.registry.database)
         with ledger.connect(self.registry.database) as db:
             db.execute('INSERT INTO governance_agent VALUES(?,?,?,?,?,?)',
                        ('wrong-owner-agent', project, 'owner@example.test',
                         'developer', OWNER_B, 1))
-        with self.assertRaises(worker.WorkerHeld):
-            worker._pending_event(self.registry.database, trust)
+        with ledger.connect(self.registry.database) as db, \
+             self.assertRaises(worker.WorkerHeld):
+            worker._route(db, trust)
 
     def test_private_native_step_requires_original_and_enabled_epoch(self):
         from contextlib import nullcontext
@@ -227,6 +244,15 @@ class RouteContract(unittest.TestCase):
             step = worker.native_step('prepare-project-start', trust['project_id'])
             with self.assertRaises(worker.WorkerHeld):
                 worker.native_post_step(step)
+            with worker.native_original_scope('erp-original-0001', target_id=TARGET,
+                                              route_epoch=2):
+                with self.assertRaises(worker.WorkerHeld):
+                    worker.native_post_step(step)  # No private roster yet.
+            from open_webui.utils import agentic_governance as ledger
+            with ledger.connect(self.registry.database) as db:
+                db.execute('INSERT INTO governance_agent VALUES(?,?,?,?,?,?)',
+                           ('private-agent-0094', trust['project_id'],
+                            'owner@example.test', 'developer', OWNER_A, 1))
             with worker.native_original_scope('erp-original-0001', target_id=TARGET,
                                               route_epoch=2):
                 with worker.native_post_step(step):
@@ -254,6 +280,7 @@ class RouteContract(unittest.TestCase):
             return [{'agent_id': row['agent_id'], 'owner_id': OWNER_A}]
 
         async def proof(*args, **kwargs):
+            self.assertEqual(kwargs['db_path'], self.registry.database)
             return {'proven': True}
 
         with patch.object(ledger, 'roster', side_effect=roster), \

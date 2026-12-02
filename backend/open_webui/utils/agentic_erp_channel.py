@@ -318,9 +318,18 @@ def native_post_operation(original_scope_id, stable_step_id, *, target_id, route
         _NATIVE_POST_OPERATION.reset(token)
 
 
+_VOLATILE_SIGNATURE_HEADERS = frozenset({'x-abit-timestamp', 'x-abit-signature'})
+
+
 def _request_fingerprint(method, path, headers, body):
+    # A confirmed retry may rebuild a fresh timestamp/signature. It receives
+    # only the saved response; prepared/sent/uncertain writes never resend.
+    # Event ID, bridge credential, content type, path and exact body remain in
+    # the immutable semantic fingerprint. First wire headers are audited below.
     body_hash = hashlib.sha256(body).hexdigest()
-    exact = _json([method, path, sorted(headers.items()), body_hash]).encode('utf-8')
+    stable_headers = sorted((key, value) for key, value in headers.items()
+                            if key not in _VOLATILE_SIGNATURE_HEADERS)
+    exact = _json([method, path, stable_headers, body_hash]).encode('utf-8')
     return hashlib.sha256(exact).hexdigest(), body_hash
 
 
@@ -367,6 +376,7 @@ class NativePostJournal:
                 request_id TEXT NOT NULL UNIQUE,
                 fingerprint TEXT NOT NULL,
                 body_sha256 TEXT NOT NULL,
+                request_headers TEXT NOT NULL,
                 phase TEXT NOT NULL CHECK(phase IN ('prepared','sent','confirmed','uncertain')),
                 status INTEGER,
                 response_headers TEXT,
@@ -394,7 +404,7 @@ class NativePostJournal:
             db.close()
             raise
 
-    def prepare(self, operation, fingerprint, body_hash, *, owner_id, project_id, allow_new):
+    def prepare(self, operation, fingerprint, body_hash, request_headers, *, owner_id, project_id, allow_new):
         db = self._connect()
         try:
             db.execute('BEGIN IMMEDIATE')
@@ -409,11 +419,12 @@ class NativePostJournal:
                 db.execute(
                     '''INSERT INTO native_post_v2
                     (original_scope_id, stable_step_id, target_id, route_epoch,
-                     owner_id, project_id, request_id, fingerprint, body_sha256, phase)
-                    VALUES (?,?,?,?,?,?,?,?,?,'prepared')''',
+                     owner_id, project_id, request_id, fingerprint, body_sha256,
+                     request_headers, phase)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,'prepared')''',
                     (operation.original_scope_id, operation.stable_step_id,
                      operation.target_id, operation.route_epoch, owner_id, project_id,
-                     ident, fingerprint, body_hash),
+                     ident, fingerprint, body_hash, _json(dict(sorted(request_headers.items())))),
                 )
                 db.execute('COMMIT')
                 return ident, None
@@ -424,6 +435,16 @@ class NativePostJournal:
                     or row['fingerprint'] != fingerprint
                     or row['body_sha256'] != body_hash):
                 raise ValueError('Original native ERP POST identity changed')
+            try:
+                first_headers = json.loads(row['request_headers'])
+                if (not isinstance(first_headers, dict)
+                        or safe_headers(first_headers, REQUEST_HEADERS) != first_headers
+                        or _json(dict(sorted(first_headers.items()))) != row['request_headers']
+                        or (set(first_headers) & _VOLATILE_SIGNATURE_HEADERS)
+                        != (set(request_headers) & _VOLATILE_SIGNATURE_HEADERS)):
+                    raise ValueError('Original native ERP signed header audit changed')
+            except (TypeError, json.JSONDecodeError):
+                raise ValueError('Original native ERP signed header audit is malformed') from None
             if row['phase'] != 'confirmed':
                 raise ERPChannelError(
                     'Original native ERP HTTP outcome remains uncertain; reconcile its original receipt',
@@ -643,7 +664,7 @@ class ReverseERPChannel:
                 )
                 try:
                     ident, cached = self._post_journal.prepare(
-                        operation, fingerprint, body_hash,
+                        operation, fingerprint, body_hash, headers,
                         owner_id=private_identity['owner_id'],
                         project_id=private_identity['project_id'],
                         allow_new=connection is not None

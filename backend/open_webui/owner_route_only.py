@@ -116,8 +116,11 @@ def require_route_only_startup(environ: Mapping[str, str] | None = None):
         raise RuntimeError('Owner route ledger name differs from Core')
     if values.get('DATA_DIR') != str(data):
         raise RuntimeError('Owner route DATA_DIR differs from source pin')
-    if values.get('DATABASE_URL') != APPROVED_WEBUI_DATABASE_URL:
-        raise RuntimeError('Owner route WebUI database differs from source pin')
+    private_webui = data / 'webui.db'
+    if (APPROVED_WEBUI_DATABASE_URL != 'sqlite:///' + str(private_webui)
+            or values.get('DATABASE_URL') != APPROVED_WEBUI_DATABASE_URL):
+        raise RuntimeError('Owner route WebUI database differs from private source pin')
+    _fixed_path(private_webui, owner=APPROVED_OWNER_UID, mode=0o600)
     if (values.get('ABIT_ERP_CONTROL_TOKEN_FILE') != str(APPROVED_CONTROL_TOKEN_FILE)
             or values.get('ABIT_ERP_TASK_RESOLUTION_CONFIG') != str(APPROVED_ERP_CONFIG_FILE)):
         raise RuntimeError('Owner route ERP control paths differ from source pins')
@@ -211,6 +214,25 @@ def _running_primary_identity(old_ledger):
         raise RuntimeError('Old primary process or ledger identity is unavailable') from None
 
 
+def _distinct_private_webui(old_ledger, pid):
+    """The new roster/Automation store is invisible to the old process."""
+    private = _fixed_path(APPROVED_LEDGER_PATH.parent / 'webui.db',
+                          owner=APPROVED_OWNER_UID, mode=0o600)
+    old = old_ledger.parent / 'webui.db'
+    try:
+        old_info = old.lstat()
+        mounted = (PROC_ROOT / str(pid) / 'root' / old.relative_to('/')).stat()
+        if (not stat.S_ISREG(old_info.st_mode)
+                or old_info.st_uid != APPROVED_OWNER_UID
+                or (old_info.st_dev, old_info.st_ino)
+                != (mounted.st_dev, mounted.st_ino)
+                or (private.stat().st_dev, private.stat().st_ino)
+                == (old_info.st_dev, old_info.st_ino)):
+            raise ValueError('Private WebUI database is visible to the old primary')
+    except (OSError, ValueError):
+        raise RuntimeError('Distinct private WebUI database is unavailable') from None
+
+
 def require_private_worker_boundary():
     """Fail closed before every future v2 worker ERP, model, or ledger effect.
 
@@ -241,6 +263,9 @@ def require_private_worker_boundary():
     trust = gateway._v2_event_trust()  # Read-only old-project absence and key proof.
     if _running_primary_identity(old_ledger) != APPROVED_OLD_PRIMARY_IDENTITY:
         raise RuntimeError('Old primary process or ledger identity changed')
+    _distinct_private_webui(old_ledger, APPROVED_OLD_PRIMARY_IDENTITY['pid'])
+    if _running_primary_identity(old_ledger) != APPROVED_OLD_PRIMARY_IDENTITY:
+        raise RuntimeError('Old primary process changed during private database proof')
     return trust
 
 

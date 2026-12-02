@@ -665,6 +665,11 @@ class DurableNativePost(unittest.IsolatedAsyncioTestCase):
                 })
 
         channel._connection = core._Connection(Socket())
+        original_headers = {'X-ABIT-Timestamp': '1796225000',
+                            'X-ABIT-Signature': 'a' * 64,
+                            'X-ABIT-Event-ID': 'event-original-0001'}
+        renewed_headers = {**original_headers, 'X-ABIT-Timestamp': '1796227000',
+                           'X-ABIT-Signature': 'b' * 64}
         async with httpx.AsyncClient(
             transport=channel.transport(), base_url='https://erp.abit.ai',
         ) as client:
@@ -673,30 +678,42 @@ class DurableNativePost(unittest.IsolatedAsyncioTestCase):
             with core.native_post_operation(
                 self.scope, self.step, target_id=self.target, route_epoch=7
             ):
-                first = await client.post(self.path, json={'project': 'P1'})
+                first = await client.post(self.path, json={'project': 'P1'}, headers=original_headers)
             self.assertEqual((first.status_code, first.json()), (201, {'message': 'saved'}))
             self.assertEqual(len(frames), 1)
             channel._connection = None
             with core.native_post_operation(
                 self.scope, self.step, target_id=self.target, route_epoch=7
             ):
-                cached = await client.post(self.path, json={'project': 'P1'})
+                cached = await client.post(self.path, json={'project': 'P1'}, headers=renewed_headers)
             self.assertEqual(cached.content, first.content)
             self.assertEqual(len(frames), 1)
             with core.native_post_operation(
                 self.scope, self.step, target_id=self.target, route_epoch=7
             ):
                 with self.assertRaises(core.ERPChannelError):
-                    await client.post(self.path, json={'project': 'P2'})
+                    await client.post(self.path, json={'project': 'P1'},
+                                      headers={**renewed_headers,
+                                               'X-ABIT-Event-ID': 'event-changed-0002'})
+            with core.native_post_operation(
+                self.scope, self.step, target_id=self.target, route_epoch=7
+            ):
+                with self.assertRaises(core.ERPChannelError):
+                    await client.post(self.path, json={'project': 'P2'}, headers=renewed_headers)
             with core.native_post_operation(
                 self.scope, self.step, target_id=self.target, route_epoch=8
             ):
                 with self.assertRaises(core.ERPChannelError):
-                    await client.post(self.path, json={'project': 'P1'})
+                    await client.post(self.path, json={'project': 'P1'}, headers=renewed_headers)
         row = sqlite3.connect(self.ledger).execute(
             'SELECT phase,request_id,route_epoch FROM native_post_v2'
         ).fetchone()
         self.assertEqual(row, ('confirmed', frames[0]['id'], 7))
+        first_headers = json.loads(sqlite3.connect(self.ledger).execute(
+            'SELECT request_headers FROM native_post_v2'
+        ).fetchone()[0])
+        self.assertEqual(first_headers['x-abit-timestamp'], original_headers['X-ABIT-Timestamp'])
+        self.assertEqual(first_headers['x-abit-signature'], original_headers['X-ABIT-Signature'])
 
     async def test_core_lost_reply_is_durable_uncertain_and_never_reissued(self):
         channel = self.core_channel(timeout=0.05)
@@ -707,6 +724,11 @@ class DurableNativePost(unittest.IsolatedAsyncioTestCase):
                 frames.append(json.loads(raw))
 
         channel._connection = core._Connection(Blackhole())
+        original_headers = {'X-ABIT-Timestamp': '1796225000',
+                            'X-ABIT-Signature': 'a' * 64,
+                            'X-ABIT-Event-ID': 'event-original-0001'}
+        renewed_headers = {**original_headers, 'X-ABIT-Timestamp': '1796227000',
+                           'X-ABIT-Signature': 'b' * 64}
         async with httpx.AsyncClient(
             transport=channel.transport(), base_url='https://erp.abit.ai',
         ) as client:
@@ -714,7 +736,7 @@ class DurableNativePost(unittest.IsolatedAsyncioTestCase):
                 self.scope, self.step, target_id=self.target, route_epoch=7
             ):
                 with self.assertRaises(core.ERPChannelError) as failure:
-                    await client.post(self.path, json={'project': 'P1'})
+                    await client.post(self.path, json={'project': 'P1'}, headers=original_headers)
             self.assertTrue(failure.exception.outcome_uncertain)
         self.assertEqual(len(frames), 1)
         replacement = self.core_channel()
@@ -726,7 +748,7 @@ class DurableNativePost(unittest.IsolatedAsyncioTestCase):
                 self.scope, self.step, target_id=self.target, route_epoch=7
             ):
                 with self.assertRaises(core.ERPChannelError) as repeated:
-                    await client.post(self.path, json={'project': 'P1'})
+                    await client.post(self.path, json={'project': 'P1'}, headers=renewed_headers)
             self.assertTrue(repeated.exception.outcome_uncertain)
         self.assertEqual(len(frames), 1)
         self.assertEqual(

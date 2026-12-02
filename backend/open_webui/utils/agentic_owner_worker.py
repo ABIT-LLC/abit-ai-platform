@@ -38,7 +38,7 @@ def native_step(kind, *identity):
 
 
 @contextmanager
-def native_original_scope(original_scope_id, *, target_id, route_epoch):
+def native_original_scope(original_scope_id, *, target_id, route_epoch, bootstrap=False):
     """Carry one exact event, invocation, or signed gateway call into its POSTs."""
     from open_webui import owner_route_only
 
@@ -49,14 +49,21 @@ def native_original_scope(original_scope_id, *, target_id, route_epoch):
             or not _NATIVE_ID.fullmatch(original_scope_id)
             or not isinstance(target_id, str)
             or type(route_epoch) is not int or route_epoch < 1
+            or type(bootstrap) is not bool
             or _NATIVE_ORIGINAL.get() is not None):
         raise WorkerHeld('Exact native original identity is unavailable')
-    _, trust = _boundary()
+    path, trust = _boundary()
     if trust['target_id'] != target_id:
         raise WorkerHeld('Native original target differs from source pin')
+    if bootstrap:
+        pending = _pending_event(path, trust)
+        if (pending is None or pending['event_id'] != original_scope_id
+                or pending['type'] != 'project.changed'
+                or pending['route_binding']['route_epoch'] != route_epoch):
+            raise WorkerHeld('First private Project event is unavailable')
     # Existing signed call receipts remain readable after a route is held.
     # New native effects recheck the enabled epoch in native_post_step.
-    token = _NATIVE_ORIGINAL.set((original_scope_id, target_id, route_epoch))
+    token = _NATIVE_ORIGINAL.set((original_scope_id, target_id, route_epoch, bootstrap))
     try:
         yield
     finally:
@@ -76,7 +83,7 @@ def native_post_step(step):
     if trust['target_id'] != original[1]:
         raise WorkerHeld('Native POST target differs from original')
     with ledger.connect(path) as db:
-        route = _route(db, trust)
+        route = _route(db, trust, bootstrap=original[3])
         if route['epoch'] != original[2]:
             raise WorkerHeld('Native POST route epoch changed')
     from open_webui.utils.agentic_erp_channel import native_post_operation
@@ -94,7 +101,7 @@ def _boundary():
     return owner_route_only.APPROVED_LEDGER_PATH, trust
 
 
-def _route(db, trust):
+def _route(db, trust, *, bootstrap=False):
     route = db.execute(
         'SELECT owner,target_id,epoch,state FROM owner_route WHERE owner=?',
         (trust['owner_id'],),
@@ -104,9 +111,15 @@ def _route(db, trust):
         (trust['project_id'],),
     )}
     if (route is None or route['state'] != 'enabled'
-            or route['target_id'] != trust['target_id']
-            or owners not in (set(), {trust['owner_id']})):
+            or route['target_id'] != trust['target_id']):
         raise WorkerHeld('Dedicated Project route or roster is held')
+    if owners != {trust['owner_id']}:
+        if (not bootstrap or owners
+                or db.execute('SELECT 1 FROM governance_invocation WHERE erp_project=? LIMIT 1',
+                              (trust['project_id'],)).fetchone()
+                or db.execute("SELECT 1 FROM governance_inbox WHERE erp_project=? AND state='processed' LIMIT 1",
+                              (trust['project_id'],)).fetchone()):
+            raise WorkerHeld('Dedicated Project roster is unavailable')
     return route
 
 
@@ -117,13 +130,13 @@ async def _private_gate(project, config):
     if project != trust['project_id']:
         raise WorkerHeld('Private ERP gate Project differs from source pin')
     with ledger.connect(path) as db:
-        _route(db, trust)
+        original = _NATIVE_ORIGINAL.get()
+        _route(db, trust, bootstrap=bool(original and original[3]))
     return await primary._gate(project, config)
 
 
 def _pending_event(path, trust):
     with ledger.connect(path) as db:
-        route = _route(db, trust)
         row = db.execute(
             """SELECT * FROM governance_inbox
                WHERE erp_project=? AND state='pending'
@@ -134,6 +147,10 @@ def _pending_event(path, trust):
         return None
     try:
         event = json.loads(row['payload'])
+        if not isinstance(event, dict):
+            raise ValueError('Pinned event body is not an object')
+        with ledger.connect(path) as db:
+            route = _route(db, trust, bootstrap=event.get('type') == 'project.changed')
         binding = event['route_binding']
         if (not isinstance(event, dict)
                 or event['event_id'] != row['event_id']
@@ -149,26 +166,12 @@ def _pending_event(path, trust):
             raise ValueError('Pinned ERP v2 event changed after durable ingress')
     except (KeyError, TypeError, ValueError):
         raise WorkerHeld('Pinned ERP v2 event is unavailable') from None
-    # Project.changed is the sole fresh canary bootstrap: provisioning creates
-    # the first private specialist roster. Every later event needs that roster.
-    with ledger.connect(path) as db:
-        owners = {item[0] for item in db.execute(
-            'SELECT DISTINCT owner_id FROM governance_agent WHERE erp_project=?',
-            (trust['project_id'],),
-        )}
-    if not owners and event['type'] != 'project.changed':
-        raise WorkerHeld('Unprovisioned private Project cannot process this event')
     return event
 
 
 def _queued_invocation(path, trust):
     with ledger.connect(path) as db:
         route = _route(db, trust)
-        if not db.execute(
-            'SELECT 1 FROM governance_agent WHERE erp_project=? AND owner_id=? LIMIT 1',
-            (trust['project_id'], trust['owner_id']),
-        ).fetchone():
-            return None
         row = db.execute(
             """SELECT i.invocation_id,i.target_role,p.route_epoch FROM governance_invocation i
                JOIN owner_route_invocation p ON p.invocation_id=i.invocation_id
@@ -243,7 +246,8 @@ async def process_one_event(app):
 
     _boundary()
     with native_original_scope(event['event_id'], target_id=trust['target_id'],
-                               route_epoch=event['route_binding']['route_epoch']):
+                               route_epoch=event['route_binding']['route_epoch'],
+                               bootstrap=event['type'] == 'project.changed'):
         await process_event(
             event['event_id'], event, config=config, project_gate=_private_gate,
             provision=provision, bridge_factory=ERPBridge, dispatch=dispatch,

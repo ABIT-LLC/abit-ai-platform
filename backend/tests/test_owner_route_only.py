@@ -76,6 +76,9 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
             with gateway.connect(ledger):
                 pass
             ledger.chmod(0o600)
+            private_webui = data / 'webui.db'
+            private_webui.write_bytes(b'isolated fixture app database')
+            private_webui.chmod(0o600)
             token = Path(tmp) / 'control-token-v2'
             token.write_text('x' * 48)
             token.chmod(0o600)
@@ -99,6 +102,10 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
                 before = ledger.stat().st_mtime_ns
                 self.assertEqual(route.require_route_only_startup(values), ledger)
                 self.assertEqual(ledger.stat().st_mtime_ns, before)
+                private_webui.chmod(0o644)
+                with self.assertRaisesRegex(RuntimeError, 'ownership or mode'):
+                    route.require_route_only_startup(values)
+                private_webui.chmod(0o600)
                 for key, wrong in (
                     ('DATA_DIR', str(Path(tmp) / 'other')),
                     ('DATABASE_URL', 'sqlite:////tmp/other.db'),
@@ -137,6 +144,33 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
                     db.execute('ALTER TABLE owner_route ADD COLUMN bypass TEXT')
                 with self.assertRaisesRegex(RuntimeError, 'installed fence differs'):
                     route.require_route_only_startup(values)
+
+    def test_private_webui_store_is_not_old_primary_inode(self):
+        with tempfile.TemporaryDirectory(prefix='private-webui-', dir=os.environ['TMPDIR']) as tmp:
+            home = Path(tmp)
+            old = home / 'old' / 'agentic-governance.sqlite'
+            old.parent.mkdir(mode=0o700)
+            old.write_bytes(b'old ledger')
+            old_db = old.parent / 'webui.db'
+            old_db.write_bytes(b'old app database')
+            private = home / 'private' / 'agentic-governance.sqlite'
+            private.parent.mkdir(mode=0o700)
+            private.write_bytes(b'private ledger')
+            private_db = private.parent / 'webui.db'
+            private_db.write_bytes(b'private app database')
+            private_db.chmod(0o600)
+            proc = home / 'proc'
+            process = proc / '12345'
+            process.mkdir(parents=True)
+            (process / 'root').symlink_to('/')
+            with patch.multiple(route, APPROVED_LEDGER_PATH=private,
+                                APPROVED_OWNER_UID=os.geteuid(), PROC_ROOT=proc):
+                route._distinct_private_webui(old, 12345)
+                private_db.unlink()
+                os.link(old_db, private_db)
+                private_db.chmod(0o600)
+                with self.assertRaisesRegex(RuntimeError, 'Distinct private'):
+                    route._distinct_private_webui(old, 12345)
 
     def test_future_worker_requires_live_old_primary_process_and_mount_identity(self):
         with tempfile.TemporaryDirectory(prefix='old-primary-', dir=os.environ['TMPDIR']) as tmp:
@@ -210,7 +244,8 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
              patch.object(route, 'require_route_only_startup', return_value=private) as startup, \
              patch.object(gateway, '_v2_event_trust', return_value={}) as trust, \
              patch.object(gateway, 'V2_EVENT_OLD_LEDGER_PATH', old), \
-             patch.object(route, '_running_primary_identity', return_value=snapshot) as process:
+             patch.object(route, '_running_primary_identity', return_value=snapshot) as process, \
+             patch.object(route, '_distinct_private_webui') as private_db:
             with self.assertRaisesRegex(RuntimeError, 'identity is unavailable'):
                 route.require_private_worker_boundary()
             startup.assert_not_called()
@@ -221,7 +256,9 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(route.require_private_worker_boundary(), {})
             startup.assert_called_once()
             trust.assert_called_once()
-            process.assert_called_once_with(old)
+            self.assertEqual(process.call_count, 2)
+            process.assert_any_call(old)
+            private_db.assert_called_once_with(old, snapshot['pid'])
             route.APPROVED_OLD_PRIMARY_IDENTITY = {**snapshot, 'pid': 12346}
             with self.assertRaisesRegex(RuntimeError, 'identity changed'):
                 route.require_private_worker_boundary()

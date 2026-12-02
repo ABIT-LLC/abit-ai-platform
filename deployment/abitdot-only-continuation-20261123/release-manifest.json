@@ -8,20 +8,12 @@
     "historical_erp_records": "preserved; legacy Store is now read-only; six terminal historical records unchanged",
     "independent_review": "pending",
     "legacy_erp_task_controls": "status-only historical view; legacy mutation endpoints return 410 and cannot enqueue or reset work",
-    "nonproduction_task_attempt": {
-      "dispatch_released": true,
-      "project": "PROJ-0091",
-      "result": "ERP 409; project backlog exceeds complete snapshot bound; no invocation created and no provider request submitted",
-      "role": "solution_architect",
-      "status": "Open",
-      "task": "TASK-2026-06487"
-    },
     "operator_recovery": "blocked",
-    "positive_job_bound_scope_proof": "BLOCKED; read-only proof against existing blocked PM invocation returned INVOCATION_INELIGIBLE; no provider request submitted. TASK-2026-06487 was not dispatched because ERP rejected WorkPacket construction: project backlog exceeds complete snapshot bound. No eligible queued/running invocation was available.",
+    "positive_job_bound_scope_proof": "BLOCKED; no approved ABIT-ORCH-21 eligible invocation with authenticated owner-scoped readback has been verified; do not submit a provider request as an acceptance probe",
     "production_deployment": false,
     "relay_service_health": "healthy/authenticated/target-ready on port 8810",
     "sandbox_network_namespace_test": "blocked; bwrap cannot configure loopback in delegated mcpdev test cgroup (CAP_NET_ADMIN/AppArmor user-namespace policy)",
-    "successor_idle": "no eligible task dispatched; PROJ-0202 is fenced by the uncertain original TASK-2026-06448 and unreleased backlog; PROJ-0201 has an active execution-finished lane; PROJ-0091 architecture packet is blocked by complete-backlog snapshot bound"
+    "successor_idle": "BLOCKED; no ABIT-ORCH-21 successor dispatch is authorized until fresh owner-scoped eligibility, native ERP dependency readback and signed release authorization are verified; unrelated ERP tasks are excluded as fixtures"
   },
   "base_commit": "7b633c8d4fa37e1ac8093fa533612d7fe62d2722",
   "branch": "release/abitdot-only-continuation-20261123",
@@ -910,7 +902,6 @@
     }
   ],
   "historical_data": {
-    "TASK-2026-06448": "preserve its uncertain original request identity and receipts; never replay and never use as an acceptance fixture",
     "abitdot_primary_sqlite": "preserve",
     "agentic_governance_sqlite": "preserve",
     "aibit_chatgpt_relay_sqlite": "preserve",

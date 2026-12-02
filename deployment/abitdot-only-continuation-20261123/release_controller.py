@@ -58,12 +58,15 @@ V2_SOURCE_PATHS = {
     "core_worker_launcher": "deployment/linux/abit-ai/run-owner-worker-v2.py",
     "core_unit": "deployment/linux/abit-ai/abit-ai-owner-route-v2.service",
     "core_worker_unit": "deployment/linux/abit-ai/abit-ai-owner-worker-v2.service",
+    "core_operator": "deployment/linux/abit-ai/owner-route-v2-core-operator.py",
+    "operator_transport": "deployment/abitdot-only-continuation-20261123/v2_operator_transport.py",
     "erp_client": "deployment/linux/abit-ai/agentic-gateway/erp_channel_client_v2.py",
     "erp_config_contract": "deployment/linux/abit-ai/agentic-gateway/erp_channel_v2-config.schema.json",
     "erp_unit": "deployment/linux/abit-ai/abit-erp-agentic-channel-v2.service",
     "erp_launcher": "deployment/linux/abit-ai/agentic-gateway/run_client_v2.py",
     "erp_stop": "deployment/linux/abit-ai/agentic-gateway/stop_client_v2.py",
-    "proxy": "deployment/linux/abit-ai/owner-route-v2-proxy.conf",
+    "proxy": "deployment/linux/abit-ai/owner-route-v2-proxy-active.conf",
+    "proxy_held": "deployment/linux/abit-ai/owner-route-v2-proxy.conf",
     "erp_rollback_plan": "deployment/linux/abit-ai/owner-route-v2-erp-rollback.json",
     "activation_contract": "deployment/linux/abit-ai/owner-route-v2-operator-contract.json",
 }
@@ -93,12 +96,12 @@ V2_ROLLBACK_SEQUENCE = (
     "verify_old_primary_and_legacy_erp_channel_still_running",
 )
 V2_EVENT_HTTP_PROXY_CONTRACT = {
-    "source_state": "held_no_upstream",
+    "source_state": "active_candidate_requires_signed_vhost",
     "path": "/api/v1/agentic/events/v2",
     "method": "POST",
     "tls_client_verify": "SUCCESS",
-    "tls_client_ca_sha256": None,
-    "client_certificate_sha256": None,
+    "tls_client_ca_sha256": "manifest-pinned",
+    "client_certificate_sha256": "manifest-pinned",
     "core_upstream": "http://127.0.0.1:8891/api/v1/agentic/events/v2",
     "forward_headers": ["X-ABIT-Timestamp", "X-ABIT-Event-ID", "X-ABIT-Signature"],
     "forward_body": "unmodified",
@@ -178,6 +181,9 @@ APPROVED_TRUST_DIR: Path | None = None
 APPROVED_TRUST_OWNER_UID = 0
 APPROVED_RECEIPT_KEY_SHA256: dict[str, str] = {}
 APPROVED_CORE_ACTIVATION = None
+# Source-reviewed operator transport for the separate v2 final epoch CAS.
+# No CLI argument, environment variable or test callback may set production authority.
+APPROVED_V2_ACTIVATION = None
 
 
 class ReleaseBlocked(RuntimeError):
@@ -572,12 +578,15 @@ def verify_v2_release_plan(manifest: dict) -> dict:
     core_keys = ("owner_id", "target_id", "connection_hash",
                  "route_epoch", "held_route_epoch",
                  "startup_profile",
-                 "service", "worker_service", "primary_service", "primary_preserved",
+                 "service", "worker_service", "operator_helper_path", "primary_service", "primary_preserved",
                  "primary_lease_snapshot_sha256", "owner_uid", "ledger_path",
                  "webui_database_url", "control_token_path", "erp_config_path",
                  "erp_v2_control_token_path", "event_project_id", "event_route_path",
                  "event_secret_path", "event_secret_sha256", "old_ledger_path",
-                 "old_primary_identity",
+                 "old_primary_identity", "private_webui_db_path",
+                 "old_primary_webui_db_path",
+                 "private_webui_db_backup_sha256",
+                 "private_webui_db_restore_probe_sha256",
                  "signing_key_path", "edge_key_path", "receipt_token_path",
                  "public_trust_path", "listen_host", "listen_port", "http_loopback_only",
                  "dedicated_worker", "trust")
@@ -593,6 +602,8 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or core["startup_profile"] != "owner_route_only"
             or core["service"] != "abit-ai-owner-route-v2.service"
             or core["worker_service"] != "abit-ai-owner-worker-v2.service"
+            or core["operator_helper_path"] !=
+               "/srv/abit-dev-linux/abit-ai/deployment/linux/abit-ai/owner-route-v2-core-operator.py"
             or core["primary_service"] != CORE_SERVICE
             or core["primary_preserved"] is not True
             or not _v2_hash(core["primary_lease_snapshot_sha256"])
@@ -606,9 +617,19 @@ def verify_v2_release_plan(manifest: dict) -> dict:
                                         source_hashes["core_legacy_launcher"])
             or type(core["owner_uid"]) is not int or not 0 <= core["owner_uid"] < 2**31
             or not _remote_absolute_path(core["ledger_path"])
+            or not _remote_absolute_path(core["private_webui_db_path"])
+            or not _remote_absolute_path(core["old_primary_webui_db_path"])
+            or core["private_webui_db_path"] != str(
+                PurePosixPath(core["ledger_path"]).parent / "webui.db")
+            or core["old_primary_webui_db_path"] != str(
+                PurePosixPath(core["old_ledger_path"]).parent / "webui.db")
+            or core["private_webui_db_path"] == core["old_primary_webui_db_path"]
+            or not _v2_hash(core["private_webui_db_backup_sha256"])
+            or not _v2_hash(core["private_webui_db_restore_probe_sha256"])
             or PurePosixPath(core["ledger_path"]).name != "agentic-governance.sqlite"
             or type(core["webui_database_url"]) is not str
-            or not core["webui_database_url"].startswith("sqlite:////")
+            or core["webui_database_url"] !=
+               "sqlite:///" + core["private_webui_db_path"]
             or any(not _remote_absolute_path(core[key]) for key in (
                 "control_token_path", "erp_config_path", "erp_v2_control_token_path",
                 "event_secret_path", "signing_key_path", "edge_key_path",
@@ -632,6 +653,8 @@ def verify_v2_release_plan(manifest: dict) -> dict:
                   "launcher_path", "stop_path", "unit_path", "config_path",
                   "control_token_path", "post_journal_path",
                   "post_journal_backup_sha256",
+                  "event_tls_client_ca_sha256", "event_tls_client_certificate_sha256",
+                  "ssh_config_sha256", "ssh_known_hosts_sha256",
                   "proxy_path", "proxy_http_denied",
                   "module_sha256", "launcher_sha256", "stop_sha256", "unit_sha256",
                   "config_sha256", "control_token_sha256", "proxy_sha256",
@@ -648,6 +671,10 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or guest["endpoint"] != "/api/v1/agentic/erp-channel/v2"
             or guest["proxy_http_denied"] is not True
             or not _v2_hash(guest["post_journal_backup_sha256"])
+            or not _v2_hash(guest["event_tls_client_ca_sha256"])
+            or not _v2_hash(guest["event_tls_client_certificate_sha256"])
+            or not _v2_hash(guest["ssh_config_sha256"])
+            or not _v2_hash(guest["ssh_known_hosts_sha256"])
             or guest["rollback_action"] != "remove_new_v2_only"
             or any(type(guest[key]) is not int for key in (
                 "body_limit", "frame_limit", "concurrency_limit"))
@@ -904,6 +931,17 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             "PRIVATE_WORKER_SCHEMA_ENABLED": True,
             "OWNER_WORKER_ENABLED": True,
         },
+        "core_operator": {
+            "APPROVED_LEDGER_PATH": core["ledger_path"],
+            "APPROVED_OWNER_UID": core["owner_uid"],
+            "APPROVED_OWNER_ID": core["owner_id"],
+            "APPROVED_TARGET_ID": core["target_id"],
+            "APPROVED_CONNECTION_HASH": core["connection_hash"],
+            "APPROVED_KEY_SHA256": trust["signing_public_sha256"],
+            "APPROVED_HELD_EPOCH": core["held_route_epoch"],
+            "APPROVED_FINAL_EPOCH": core["route_epoch"],
+            "APPROVED_RELEASE_ID": manifest["release_id"],
+        },
         "core_gateway": {
             "V2_TARGET_ID": core["target_id"],
             "V2_EVENT_PROJECT_ID": core["event_project_id"],
@@ -950,6 +988,10 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             "APPROVED_ROUTE_EPOCH": core["route_epoch"],
             "V2_UNIT": plan["guest"]["service"],
         },
+        "operator_transport": {
+            "APPROVED_SSH_CONFIG_SHA256": plan["guest"]["ssh_config_sha256"],
+            "APPROVED_SSH_KNOWN_HOSTS_SHA256": plan["guest"]["ssh_known_hosts_sha256"],
+        },
     }
     for label, pins in expected.items():
         path = _safe_release_path(repo, V2_SOURCE_PATHS[label])
@@ -957,18 +999,52 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             actual = _v2_source_literal(path, name)
             if type(actual) is not type(value) or actual != value:
                 raise ReleaseBlocked("owner route v2 source pin differs: " + label + "." + name)
+    held_proxy = _read_regular(
+        _safe_release_path(repo, V2_SOURCE_PATHS["proxy_held"]),
+        1024 * 1024).decode("utf-8")
+    if (held_proxy.count("return 503;") != 2
+            or "proxy_pass" in held_proxy
+            or 'if ($ssl_client_verify != "SUCCESS") { return 403; }' not in held_proxy):
+        raise ReleaseBlocked("owner route v2 held proxy fallback changed")
     proxy = _read_regular(_safe_release_path(repo, V2_SOURCE_PATHS["proxy"]),
                           1024 * 1024).decode("utf-8")
     event_route = proxy.split("location = /api/v1/agentic/events/v2 {")
     event_body = event_route[1].split("\n}", 1)[0] if len(event_route) == 2 else ""
-    if (len(event_route) != 2 or "\n}" not in event_route[1]
-            or 'if ($request_method != "POST") { return 405; }' not in event_body
-            or 'if ($ssl_client_verify != "SUCCESS") { return 403; }' not in event_body
-            or "client_max_body_size 200000;" not in event_body
-            or "return 503;" not in event_body
-            or "proxy_pass" in proxy
-            or "location ^~ /api/v1/agentic/events/v2/ {" not in proxy):
-        raise ReleaseBlocked("owner route v2 HTTP event proxy lacks held exact authenticated POST")
+    channel_route = proxy.split("location = /api/v1/agentic/erp-channel/v2 {")
+    channel_body = channel_route[1].split("\n}", 1)[0] if len(channel_route) == 2 else ""
+    event_required = (
+        'if ($request_method != "POST") { return 405; }',
+        'if ($ssl_client_verify != "SUCCESS") { return 403; }',
+        'client_max_body_size 200000;',
+        'proxy_pass_request_headers off;',
+        'proxy_pass_request_body on;',
+        'proxy_set_header Content-Type $content_type;',
+        'proxy_set_header X-ABIT-Timestamp $http_x_abit_timestamp;',
+        'proxy_set_header X-ABIT-Event-ID $http_x_abit_event_id;',
+        'proxy_set_header X-ABIT-Signature $http_x_abit_signature;',
+        'proxy_pass http://127.0.0.1:8891/api/v1/agentic/events/v2;',
+    )
+    channel_required = (
+        'if ($request_method != "GET") { return 405; }',
+        'if ($http_upgrade != "websocket") { return 403; }',
+        'client_max_body_size 3000000;',
+        'proxy_http_version 1.1;',
+        'proxy_set_header Upgrade $http_upgrade;',
+        'proxy_set_header Connection "upgrade";',
+        'proxy_pass http://127.0.0.1:8891/api/v1/agentic/erp-channel/v2;',
+    )
+    common = ('proxy_request_buffering off;', 'proxy_buffering off;',
+              'proxy_cache off;', 'proxy_redirect off;', 'proxy_next_upstream off;')
+    if (len(event_route) != 2 or len(channel_route) != 2
+            or "\n}" not in event_route[1] or "\n}" not in channel_route[1]
+            or any(event_body.count(item) != 1 for item in (*event_required, *common))
+            or any(channel_body.count(item) != 1 for item in (*channel_required, *common))
+            or proxy.count("proxy_pass http://127.0.0.1:8891/") != 2
+            or "return 503;" in proxy
+            or "proxy_intercept_errors on;" in proxy
+            or "location ^~ /api/v1/agentic/events/v2/ {\n    return 404;\n}" not in proxy
+            or "location ^~ /api/v1/agentic/erp-channel/v2/ {\n    return 404;\n}" not in proxy):
+        raise ReleaseBlocked("owner route v2 active proxy lacks exact authenticated routes")
     client = _safe_release_path(repo, V2_SOURCE_PATHS["erp_client"])
     try:
         literal_strings = {node.value for node in ast.walk(ast.parse(_read_regular(client, 1024 * 1024)))
@@ -1018,11 +1094,11 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
     if (not _v2_exact(operator_contract, contract_keys)
             or operator_contract["schema"] != "abit.orch21.owner-route-v2.operator-contract.v1"
             or operator_contract["status"] !=
-               "held_until_separate_operator_adapter_and_worker_are_reviewed"
+               "held_until_signed_pins_full_operator_adapter_and_receipts"
             or operator_contract["activation_sequence"] != list(V2_ACTIVATION_SEQUENCE)
             or operator_contract["event_http_proxy"] != V2_EVENT_HTTP_PROXY_CONTRACT
             or operator_contract["durable_native_request_replay_gate"] !=
-               "held_until_core_and_guest_reconnect_dedup_are_reviewed"
+               "source_reviewed_requires_live_journal_and_reconnect_probe"
             or operator_contract["rollback_sequence"] != list(V2_ROLLBACK_SEQUENCE)
             or operator_contract["unknown_acknowledgement"] !=
                "hold_and_read_original_command_only"
@@ -1041,6 +1117,14 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
     if (not _v2_exact(core, (*plan["core"], "source_sha256",
                              "lease_preservation_verified", "old_primary_running",
                              "route_held_verified", "held_route_row",
+                             "private_webui_db_private_verified",
+                             "private_webui_db_owner_user_verified",
+                             "private_webui_db_distinct_inode_verified",
+                             "private_webui_db_dev", "private_webui_db_ino",
+                             "old_primary_webui_db_dev",
+                             "old_primary_webui_db_ino",
+                             "private_webui_db_backup_readback_sha256",
+                             "operator_helper_installed_sha256",
                              "provider_connection_verified",
                              "erp_v2_control_token_readback_sha256",
                              "old_project_invisible_verified", "new_ledger_private_verified",
@@ -1055,7 +1139,8 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                              "old_primary_service_pid_verified",
                              "old_primary_pid_stable_during_readback",
                              "old_primary_open_fd_verified",
-                             "worker_old_project_recheck_verified"))
+                             "worker_old_project_recheck_verified",
+                             "worker_dormant_held_verified"))
             or any(type(core[key]) is not type(value) or core[key] != value
                    for key, value in plan["core"].items())
             or core["source_sha256"] != plan["source_sha256"]
@@ -1063,6 +1148,18 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
             or core["old_primary_running"] is not True
             or core["route_held_verified"] is not True
             or core["provider_connection_verified"] is not True
+            or core["private_webui_db_private_verified"] is not True
+            or core["private_webui_db_owner_user_verified"] is not True
+            or core["private_webui_db_distinct_inode_verified"] is not True
+            or any(type(core[key]) is not int or core[key] <= 0 for key in (
+                "private_webui_db_dev", "private_webui_db_ino",
+                "old_primary_webui_db_dev", "old_primary_webui_db_ino"))
+            or (core["private_webui_db_dev"], core["private_webui_db_ino"]) ==
+               (core["old_primary_webui_db_dev"], core["old_primary_webui_db_ino"])
+            or core["private_webui_db_backup_readback_sha256"] !=
+               plan["core"]["private_webui_db_backup_sha256"]
+            or core["operator_helper_installed_sha256"] !=
+               plan["source_sha256"]["core_operator"]
             or not _v2_route_row(core["held_route_row"], plan["core"], "held",
                                   plan["core"]["held_route_epoch"])
             or core["erp_v2_control_token_readback_sha256"] != plan["guest"]["control_token_sha256"]
@@ -1103,7 +1200,8 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
             or core["old_primary_service_pid_verified"] is not True
             or core["old_primary_pid_stable_during_readback"] is not True
             or core["old_primary_open_fd_verified"] is not True
-            or core["worker_old_project_recheck_verified"] is not True):
+            or core["worker_old_project_recheck_verified"] is not True
+            or core["worker_dormant_held_verified"] is not True):
         raise ReleaseBlocked("owner route v2 signed Core owner/lease readback is missing or changed")
     if (not _v2_exact(guest, (*plan["guest"], "channel_connected",
                               "same_session_binding_verified",
@@ -1114,6 +1212,10 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                               "event_http_hmac_rejection_verified",
                               "event_http_exact_post_verified",
                               "event_http_proxy_readback_sha256",
+                              "event_tls_client_ca_readback_sha256",
+                              "event_tls_client_certificate_readback_sha256",
+                              "ssh_config_readback_sha256",
+                              "ssh_known_hosts_readback_sha256",
                               "post_journal_private_verified",
                               "post_journal_schema_sha256",
                               "post_journal_backup_readback_sha256",
@@ -1148,6 +1250,14 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                                "post_journal_confirmed_count",
                                "post_journal_uncertain_count"))
             or not _v2_hash(guest["event_http_proxy_readback_sha256"])
+            or guest["event_tls_client_ca_readback_sha256"] !=
+               plan["guest"]["event_tls_client_ca_sha256"]
+            or guest["event_tls_client_certificate_readback_sha256"] !=
+               plan["guest"]["event_tls_client_certificate_sha256"]
+            or guest["ssh_config_readback_sha256"] !=
+               plan["guest"]["ssh_config_sha256"]
+            or guest["ssh_known_hosts_readback_sha256"] !=
+               plan["guest"]["ssh_known_hosts_sha256"]
             or not _v2_hash(guest["proxy_test_readback_sha256"])
             or type(guest["uncertain_actions"]) is not int or guest["uncertain_actions"] != 0):
         raise ReleaseBlocked("owner route v2 signed guest client/proxy readback is missing or changed")
@@ -1192,6 +1302,27 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                 "v1_outbox_absent", "outbox_project_route_absent"))
             or not _v2_hash(event["route_install_readback_sha256"])):
         raise ReleaseBlocked("owner route v2 ERP event route was not proven before Project creation")
+    core_backup = receipts.get("backup", {}).get("core_private_webui_v2")
+    if (not _v2_exact(core_backup, (
+            "path", "sha256", "restore_probe_sha256", "private_mode",
+            "owner_uid", "owner_user_verified", "distinct_old_inode_verified"))
+            or not _remote_absolute_path(core_backup["path"])
+            or core_backup["sha256"] != plan["core"]["private_webui_db_backup_sha256"]
+            or core_backup["restore_probe_sha256"] !=
+               plan["core"]["private_webui_db_restore_probe_sha256"]
+            or core_backup["private_mode"] != 0o600
+            or type(core_backup["private_mode"]) is not int
+            or core_backup["owner_uid"] != plan["core"]["owner_uid"]
+            or type(core_backup["owner_uid"]) is not int
+            or core_backup["owner_user_verified"] is not True
+            or core_backup["distinct_old_inode_verified"] is not True):
+        raise ReleaseBlocked("owner route v2 private WebUI DB backup/readback is missing")
+    try:
+        core_backup_sha = _v2_regular_sha256(Path(core_backup["path"]))
+    except (OSError, ReleaseBlocked) as error:
+        raise ReleaseBlocked("owner route v2 private WebUI DB backup is unavailable") from error
+    if core_backup_sha != core_backup["sha256"]:
+        raise ReleaseBlocked("owner route v2 private WebUI DB backup bytes changed")
     backup = receipts.get("backup", {}).get("erp_site_v2")
     backup_keys = ("host_id", "site_id", "before_snapshot_sha256",
                    "restore_probe_sha256", "artifacts", "stopped_writer_consistent",
@@ -1489,10 +1620,8 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
     protocol_v2 = (manifest.get("execution_architecture") or {}).get(
         "owner_route_protocol") == 2
     if protocol_v2:
-        # The old stop/start adapter cannot transfer the separate ledger,
-        # owner epoch, ERP event route, or three-image rollback. A reviewed
-        # v2 operator adapter and worker contract are not yet implemented.
-        blockers.append("approved separate owner-route v2 activation/rollback adapter is unavailable")
+        if APPROVED_V2_ACTIVATION is None:
+            blockers.append("approved separate owner-route v2 activation/rollback adapter is unavailable")
     elif APPROVED_CORE_ACTIVATION is None:
         blockers.append("approved authenticated Core-only activation adapter is unavailable")
     if check_services:
@@ -2081,6 +2210,413 @@ class ManifestFileApplier:
                 temp.unlink()
 
 
+def _v2_equal(actual, expected) -> bool:
+    try:
+        return canonical_json(actual) == canonical_json(expected)
+    except (TypeError, ValueError):
+        return False
+
+
+def _v2_enable_command(manifest: dict, digest: str, commit: str,
+                       operator_id: str, maintenance_epoch: int) -> dict:
+    plan = verify_v2_release_plan(manifest)
+    core = plan["core"]
+    route = {
+        "owner": core["owner_id"],
+        "connection_hash": core["connection_hash"],
+        "target_id": core["target_id"],
+        "key_sha256": core["trust"]["signing_public_sha256"],
+        "state": "enabled",
+        "expected_epoch": core["held_route_epoch"],
+    }
+    identity = {"release_id": manifest["release_id"], "manifest_sha256": digest,
+                "commit": commit, "operator_id": operator_id,
+                "maintenance_epoch": maintenance_epoch, "route": route}
+    route["command_id"] = "orch21-v2-" + sha256_bytes(canonical_json(identity))
+    return {"schema": "abit.orch21.owner-route-v2.operator-command.v1", **identity}
+
+
+def _v2_guest_journal_baseline(guest: dict, signed_guest: dict) -> dict:
+    return {
+        "path": guest["post_journal_path"],
+        "private_verified": True,
+        "schema_sha256": signed_guest["post_journal_schema_sha256"],
+        "backup_readback_sha256": guest["post_journal_backup_sha256"],
+        "prepared_count": 0, "sent_count": 0,
+        "confirmed_count": 0, "uncertain_count": 0,
+    }
+
+
+def _v2_private_webui_db_state(core: dict, signed_core: dict) -> dict:
+    return {
+        "path": core["private_webui_db_path"],
+        "old_primary_path": core["old_primary_webui_db_path"],
+        "owner_uid": core["owner_uid"], "mode": 0o600,
+        "private_dev": signed_core["private_webui_db_dev"],
+        "private_ino": signed_core["private_webui_db_ino"],
+        "old_primary_dev": signed_core["old_primary_webui_db_dev"],
+        "old_primary_ino": signed_core["old_primary_webui_db_ino"],
+        "owner_user_verified": True, "distinct_inode_verified": True,
+        "backup_sha256": core["private_webui_db_backup_sha256"],
+    }
+
+
+def _v2_deployed_identity(manifest: dict, digest: str, commit: str) -> dict:
+    plan = verify_v2_release_plan(manifest)
+    core, guest = plan["core"], plan["guest"]
+    return {
+        "release_id": manifest["release_id"], "manifest_sha256": digest,
+        "commit": commit,
+        "owner_route": {
+            "owner": core["owner_id"], "connection_hash": core["connection_hash"],
+            "target_id": core["target_id"],
+            "key_sha256": core["trust"]["signing_public_sha256"],
+            "epoch": core["route_epoch"], "state": "enabled",
+        },
+        "old_primary_identity": core["old_primary_identity"],
+        "private_webui_db_path": core["private_webui_db_path"],
+        "private_webui_db_backup_sha256": core["private_webui_db_backup_sha256"],
+        "primary_running": True, "legacy_channel_running": True,
+        "core_service": core["service"], "core_worker_service": core["worker_service"],
+        "guest_service": guest["service"], "guest_post_journal_path": guest["post_journal_path"],
+        "erp_app_commit": manifest["native_erp_deployment"]["app_commit"],
+        "erp_app_tree": manifest["native_erp_deployment"]["app_tree"],
+        "source_sha256": plan["source_sha256"],
+        "images": plan["images"], "containers": plan["containers"],
+        "site": plan["site"],
+    }
+
+
+def _v2_verify_command_ack(receipts_dir: Path, trust_dir: Path, manifest: dict,
+                           digest: str, commit: str, command: dict,
+                           resulting_route: dict, *, phase: str) -> str:
+    ack_path = receipts_dir / (manifest["release_id"] + ".v2-" + phase + ".json")
+    ack, ack_sha = verify_signed_receipt(
+        ack_path, _trusted_key(trust_dir, "operator_recovery"),
+        kind="operator_recovery", manifest_sha256=digest, commit=commit,
+        include_envelope_sha256=True)
+    expected_ack = {
+        "schema": "abit.dot-only.release-receipt.v1",
+        "kind": "operator_recovery", "status": "accepted",
+        "manifest_sha256": digest, "commit": commit,
+        "release_id": manifest["release_id"],
+        "attestation_type": "v2_owner_route_" + phase + "_ack",
+        "command_sha256": sha256_bytes(canonical_json(command)),
+        "command_id": command["route"]["command_id"],
+        "resulting_route": resulting_route,
+        "original_request_replayed": False,
+    }
+    if not _v2_equal(ack, expected_ack):
+        raise ReleaseBlocked("owner route v2 signed " + phase + " acknowledgement changed")
+    return ack_sha
+
+
+def apply_v2_release(manifest_path: Path, expected_sha256: str, receipts_dir: Path,
+                     trust_dir: Path, source_root: Path, *, actions,
+                     check_services: bool = True) -> dict:
+    """Enable only the already staged private owner route under one exact CAS.
+
+    The approved action transport must make one Core operator_cas call using
+    command["route"] and write its signed acknowledgement to the fixed path.
+    Unknown outcomes hold the journal. This never invokes legacy stop/start,
+    installs ERP images, creates a Project, or replays a native POST.
+    """
+    if APPROVED_V2_ACTIVATION is None or actions is not APPROVED_V2_ACTIVATION:
+        raise ReleaseBlocked("approved separate owner-route v2 activation/rollback adapter is unavailable")
+    result = preflight(manifest_path, expected_sha256, receipts_dir, trust_dir,
+                       source_root, check_services=check_services)
+    if not result["ready"]:
+        raise ReleaseBlocked("release preflight blocked: " + "; ".join(result["blockers"]))
+    manifest, digest = load_manifest(manifest_path, expected_sha256)
+    plan = verify_v2_release_plan(manifest)
+    commit = verify_source_identity(manifest, source_root)
+    if commit != result["commit"]:
+        raise ReleaseBlocked("owner route v2 source changed after preflight")
+    verify_v2_release_sources(manifest, source_root)
+    required, blockers = _verify_required_receipts(
+        manifest, digest, receipts_dir, trust_dir, commit)
+    if blockers:
+        raise ReleaseBlocked("owner route v2 signed evidence changed: " + "; ".join(blockers))
+    verify_v2_release_readbacks(required, manifest)
+    operator = required["operator_recovery"]
+    if operator.get("release_id") != manifest["release_id"]:
+        raise ReleaseBlocked("owner route v2 operator release ID changed")
+    operator_id, maintenance_epoch = operator_binding(operator)
+    core, guest = plan["core"], plan["guest"]
+    signed_guest = required["erp_channel_client"]["owner_route_v2_readback"]
+    signed_core = required["operator_recovery"]["owner_route_v2_readback"]
+    expected_journal = _v2_guest_journal_baseline(guest, signed_guest)
+    expected_private_db = _v2_private_webui_db_state(core, signed_core)
+    if (not _v2_equal(actions.read_old_primary_identity(), core["old_primary_identity"])
+            or not _v2_equal(actions.read_private_webui_db(), expected_private_db)
+            or not _v2_route_row(actions.read_owner_route(), core, "held",
+                                  core["held_route_epoch"])
+            or not _v2_equal(actions.read_guest_post_journal(), expected_journal)):
+        raise ReleaseBlocked("owner route v2 prepared primary/route/guest journal drift")
+    command = _v2_enable_command(manifest, digest, commit, operator_id, maintenance_epoch)
+    command_id = command["route"]["command_id"]
+    journal = ReleaseJournal(
+        receipts_dir / (manifest["release_id"] + ".v2-activation.journal.jsonl"),
+        digest, commit, manifest["release_id"])
+    try:
+        journal.record("v2_prepared_verified",
+                       held_epoch=core["held_route_epoch"],
+                       final_epoch=core["route_epoch"],
+                       old_primary_identity_sha256=sha256_bytes(
+                           canonical_json(core["old_primary_identity"])),
+                       guest_journal_backup_sha256=guest["post_journal_backup_sha256"])
+        journal.record("v2_enable_intent", command_id=command_id,
+                       command_sha256=sha256_bytes(canonical_json(command)))
+        if actions.enable_owner_route(command) is not True:
+            raise ReleaseBlocked("owner route v2 enable was not acknowledged")
+        expected_row = _v2_deployed_identity(manifest, digest, commit)["owner_route"]
+        ack_sha = _v2_verify_command_ack(
+            receipts_dir, trust_dir, manifest, digest, commit,
+            command, expected_row, phase="enable")
+        journal.record("v2_enable_ack_verified", command_id=command_id,
+                       signed_envelope_sha256=ack_sha)
+        if (not _v2_route_row(actions.read_owner_route(), core, "enabled",
+                              core["route_epoch"])
+                or not _v2_equal(actions.read_old_primary_identity(),
+                                 core["old_primary_identity"])
+                or not _v2_equal(actions.read_private_webui_db(), expected_private_db)
+                or not _v2_equal(actions.read_guest_post_journal(), expected_journal)):
+            raise ReleaseBlocked("owner route v2 post-CAS primary/route/guest journal drift")
+        deployed = actions.read_deployed_v2_identity()
+        expected_deployed = _v2_deployed_identity(manifest, digest, commit)
+        if not _v2_equal(deployed, expected_deployed):
+            raise ReleaseBlocked("owner route v2 deployed identity is incomplete or changed")
+        journal.record("v2_deployment_verified",
+                       identity_sha256=sha256_bytes(canonical_json(deployed)))
+        journal.record("v2_deployed_pending_canary", command_id=command_id)
+        return {"release_id": manifest["release_id"], "commit": commit,
+                "manifest_sha256": digest, "route_epoch": core["route_epoch"],
+                "journal": str(journal.path), "acceptance_pending": True}
+    except Exception as error:
+        journal.record("held_for_operator_reconciliation", reason=type(error).__name__)
+        raise ReleaseBlocked(
+            "owner route v2 outcome held for approved operator reconciliation; "
+            "no command or native request was replayed; journal=" + str(journal.path)) from error
+    finally:
+        journal.close()
+
+
+def verify_v2_activation_journal(path: Path, receipts_dir: Path, trust_dir: Path,
+                                 manifest: dict, digest: str, commit: str,
+                                 operator: dict) -> str:
+    """Accept only the one fully acknowledged enable command, never an unknown."""
+    plan = verify_v2_release_plan(manifest)
+    core, guest = plan["core"], plan["guest"]
+    operator_id, maintenance_epoch = operator_binding(operator)
+    command = _v2_enable_command(manifest, digest, commit, operator_id, maintenance_epoch)
+    command_id = command["route"]["command_id"]
+    ack_sha = _v2_verify_command_ack(
+        receipts_dir, trust_dir, manifest, digest, commit, command,
+        _v2_deployed_identity(manifest, digest, commit)["owner_route"],
+        phase="enable")
+    raw = _read_release_journal(path)
+    expected = [
+        ("opened", {"manifest_sha256": digest, "commit": commit,
+                    "release_id": manifest["release_id"]}),
+        ("v2_prepared_verified", {
+            "held_epoch": core["held_route_epoch"], "final_epoch": core["route_epoch"],
+            "old_primary_identity_sha256": sha256_bytes(
+                canonical_json(core["old_primary_identity"])),
+            "guest_journal_backup_sha256": guest["post_journal_backup_sha256"],
+        }),
+        ("v2_enable_intent", {
+            "command_id": command_id,
+            "command_sha256": sha256_bytes(canonical_json(command)),
+        }),
+        ("v2_enable_ack_verified", {
+            "command_id": command_id, "signed_envelope_sha256": ack_sha,
+        }),
+        ("v2_deployment_verified", {
+            "identity_sha256": sha256_bytes(canonical_json(
+                _v2_deployed_identity(manifest, digest, commit))),
+        }),
+        ("v2_deployed_pending_canary", {"command_id": command_id}),
+    ]
+    lines = raw.splitlines()
+    if len(lines) != len(expected):
+        raise ReleaseBlocked("owner route v2 activation journal has unknown or incomplete outcome")
+    try:
+        entries = [json.loads(line, object_pairs_hook=_unique_object) for line in lines]
+    except (UnicodeDecodeError, ValueError) as error:
+        raise ReleaseBlocked("owner route v2 activation journal is invalid") from error
+    for entry, (phase, fields) in zip(entries, expected):
+        if (type(entry) is not dict or entry.get("phase") != phase
+                or type(entry.get("at_ns")) is not int or entry["at_ns"] <= 0
+                or not _v2_equal(
+                    {key: value for key, value in entry.items() if key != "at_ns"},
+                    {"phase": phase, **fields})):
+            raise ReleaseBlocked("owner route v2 activation journal differs: " + phase)
+    return sha256_bytes(raw)
+
+
+def _v2_hold_command(manifest: dict, digest: str, commit: str,
+                     operator_id: str, maintenance_epoch: int,
+                     activation_journal_sha256: str) -> dict:
+    core = verify_v2_release_plan(manifest)["core"]
+    route = {
+        "owner": core["owner_id"], "connection_hash": core["connection_hash"],
+        "target_id": core["target_id"],
+        "key_sha256": core["trust"]["signing_public_sha256"],
+        "state": "held", "expected_epoch": core["route_epoch"],
+    }
+    identity = {
+        "release_id": manifest["release_id"], "manifest_sha256": digest,
+        "commit": commit, "operator_id": operator_id,
+        "maintenance_epoch": maintenance_epoch,
+        "activation_journal_sha256": activation_journal_sha256,
+        "route": route,
+    }
+    route["command_id"] = "orch21-v2-hold-" + sha256_bytes(canonical_json(identity))
+    return {"schema": "abit.orch21.owner-route-v2.operator-command.v1", **identity}
+
+
+def _v2_journal_snapshot(value: dict, guest: dict) -> bool:
+    counts = value.get("row_counts") if type(value) is dict else None
+    if (not _v2_exact(value, ("path", "artifact_path", "artifact_sha256",
+                              "rows_sha256", "row_counts", "private_verified",
+                              "stopped_writer_verified"))
+            or value["path"] != guest["post_journal_path"]
+            or not _remote_absolute_path(value["artifact_path"])
+            or not _v2_hash(value["artifact_sha256"])
+            or not _v2_hash(value["rows_sha256"])
+            or value["private_verified"] is not True
+            or value["stopped_writer_verified"] is not True
+            or not _v2_exact(counts, ("prepared", "sent", "confirmed", "uncertain"))
+            or any(type(item) is not int or item < 0 for item in counts.values())):
+        return False
+    try:
+        return _v2_regular_sha256(Path(value["artifact_path"])) == value["artifact_sha256"]
+    except (OSError, ReleaseBlocked):
+        return False
+
+
+def rollback_v2_release(manifest_path: Path, expected_sha256: str,
+                        receipts_dir: Path, trust_dir: Path, source_root: Path,
+                        *, actions) -> dict:
+    """Explicit signed rollback; unknown effects hold, and the guest journal survives."""
+    if APPROVED_V2_ACTIVATION is None or actions is not APPROVED_V2_ACTIVATION:
+        raise ReleaseBlocked("approved separate owner-route v2 activation/rollback adapter is unavailable")
+    manifest, digest = load_manifest(manifest_path, expected_sha256)
+    plan = verify_v2_release_plan(manifest)
+    commit = verify_source_identity(manifest, source_root)
+    verify_v2_release_sources(manifest, source_root)
+    try:
+        operator = verify_signed_receipt(
+            receipts_dir / "operator_recovery.json",
+            _trusted_key(trust_dir, "operator_recovery"),
+            kind="operator_recovery", manifest_sha256=digest, commit=commit)
+        operator_id, maintenance_epoch = operator_binding(operator)
+        activation_journal = receipts_dir / (
+            manifest["release_id"] + ".v2-activation.journal.jsonl")
+        activation_sha = verify_v2_activation_journal(
+            activation_journal, receipts_dir, trust_dir,
+            manifest, digest, commit, operator)
+        approval = verify_signed_receipt(
+            receipts_dir / (manifest["release_id"] + ".v2-rollback-approval.json"),
+            _trusted_key(trust_dir, "release_approval"),
+            kind="release_approval", manifest_sha256=digest, commit=commit)
+    except (OSError, ValueError, ReleaseBlocked) as error:
+        raise ReleaseBlocked("owner route v2 signed rollback evidence is incomplete") from error
+    core, guest = plan["core"], plan["guest"]
+    expected_approval = {
+        "schema": "abit.dot-only.release-receipt.v1",
+        "kind": "release_approval", "status": "approved",
+        "manifest_sha256": digest, "commit": commit,
+        "release_id": manifest["release_id"],
+        "attestation_type": "v2_manual_rollback",
+        "activation_journal_sha256": activation_sha,
+        "owner_id": core["owner_id"], "target_id": core["target_id"],
+        "expected_epoch": core["route_epoch"],
+        "original_request_replayed": False,
+    }
+    if not _v2_equal(approval, expected_approval):
+        raise ReleaseBlocked("owner route v2 signed rollback approval differs")
+    if (not _v2_route_row(actions.read_owner_route(), core, "enabled", core["route_epoch"])
+            or not _v2_equal(actions.read_old_primary_identity(),
+                             core["old_primary_identity"])):
+        raise ReleaseBlocked("owner route v2 rollback starting identity drift")
+    command = _v2_hold_command(manifest, digest, commit, operator_id,
+                               maintenance_epoch, activation_sha)
+    command_id = command["route"]["command_id"]
+    journal = ReleaseJournal(
+        receipts_dir / (manifest["release_id"] + ".v2-rollback.journal.jsonl"),
+        digest, commit, manifest["release_id"])
+    try:
+        journal.record("v2_hold_intent", command_id=command_id,
+                       command_sha256=sha256_bytes(canonical_json(command)))
+        if actions.hold_owner_route(command) is not True:
+            raise ReleaseBlocked("owner route v2 hold was not acknowledged")
+        held_row = {
+            "owner": core["owner_id"], "connection_hash": core["connection_hash"],
+            "target_id": core["target_id"],
+            "key_sha256": core["trust"]["signing_public_sha256"],
+            "epoch": core["route_epoch"] + 1, "state": "held",
+        }
+        ack_sha = _v2_verify_command_ack(
+            receipts_dir, trust_dir, manifest, digest, commit,
+            command, held_row, phase="hold")
+        if not _v2_route_row(actions.read_owner_route(), core, "held",
+                              core["route_epoch"] + 1):
+            raise ReleaseBlocked("owner route v2 hold readback differs")
+        journal.record("v2_hold_ack_verified", command_id=command_id,
+                       signed_envelope_sha256=ack_sha)
+        services = (core["worker_service"], guest["service"], core["service"])
+        journal.record("v2_stop_new_services_intent", services=list(services))
+        if actions.stop_new_v2_services(services) is not True:
+            raise ReleaseBlocked("owner route v2 new-service stop was not acknowledged")
+        if not _v2_equal(actions.read_new_v2_services(),
+                         {service: "inactive" for service in services}):
+            raise ReleaseBlocked("owner route v2 new-service stop readback differs")
+        journal.record("v2_stop_new_services_verified", services=list(services))
+        snapshot = actions.snapshot_latest_guest_post_journal()
+        if not _v2_journal_snapshot(snapshot, guest):
+            raise ReleaseBlocked("owner route v2 latest guest journal was not preserved")
+        journal.record("v2_latest_guest_journal_preserved",
+                       artifact_sha256=snapshot["artifact_sha256"],
+                       rows_sha256=snapshot["rows_sha256"],
+                       row_counts=snapshot["row_counts"])
+        journal.record("v2_restore_images_intent",
+                       image_roles=sorted(V2_ERP_IMAGE_ROLES))
+        if actions.restore_erp_images(plan["images"]) is not True:
+            raise ReleaseBlocked("owner route v2 ERP image restore was not acknowledged")
+        expected_rollback = {
+            "owner_route": held_row,
+            "old_primary_identity": core["old_primary_identity"],
+            "primary_running": True, "legacy_channel_running": True,
+            "images": {role: item["rollback_sha256"]
+                       for role, item in plan["images"].items()},
+            "containers": {role: item["rollback_image_sha256"]
+                           for role, item in plan["containers"].items()},
+            "site_records_preserved": True,
+            "guest_post_journal_rows_sha256": snapshot["rows_sha256"],
+        }
+        observed = actions.read_v2_rollback_state()
+        if (not _v2_equal(observed, expected_rollback)
+                or not _v2_equal(actions.read_old_primary_identity(),
+                                 core["old_primary_identity"])
+                or not _v2_equal(actions.read_guest_post_journal_rows(), {
+                    "rows_sha256": snapshot["rows_sha256"],
+                    "row_counts": snapshot["row_counts"]})):
+            raise ReleaseBlocked("owner route v2 rollback readback differs")
+        journal.record("v2_rollback_verified",
+                       readback_sha256=sha256_bytes(canonical_json(observed)))
+        return {"release_id": manifest["release_id"], "commit": commit,
+                "manifest_sha256": digest, "route_held_epoch": core["route_epoch"] + 1,
+                "journal": str(journal.path), "uncertain_native_rows_preserved": True}
+    except Exception as error:
+        journal.record("held_for_operator_reconciliation", reason=type(error).__name__)
+        raise ReleaseBlocked(
+            "owner route v2 rollback held for approved operator reconciliation; "
+            "no command or native request was replayed; journal=" + str(journal.path)) from error
+    finally:
+        journal.close()
+
+
 def apply_release(manifest_path: Path, expected_sha256: str, receipts_dir: Path, public_key_path: Path,
                   source_root: Path, *, actions, check_services: bool = True):
     """Use only an approved injected Core operator adapter; hold every unknown outcome.
@@ -2163,9 +2699,18 @@ def main():
     parser.add_argument("--apply", action="store_true")
     args = parser.parse_args()
     if args.apply:
-        raise SystemExit("No approved operator adapter is configured in this release package; deployment remains blocked.")
+        if APPROVED_V2_ACTIVATION is None:
+            raise SystemExit("No approved operator adapter is configured in this release package; deployment remains blocked.")
+        manifest, _ = load_manifest(args.manifest, args.manifest_sha256)
+        if (manifest.get("execution_architecture") or {}).get("owner_route_protocol") != 2:
+            raise SystemExit("The approved v2 adapter cannot use the legacy Core stop/start release")
+        result = apply_v2_release(
+            args.manifest, args.manifest_sha256, args.receipts_dir,
+            args.public_key, args.source_root, actions=APPROVED_V2_ACTIVATION)
+        print(json.dumps(result, sort_keys=True, indent=2))
+        return 0
     if not args.preflight:
-        parser.error("choose --preflight; --apply requires the separately approved IT operator adapter")
+        parser.error("choose --preflight or the source-approved v2 --apply route")
     result = preflight(args.manifest, args.manifest_sha256, args.receipts_dir,
                        args.public_key, args.source_root)
     print(json.dumps(result, sort_keys=True, indent=2))

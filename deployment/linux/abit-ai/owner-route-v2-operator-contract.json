@@ -1,6 +1,6 @@
 {
   "schema": "abit.orch21.owner-route-v2.operator-contract.v1",
-  "status": "held_until_separate_operator_adapter_and_worker_are_reviewed",
+  "status": "held_until_signed_pins_full_operator_adapter_and_receipts",
   "activation_sequence": [
     "verify_exact_source_and_signed_role_receipts",
     "prove_old_primary_pid_start_cmdline_launcher_and_open_ledger",
@@ -32,12 +32,12 @@
   "automatic_replay_allowed": false,
   "self_signed_qa_or_release_allowed": false,
   "event_http_proxy": {
-    "source_state": "held_no_upstream",
+    "source_state": "active_candidate_requires_signed_vhost",
     "path": "/api/v1/agentic/events/v2",
     "method": "POST",
     "tls_client_verify": "SUCCESS",
-    "tls_client_ca_sha256": null,
-    "client_certificate_sha256": null,
+    "tls_client_ca_sha256": "manifest-pinned",
+    "client_certificate_sha256": "manifest-pinned",
     "core_upstream": "http://127.0.0.1:8891/api/v1/agentic/events/v2",
     "forward_headers": [
       "X-ABIT-Timestamp",
@@ -48,5 +48,5 @@
     "core_auth": "signed-event-hmac-sha256",
     "redirects_allowed": false
   },
-  "durable_native_request_replay_gate": "held_until_core_and_guest_reconnect_dedup_are_reviewed"
+  "durable_native_request_replay_gate": "source_reviewed_requires_live_journal_and_reconnect_probe"
 }

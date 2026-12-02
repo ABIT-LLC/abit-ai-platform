@@ -1,0 +1,203 @@
+"""Fixed Core operator CAS for the separate protocol-2 ledger.
+
+This helper is inert until reviewed source pins are filled. It runs as the Core
+service UID through sudo -n, reads one bounded command on stdin, and fences the
+original command ID on disk before invoking OwnerRouteRegistry.operator_cas.
+It never signs a release receipt or retries an uncertain CAS.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+APPROVED_LEDGER_PATH = None
+APPROVED_OWNER_UID = None
+APPROVED_OWNER_ID = None
+APPROVED_TARGET_ID = None
+APPROVED_CONNECTION_HASH = None
+APPROVED_KEY_SHA256 = None
+APPROVED_HELD_EPOCH = None
+APPROVED_FINAL_EPOCH = None
+APPROVED_RELEASE_ID = None
+
+_COMMAND = re.compile(r"orch21-v2-(?:hold-)?[0-9a-f]{64}\Z")
+_HEX40 = re.compile(r"[0-9a-f]{40}\Z")
+_HEX64 = re.compile(r"[0-9a-f]{64}\Z")
+_ID = re.compile(r"[A-Za-z0-9_.@:-]{1,160}\Z")
+
+
+def _canonical(value: dict) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False, allow_nan=False).encode("utf-8")
+
+
+def _unique(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate operator command key")
+        value[key] = item
+    return value
+
+
+def _private_ledger() -> Path:
+    values = (APPROVED_LEDGER_PATH, APPROVED_OWNER_UID, APPROVED_OWNER_ID,
+              APPROVED_TARGET_ID, APPROVED_CONNECTION_HASH, APPROVED_KEY_SHA256,
+              APPROVED_HELD_EPOCH, APPROVED_FINAL_EPOCH, APPROVED_RELEASE_ID)
+    if any(value is None for value in values):
+        raise ValueError("reviewed Core operator source pins are unavailable")
+    if (type(APPROVED_OWNER_UID) is not int or os.geteuid() != APPROVED_OWNER_UID
+            or type(APPROVED_HELD_EPOCH) is not int or APPROVED_HELD_EPOCH < 1
+            or type(APPROVED_FINAL_EPOCH) is not int
+            or APPROVED_FINAL_EPOCH != APPROVED_HELD_EPOCH + 1
+            or type(APPROVED_LEDGER_PATH) is not str
+            or not APPROVED_LEDGER_PATH.startswith("/")
+            or Path(APPROVED_LEDGER_PATH).resolve() != Path(APPROVED_LEDGER_PATH)
+            or not _ID.fullmatch(APPROVED_OWNER_ID)
+            or not _ID.fullmatch(APPROVED_TARGET_ID)
+            or not _HEX64.fullmatch(APPROVED_CONNECTION_HASH)
+            or not _HEX64.fullmatch(APPROVED_KEY_SHA256)
+            or not re.fullmatch(r"ABIT-ORCH-21-[A-Za-z0-9-]{8,80}", APPROVED_RELEASE_ID)):
+        raise ValueError("invalid Core operator source pins")
+    ledger = Path(APPROVED_LEDGER_PATH)
+    parent = ledger.parent.lstat()
+    info = ledger.lstat()
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+            or stat.S_IMODE(parent.st_mode) != 0o700
+            or not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) != 0o600):
+        raise ValueError("private Core operator ledger identity differs")
+    return ledger
+
+
+def _route(command: dict) -> dict:
+    expected_keys = {"schema", "release_id", "manifest_sha256", "commit",
+                     "operator_id", "maintenance_epoch", "route"}
+    if type(command) is not dict or set(command) not in (
+            expected_keys, expected_keys | {"activation_journal_sha256"}):
+        raise ValueError("operator command shape differs")
+    if (command["schema"] != "abit.orch21.owner-route-v2.operator-command.v1"
+            or command["release_id"] != APPROVED_RELEASE_ID
+            or type(command["manifest_sha256"]) is not str
+            or not _HEX64.fullmatch(command["manifest_sha256"])
+            or type(command["commit"]) is not str
+            or not _HEX40.fullmatch(command["commit"])
+            or type(command["operator_id"]) is not str
+            or not _ID.fullmatch(command["operator_id"])
+            or type(command["maintenance_epoch"]) is not int
+            or command["maintenance_epoch"] < 1):
+        raise ValueError("operator command release identity differs")
+    route = command["route"]
+    if (("activation_journal_sha256" in command) !=
+            (type(route) is dict and route.get("state") == "held")):
+        raise ValueError("operator rollback journal binding differs")
+    if "activation_journal_sha256" in command and (
+            type(command["activation_journal_sha256"]) is not str or
+            not _HEX64.fullmatch(command["activation_journal_sha256"])):
+        raise ValueError("operator rollback journal digest differs")
+    if (type(route) is not dict or set(route) != {
+            "owner", "connection_hash", "target_id", "key_sha256",
+            "state", "expected_epoch", "command_id"}):
+        raise ValueError("operator route command shape differs")
+    if (route["owner"] != APPROVED_OWNER_ID
+            or route["connection_hash"] != APPROVED_CONNECTION_HASH
+            or route["target_id"] != APPROVED_TARGET_ID
+            or route["key_sha256"] != APPROVED_KEY_SHA256
+            or (route["state"], route["expected_epoch"]) not in (
+                ("enabled", APPROVED_HELD_EPOCH),
+                ("held", APPROVED_FINAL_EPOCH))):
+        raise ValueError("operator route identity or epoch differs")
+    command_id = route["command_id"]
+    if type(command_id) is not str or not _COMMAND.fullmatch(command_id):
+        raise ValueError("operator route command ID differs")
+    prefix = "orch21-v2-hold-" if route["state"] == "held" else "orch21-v2-"
+    unsigned = {key: value for key, value in command.items() if key != "schema"}
+    unsigned["route"] = {key: value for key, value in route.items()
+                         if key != "command_id"}
+    if command_id != prefix + hashlib.sha256(_canonical(unsigned)).hexdigest():
+        raise ValueError("operator route command digest differs")
+    return route
+
+
+def _fence(ledger: Path, command_id: str, digest: str) -> None:
+    path = ledger.parent / ("operator-" + command_id + ".intent")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        raw = (digest + "\n").encode("ascii")
+        if os.write(fd, raw) != len(raw):
+            raise OSError("operator intent write was incomplete")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    directory = os.open(ledger.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def execute(command: dict, *, registry_factory=None) -> dict:
+    ledger = _private_ledger()
+    route = _route(command)
+    os.environ["DATA_DIR"] = str(ledger.parent)
+    os.environ["ABIT_ORCH21_OWNER_ROUTE_PROTOCOL"] = "2"
+    if registry_factory is None:
+        from open_webui.utils.agentic_owner_route_protocol import OwnerRouteRegistry
+        registry_factory = OwnerRouteRegistry
+    registry = registry_factory(ledger)
+    before = registry.get(APPROVED_OWNER_ID)
+    expected_before = {"owner": APPROVED_OWNER_ID,
+                       "connection_hash": APPROVED_CONNECTION_HASH,
+                       "target_id": APPROVED_TARGET_ID,
+                       "key_sha256": APPROVED_KEY_SHA256,
+                       "epoch": route["expected_epoch"],
+                       "state": "held" if route["state"] == "enabled" else "enabled"}
+    if type(before) is not dict or before != expected_before:
+        raise ValueError("operator route preimage differs")
+    _fence(ledger, route["command_id"], hashlib.sha256(_canonical(command)).hexdigest())
+    after = registry.operator_cas(**route)
+    expected_after = {**expected_before, "epoch": route["expected_epoch"] + 1,
+                      "state": route["state"]}
+    if type(after) is not dict or after != expected_after:
+        raise ValueError("operator route CAS result differs")
+    return after
+
+
+def read_route(*, registry_factory=None) -> dict:
+    ledger = _private_ledger()
+    os.environ["DATA_DIR"] = str(ledger.parent)
+    os.environ["ABIT_ORCH21_OWNER_ROUTE_PROTOCOL"] = "2"
+    if registry_factory is None:
+        from open_webui.utils.agentic_owner_route_protocol import OwnerRouteRegistry
+        registry_factory = OwnerRouteRegistry
+    row = registry_factory(ledger).get(APPROVED_OWNER_ID)
+    if type(row) is not dict or set(row) != {
+            "owner", "connection_hash", "target_id", "key_sha256", "epoch", "state"}:
+        raise ValueError("operator route readback differs")
+    return row
+
+
+def main() -> None:
+    if len(sys.argv) != 2 or sys.argv[1] not in ("route-read", "route-cas"):
+        raise SystemExit("fixed operator action required")
+    if sys.argv[1] == "route-read":
+        result = read_route()
+    else:
+        raw = sys.stdin.buffer.read(4097)
+        if len(raw) > 4096 or not raw or sys.stdin.buffer.read(1):
+            raise SystemExit("bounded operator command required")
+        command = json.loads(raw, object_pairs_hook=_unique)
+        if raw != _canonical(command):
+            raise SystemExit("canonical operator command required")
+        result = execute(command)
+    sys.stdout.buffer.write(_canonical(result) + b"\n")
+
+
+if __name__ == "__main__":
+    main()

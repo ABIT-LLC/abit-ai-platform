@@ -181,13 +181,14 @@ class DotAdapter:
 
     requires_governed_gateway = True
 
-    def __init__(self, app):
+    def __init__(self, app, *, db_path=None):
         self.app = app
+        self.db_path = db_path
 
     async def scope_check(self, row, packet, run_id=None):
         from open_webui.utils.agentic_relay_scope import require_relay_scope
 
-        registered = next((v for v in ledger.roster(row['erp_project']) if v['agent_id'] == row['agent_id']), None)
+        registered = next((v for v in ledger.roster(row['erp_project'], self.db_path) if v['agent_id'] == row['agent_id']), None)
         if not registered:
             raise ValueError('No registered owner for this scoped relay invocation')
         return await require_relay_scope(row, packet, registered['owner_id'], run_id=run_id)
@@ -201,7 +202,7 @@ class DotAdapter:
         automation = await Automations.get_by_id(row['agent_id'])
         binding = packet['binding']
         meta = (automation.meta or {}) if automation else {}
-        registered = next((v for v in ledger.roster(row['erp_project']) if v['agent_id'] == row['agent_id']), None)
+        registered = next((v for v in ledger.roster(row['erp_project'], self.db_path) if v['agent_id'] == row['agent_id']), None)
         if (
             not automation
             or not automation.is_active
@@ -273,7 +274,7 @@ class DotAdapter:
 
         root = artifact_directory(row, bridge.config)
         ensure_directory(root)
-        source = implementation_source(row, packet) if row['target_role'] == 'qa' else None
+        source = implementation_source(row, packet, self.db_path) if row['target_role'] == 'qa' else None
         implementation = (
             {'implementation_invocation_id': source['invocation_id'], 'implementation_agent_id': source['agent_id']}
             if source
@@ -296,7 +297,7 @@ class DotAdapter:
             # The bounded full read must be deliverable before starting this
             # original Dot turn; a later read failure would strand its intent.
             await preflight_large_context_read(
-                row, packet, config=bridge.config, bridge=bridge, db_path=ledger.path()
+                row, packet, config=bridge.config, bridge=bridge, db_path=self.db_path
             )
             reference = {
                 'schema_version': 1,

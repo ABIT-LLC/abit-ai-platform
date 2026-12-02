@@ -512,6 +512,11 @@ async def receive_erp_event_v2(request: Request):
             raise ValueError('ERP v2 event route or immutable body differs')
         verify_event(body, dict(request.headers), trust['secret'])
         _, created = ledger.receive_v2_event(body)
+        if created:
+            app = getattr(request, 'app', None)
+            worker = getattr(getattr(app, 'state', None), 'owner_route_worker', None)
+            if worker is not None:
+                worker.wake()
     except HTTPException:
         raise
     except (ValueError, KeyError, TypeError):

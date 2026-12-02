@@ -46,6 +46,7 @@ APPROVED_OLD_PRIMARY_IDENTITY = None
 # A fresh private ledger may admit only a separately fenced owner worker. This
 # remains false until the signed release proves the private file/old PID split.
 PRIVATE_WORKER_SCHEMA_ENABLED = False
+OWNER_WORKER_ENABLED = False
 PROC_ROOT = Path('/proc')
 
 _REQUIRED_ENV = {
@@ -258,6 +259,7 @@ class OwnerRouteOnlyApp:
 
     def __init__(self):
         self.inner = None
+        self.worker_task = None
 
     def _build_inner(self):
         # This import follows the read-only guard, never open_webui.main.
@@ -284,7 +286,10 @@ class OwnerRouteOnlyApp:
             if channel is None:
                 await websocket.close(code=4403)
                 return
-            await channel.endpoint(websocket)
+            worker = getattr(inner.state, 'owner_route_worker', None)
+            await channel.endpoint(
+                websocket, on_ready=worker.wake if worker is not None else None,
+            )
 
         return inner
 
@@ -298,6 +303,13 @@ class OwnerRouteOnlyApp:
                     # Construction may open Core modules; recheck the immutable
                     # ledger snapshot immediately before exposing any route.
                     require_route_only_startup()
+                    if OWNER_WORKER_ENABLED:
+                        require_private_worker_boundary()
+                        from open_webui.utils.agentic_owner_worker import OwnerWorker
+
+                        worker = OwnerWorker(inner)
+                        inner.state.owner_route_worker = worker
+                        self.worker_task = asyncio.create_task(worker.run())
                     self.inner = inner
                 except Exception:
                     self.inner = None
@@ -306,6 +318,10 @@ class OwnerRouteOnlyApp:
                     return
                 await send({'type': 'lifespan.startup.complete'})
             elif message['type'] == 'lifespan.shutdown':
+                if self.worker_task is not None:
+                    self.worker_task.cancel()
+                    await asyncio.gather(self.worker_task, return_exceptions=True)
+                    self.worker_task = None
                 if self.inner is not None:
                     tasks = tuple(getattr(self.inner.state, 'agentic_execution_tasks', ()))
                     if tasks:

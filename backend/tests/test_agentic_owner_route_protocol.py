@@ -171,6 +171,93 @@ class RouteContract(unittest.TestCase):
                 "SELECT state FROM governance_invocation WHERE invocation_id='old-running-0001'"
             ).fetchone()[0], 'running')
 
+    def test_dot_adapter_reads_pinned_private_roster(self):
+        from open_webui.utils import agentic_governance as ledger
+        from open_webui.utils import agentic_relay_scope as relay
+        from open_webui.utils.agentic_executor import DotAdapter
+
+        adapter = DotAdapter(None, db_path=self.registry.database)
+        row = {'erp_project': 'PROJ-CANARY-0092',
+               'agent_id': 'worker-agent-0001'}
+        seen = []
+
+        def roster(project, db_path=None):
+            seen.append((project, db_path))
+            return [{'agent_id': row['agent_id'], 'owner_id': OWNER_A}]
+
+        async def proof(*args, **kwargs):
+            return {'proven': True}
+
+        with patch.object(ledger, 'roster', side_effect=roster), \
+             patch.object(relay, 'require_relay_scope', side_effect=proof):
+            self.assertEqual(
+                asyncio.run(adapter.scope_check(row, {}, run_id=None)),
+                {'proven': True})
+        self.assertEqual(seen, [(row['erp_project'], self.registry.database)])
+
+    def test_private_worker_consumes_one_exact_pending_event_once(self):
+        from types import SimpleNamespace
+        from open_webui.utils import agentic_governance as ledger
+        from open_webui.utils import agentic_gateway_sessions as gateway
+        from open_webui.utils import agentic_erp_runtime as runtime
+        from open_webui.utils import agentic_events
+        from open_webui.utils import agentic_owner_worker as worker
+        from open_webui.routers import agentic_governance as primary
+        from open_webui.utils.agentic_bridge import digest
+
+        private_dir = Path(self.temp.name) / 'worker'
+        private_dir.mkdir(mode=0o700)
+        private = private_dir / 'agentic-governance.sqlite'
+        with gateway.connect(private):
+            pass
+        with patch.object(ledger, 'path', return_value=private):
+            registry = route.OwnerRouteRegistry(private)
+        registry.operator_cas(**self.command())
+        registry.operator_cas(**self.command(
+            state='enabled', expected_epoch=1,
+            command_id='worker-enable-0002'))
+        project = 'PROJ-CANARY-0092'
+        trust = {'project_id': project, 'owner_id': OWNER_A, 'target_id': TARGET}
+        with ledger.connect(private) as db:
+            db.execute('INSERT INTO governance_agent VALUES(?,?,?,?,?,?)',
+                       ('worker-agent-0001', project, 'owner@example.test',
+                        'developer', OWNER_A, 1))
+        body = {'schema_version': 1, 'type': 'task.ready',
+                'project': project, 'task': 'TASK-CANARY-0001',
+                'revision': 'rev-1', 'payload': {},
+                'source_modified': 'modified-1'}
+        binding = {'protocol_version': 2, 'project_id': project,
+                   'owner_id': OWNER_A, 'target_id': TARGET,
+                   'route_epoch': 2, 'event_body_sha256': digest(body)}
+        body['route_binding'] = binding
+        body['event_id'] = 'erp-' + digest(body)
+        ledger.receive_v2_event(body, db_path=private)
+        observed = []
+
+        async def process_event(event_id, event, **kwargs):
+            observed.append((event_id, event, kwargs['db_path']))
+            ledger.acknowledge_event(
+                event_id, project, actor='synthetic-v2-worker',
+                db_path=kwargs['db_path'])
+
+        with patch.object(worker, '_boundary', return_value=(private, trust)), \
+             patch.object(primary, '_config', return_value={}), \
+             patch.object(runtime, 'configured_channel_v2',
+                          return_value=SimpleNamespace(
+                              status=lambda: {'connected': True}), create=True), \
+             patch.object(agentic_events, 'process_event',
+                          side_effect=process_event):
+            self.assertTrue(asyncio.run(worker.process_one_event(None)))
+            self.assertFalse(asyncio.run(worker.process_one_event(None)))
+        self.assertEqual(observed, [(body['event_id'], body, private)])
+        with ledger.connect(private) as db:
+            self.assertEqual(db.execute(
+                'SELECT state FROM governance_inbox WHERE event_id=?',
+                (body['event_id'],)).fetchone()[0], 'processed')
+            self.assertEqual(db.execute(
+                'SELECT count(*) FROM governance_inbox WHERE erp_project=?',
+                (project,)).fetchone()[0], 1)
+
     def test_cutover_denies_unresolved_primary_original(self):
         from open_webui.utils import agentic_governance as ledger
 

@@ -547,7 +547,7 @@ async def provision(
     return await _provision_project(project_id, body.model_id)
 
 
-async def _provision_project(project_id, model_id="abitdot"):
+async def _provision_project(project_id, model_id="abitdot", *, db_path=None):
     cfg = _config()
     project = await _erp_project(project_id, cfg)
     role_users = await _role_users(cfg)
@@ -570,6 +570,7 @@ async def _provision_project(project_id, model_id="abitdot"):
             prompt=_prompt,
             project_gate=_erp_project,
             bridge=bridge,
+            db_path=db_path,
         )
     except HTTPException:
         raise
@@ -585,8 +586,8 @@ async def _provision_project(project_id, model_id="abitdot"):
         ) from None
     finally:
         await bridge.close()
-    if project_control(project_id)['state'] == 'disabled':
-        project_control(project_id, 'enable', actor='erp', policy_revision=str(project['modified']))
+    if project_control(project_id, db_path=db_path)['state'] == 'disabled':
+        project_control(project_id, 'enable', actor='erp', policy_revision=str(project['modified']), db_path=db_path)
     return {
         "project": project_id,
         "agents": [

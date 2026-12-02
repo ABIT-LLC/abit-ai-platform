@@ -78,6 +78,7 @@ V2_ACTIVATION_SEQUENCE = (
     "install_separate_core_route_worker_guest_and_wss_proxy",
     "prove_same_owner_target_epoch_and_worker_pre_effect_fence",
     "verify_durable_native_request_replay_suppression_across_wss_reconnect",
+    "verify_guest_post_journal_private_empty_and_backed_up",
     "enable_held_route_with_original_command_id_and_epoch_cas",
     "create_distinct_canary_project_and_first_immutable_v2_event_pin",
     "verify_original_packet_handoff_receipt_one_erp_result_zero_duplicates",
@@ -86,6 +87,7 @@ V2_ROLLBACK_SEQUENCE = (
     "reconcile_original_uncertain_command_without_replay",
     "hold_v2_owner_route_with_new_epoch_cas",
     "stop_only_new_v2_guest_worker_and_route_units",
+    "preserve_latest_guest_post_journal_and_unknown_rows",
     "restore_three_erp_application_images_from_pinned_artifacts",
     "verify_eight_container_roles_and_preserved_site_records",
     "verify_old_primary_and_legacy_erp_channel_still_running",
@@ -534,6 +536,20 @@ def _v2_primary_identity(value, launcher_hash: str) -> bool:
             and value["launcher_sha256"] == launcher_hash)
 
 
+def _v2_route_row(row, core: dict, state: str, epoch: int) -> bool:
+    expected = {
+        "owner": core["owner_id"],
+        "connection_hash": core["connection_hash"],
+        "target_id": core["target_id"],
+        "key_sha256": core["trust"]["signing_public_sha256"],
+        "epoch": epoch,
+        "state": state,
+    }
+    return (_v2_exact(row, expected)
+            and all(type(row[key]) is type(value) and row[key] == value
+                    for key, value in expected.items()))
+
+
 def verify_v2_release_plan(manifest: dict) -> dict:
     """Reject an incomplete side-by-side Core/ERP protocol-2 release identity.
 
@@ -553,7 +569,9 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or any(not _v2_hash(value) for value in source_hashes.values())):
         raise ReleaseBlocked("owner route v2 source inventory is incomplete")
     core = plan["core"]
-    core_keys = ("owner_id", "target_id", "route_epoch", "startup_profile",
+    core_keys = ("owner_id", "target_id", "connection_hash",
+                 "route_epoch", "held_route_epoch",
+                 "startup_profile",
                  "service", "worker_service", "primary_service", "primary_preserved",
                  "primary_lease_snapshot_sha256", "owner_uid", "ledger_path",
                  "webui_database_url", "control_token_path", "erp_config_path",
@@ -567,8 +585,11 @@ def verify_v2_release_plan(manifest: dict) -> dict:
                   "receipt_read_token_sha256", "primary_public_pin_sha256")
     if (not _v2_exact(core, core_keys)
             or not _v2_name(core["owner_id"]) or not _v2_name(core["target_id"])
+            or not _v2_hash(core["connection_hash"])
             or type(core["route_epoch"]) is not int
-            or not 0 < core["route_epoch"] < 2**31
+            or not 1 < core["route_epoch"] < 2**31
+            or type(core["held_route_epoch"]) is not int
+            or core["held_route_epoch"] != core["route_epoch"] - 1
             or core["startup_profile"] != "owner_route_only"
             or core["service"] != "abit-ai-owner-route-v2.service"
             or core["worker_service"] != "abit-ai-owner-worker-v2.service"
@@ -609,7 +630,9 @@ def verify_v2_release_plan(manifest: dict) -> dict:
     guest_keys = ("host_id", "site_id", "protocol_version", "service",
                   "legacy_service", "legacy_preserved", "endpoint", "module_path",
                   "launcher_path", "stop_path", "unit_path", "config_path",
-                  "control_token_path", "proxy_path", "proxy_http_denied",
+                  "control_token_path", "post_journal_path",
+                  "post_journal_backup_sha256",
+                  "proxy_path", "proxy_http_denied",
                   "module_sha256", "launcher_sha256", "stop_sha256", "unit_sha256",
                   "config_sha256", "control_token_sha256", "proxy_sha256",
                   "rollback_action", "rollback_plan_sha256",
@@ -624,6 +647,7 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or guest["legacy_preserved"] is not True
             or guest["endpoint"] != "/api/v1/agentic/erp-channel/v2"
             or guest["proxy_http_denied"] is not True
+            or not _v2_hash(guest["post_journal_backup_sha256"])
             or guest["rollback_action"] != "remove_new_v2_only"
             or any(type(guest[key]) is not int for key in (
                 "body_limit", "frame_limit", "concurrency_limit"))
@@ -631,10 +655,12 @@ def verify_v2_release_plan(manifest: dict) -> dict:
                != (3_000_000, 4 * 1024 * 1024, 8)
             or any(not _remote_absolute_path(guest[key]) for key in (
                 "module_path", "launcher_path", "stop_path", "unit_path",
-                "config_path", "control_token_path", "proxy_path"))
+                "config_path", "control_token_path", "post_journal_path",
+                "proxy_path"))
             or len({guest[key] for key in (
                 "module_path", "launcher_path", "stop_path", "unit_path",
-                "config_path", "control_token_path", "proxy_path")}) != 7
+                "config_path", "control_token_path", "post_journal_path",
+                "proxy_path")}) != 8
             or PurePosixPath(guest["module_path"]).name != "erp_channel_client_v2.py"
             or PurePosixPath(guest["launcher_path"]).name != "run_client_v2.py"
             or PurePosixPath(guest["stop_path"]).name != "stop_client_v2.py"
@@ -659,7 +685,8 @@ def verify_v2_release_plan(manifest: dict) -> dict:
         raise ReleaseBlocked("owner route v2 guest control secret reuses another trust role")
     v2_paths = {guest[key] for key in (
         "module_path", "launcher_path", "stop_path", "unit_path",
-        "config_path", "control_token_path", "proxy_path")}
+        "config_path", "control_token_path", "post_journal_path",
+        "proxy_path")}
     legacy = manifest["erp_channel_client"]
     legacy_paths = {legacy[key] for key in (
         "remote_path", "launcher_path", "stop_script_path", "unit_path",
@@ -874,6 +901,8 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             "APPROVED_ERP_CONFIG_FILE": core["erp_config_path"],
             "APPROVED_OWNER_UID": core["owner_uid"],
             "APPROVED_OLD_PRIMARY_IDENTITY": core["old_primary_identity"],
+            "PRIVATE_WORKER_SCHEMA_ENABLED": True,
+            "OWNER_WORKER_ENABLED": True,
         },
         "core_gateway": {
             "V2_TARGET_ID": core["target_id"],
@@ -906,6 +935,7 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             "APPROVED_ROUTE_EPOCH": core["route_epoch"],
             "APPROVED_CONFIG_PATH": plan["guest"]["config_path"],
             "APPROVED_CONTROL_TOKEN_PATH": plan["guest"]["control_token_path"],
+            "APPROVED_POST_JOURNAL_PATH": plan["guest"]["post_journal_path"],
         },
         "erp_launcher": {
             "APPROVED_OWNER_ID": core["owner_id"],
@@ -961,6 +991,18 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
     if channel_rpc_digests(client) != channel_rpc_digests(legacy_client):
         raise ReleaseBlocked("owner route v2 guest native RPC allowlists differ from serving v1")
     try:
+        rollback_plan = json.loads(_read_regular(
+            _safe_release_path(repo, V2_SOURCE_PATHS["erp_rollback_plan"])),
+            object_pairs_hook=_unique_object)
+    except (OSError, ValueError, TypeError) as error:
+        raise ReleaseBlocked("owner route v2 ERP rollback plan is unavailable") from error
+    if (rollback_plan.get("preserve_latest_guest_post_journal") is not True
+            or rollback_plan.get("restore_older_guest_post_journal_on_uncertain") is not False
+            or rollback_plan.get("post_journal_table") != "guest_post_v2"
+            or rollback_plan.get("post_journal_phases") !=
+               ["prepared", "sent", "confirmed", "uncertain"]):
+        raise ReleaseBlocked("owner route v2 ERP rollback would lose native journal rows")
+    try:
         operator_contract = json.loads(_read_regular(
             _safe_release_path(repo, V2_SOURCE_PATHS["activation_contract"])),
             object_pairs_hook=_unique_object)
@@ -998,6 +1040,8 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
     erp = receipts.get("erp_dependencies", {}).get("owner_route_v2_readback")
     if (not _v2_exact(core, (*plan["core"], "source_sha256",
                              "lease_preservation_verified", "old_primary_running",
+                             "route_held_verified", "held_route_row",
+                             "provider_connection_verified",
                              "erp_v2_control_token_readback_sha256",
                              "old_project_invisible_verified", "new_ledger_private_verified",
                              "event_route_verified", "event_secret_readback_sha256",
@@ -1017,6 +1061,10 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
             or core["source_sha256"] != plan["source_sha256"]
             or core["lease_preservation_verified"] is not True
             or core["old_primary_running"] is not True
+            or core["route_held_verified"] is not True
+            or core["provider_connection_verified"] is not True
+            or not _v2_route_row(core["held_route_row"], plan["core"], "held",
+                                  plan["core"]["held_route_epoch"])
             or core["erp_v2_control_token_readback_sha256"] != plan["guest"]["control_token_sha256"]
             or core["old_project_invisible_verified"] is not True
             or core["new_ledger_private_verified"] is not True
@@ -1066,6 +1114,13 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                               "event_http_hmac_rejection_verified",
                               "event_http_exact_post_verified",
                               "event_http_proxy_readback_sha256",
+                              "post_journal_private_verified",
+                              "post_journal_schema_sha256",
+                              "post_journal_backup_readback_sha256",
+                              "post_journal_prepared_count",
+                              "post_journal_sent_count",
+                              "post_journal_confirmed_count",
+                              "post_journal_uncertain_count",
                               "owner_id", "target_id",
                               "route_epoch", "binding_test_sha256"))
             or any(type(guest[key]) is not type(value) or guest[key] != value
@@ -1083,6 +1138,15 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
             or guest["event_http_mtls_verified"] is not True
             or guest["event_http_hmac_rejection_verified"] is not True
             or guest["event_http_exact_post_verified"] is not True
+            or guest["post_journal_private_verified"] is not True
+            or not _v2_hash(guest["post_journal_schema_sha256"])
+            or guest["post_journal_backup_readback_sha256"] !=
+               plan["guest"]["post_journal_backup_sha256"]
+            or any(type(guest[key]) is not int or guest[key] != 0
+                   for key in ("post_journal_prepared_count",
+                               "post_journal_sent_count",
+                               "post_journal_confirmed_count",
+                               "post_journal_uncertain_count"))
             or not _v2_hash(guest["event_http_proxy_readback_sha256"])
             or not _v2_hash(guest["proxy_test_readback_sha256"])
             or type(guest["uncertain_actions"]) is not int or guest["uncertain_actions"] != 0):
@@ -1133,7 +1197,7 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                    "restore_probe_sha256", "artifacts", "stopped_writer_consistent",
                    "restore_test_passed", "records_preserved")
     artifact_names = ("erp_db", "sites", "private_files", "image_rollback",
-                      "service_config", "redis_state")
+                      "service_config", "redis_state", "guest_post_journal")
     if (not _v2_exact(backup, backup_keys)
             or backup["host_id"] != plan["site"]["host_id"]
             or backup["site_id"] != plan["site"]["site_id"]
@@ -1154,6 +1218,9 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
             raise ReleaseBlocked("owner route v2 ERP backup artifact is missing: " + name) from error
         if actual != item["sha256"]:
             raise ReleaseBlocked("owner route v2 ERP backup artifact changed: " + name)
+    if (backup["artifacts"]["guest_post_journal"]["sha256"] !=
+            plan["guest"]["post_journal_backup_sha256"]):
+        raise ReleaseBlocked("owner route v2 guest post journal backup differs from plan")
 
 
 def verify_v2_canary(receipt: dict, manifest: dict, required: dict) -> None:

@@ -161,12 +161,17 @@ def v2_source_bytes(label):
                 "APPROVED_CONFIG_PATH": "/srv/erp/channel-v2-separate/config.json",
                 "APPROVED_CONTROL_TOKEN_PATH": "/srv/erp/channel-v2-separate/control-token"}
                if label != "erp_stop" else {}),
+            **({"APPROVED_POST_JOURNAL_PATH":
+                "/srv/erp/channel-v2-separate/post.sqlite"}
+               if label == "erp_client" else {}),
             **({"APPROVED_CLIENT_PATH":
                 "/srv/erp/channel-v2-separate/erp_channel_client_v2.py"}
                if label == "erp_launcher" else {}),
         }
         for name, value in pins.items():
             old = name + " = None"
+            if name == "APPROVED_POST_JOURNAL_PATH" and old not in staged:
+                staged += "\n" + old + "\n"
             assert staged.count(old) == 1, (label, name)
             staged = staged.replace(old, name + " = " + repr(value), 1)
         return staged.encode()
@@ -181,6 +186,8 @@ APPROVED_CONTROL_TOKEN_FILE = Path('/srv/abit/config/control-token-v2')
 APPROVED_ERP_CONFIG_FILE = Path('/srv/abit/config/erp-v2.json')
 APPROVED_OWNER_UID = 1000
 APPROVED_OLD_PRIMARY_IDENTITY = {v2_primary_identity()!r}
+PRIVATE_WORKER_SCHEMA_ENABLED = True
+OWNER_WORKER_ENABLED = True
 EVENT_PATH = '/events/v2'
 """).encode()
     if label == "core_gateway":
@@ -259,7 +266,9 @@ def v2_manifest():
         "source_sha256": source_hashes,
         "core": {
             "owner_id": "owner-fixture", "target_id": "target-fixture",
-            "route_epoch": 2, "startup_profile": "owner_route_only",
+            "connection_hash": hashlib.sha256(b"connection").hexdigest(),
+            "route_epoch": 2, "held_route_epoch": 1,
+            "startup_profile": "owner_route_only",
             "service": "abit-ai-owner-route-v2.service",
             "worker_service": "abit-ai-owner-worker-v2.service",
             "primary_service": release.CORE_SERVICE, "primary_preserved": True,
@@ -298,6 +307,9 @@ def v2_manifest():
             "unit_path": "/etc/systemd/system/abit-erp-agentic-channel-v2.service",
             "config_path": "/srv/erp/channel-v2-separate/config.json",
             "control_token_path": "/srv/erp/channel-v2-separate/control-token",
+            "post_journal_path": "/srv/erp/channel-v2-separate/post.sqlite",
+            "post_journal_backup_sha256": hashlib.sha256(
+                b"backup guest_post_journal").hexdigest(),
             "proxy_path": "/etc/nginx/sites-enabled/owner-route-v2.conf",
             "proxy_http_denied": True,
             "module_sha256": source_hashes["erp_client"],
@@ -399,7 +411,7 @@ class ReleaseControllerTests(unittest.TestCase):
         core, guest = plan["core"], plan["guest"]
         artifacts = {}
         for name in ("erp_db", "sites", "private_files", "image_rollback",
-                     "service_config", "redis_state"):
+                     "service_config", "redis_state", "guest_post_journal"):
             path = self.root / ("v2-backup-" + name)
             path.write_bytes(("backup " + name).encode())
             artifacts[name] = {"path": str(path), "sha256": release.sha256_file(path)}
@@ -407,6 +419,16 @@ class ReleaseControllerTests(unittest.TestCase):
             "operator_recovery": {"owner_route_v2_readback": {
                 **core, "source_sha256": plan["source_sha256"],
                 "lease_preservation_verified": True, "old_primary_running": True,
+                "route_held_verified": True,
+                "provider_connection_verified": True,
+                "held_route_row": {
+                    "owner": core["owner_id"],
+                    "connection_hash": core["connection_hash"],
+                    "target_id": core["target_id"],
+                    "key_sha256": core["trust"]["signing_public_sha256"],
+                    "epoch": core["held_route_epoch"],
+                    "state": "held",
+                },
                 "erp_v2_control_token_readback_sha256": guest["control_token_sha256"],
                 "old_project_invisible_verified": True,
                 "new_ledger_private_verified": True,
@@ -446,6 +468,15 @@ class ReleaseControllerTests(unittest.TestCase):
                 "event_http_exact_post_verified": True,
                 "event_http_proxy_readback_sha256": hashlib.sha256(
                     b"exact-event-post-mtls-hmac").hexdigest(),
+                "post_journal_private_verified": True,
+                "post_journal_schema_sha256": hashlib.sha256(
+                    b"guest_post_v2-schema").hexdigest(),
+                "post_journal_backup_readback_sha256":
+                    guest["post_journal_backup_sha256"],
+                "post_journal_prepared_count": 0,
+                "post_journal_sent_count": 0,
+                "post_journal_confirmed_count": 0,
+                "post_journal_uncertain_count": 0,
                 "owner_id": core["owner_id"], "target_id": core["target_id"],
                 "route_epoch": core["route_epoch"],
                 "binding_test_sha256": hashlib.sha256(b"binding-test").hexdigest(),
@@ -495,6 +526,7 @@ class ReleaseControllerTests(unittest.TestCase):
             ("source", lambda m: m["owner_route_v2"]["source_sha256"].pop("core_worker_unit")),
             ("owner", lambda m: m["owner_route_v2"]["core"].update(owner_id="")),
             ("epoch", lambda m: m["owner_route_v2"]["core"].update(route_epoch=True)),
+            ("held epoch", lambda m: m["owner_route_v2"]["core"].update(held_route_epoch=2)),
             ("old primary", lambda m: m["owner_route_v2"]["core"].update(primary_preserved=False)),
             ("lease", lambda m: m["owner_route_v2"]["core"].update(
                 primary_lease_snapshot_sha256="0" * 64)),
@@ -680,10 +712,16 @@ class ReleaseControllerTests(unittest.TestCase):
                 return "c" * 32
             raise AssertionError("unexpected credential path")
 
+        journal_dir = self.root / "isolated-guest-post-journal"
+        journal_dir.mkdir(mode=0o700)
+        journal_file = journal_dir / "post.sqlite"
+        journal_file.touch(mode=0o600)
+        journal_file.chmod(0o600)
         with patch.object(client, "APPROVED_OWNER_ID", "owner-fixture"), \
              patch.object(client, "APPROVED_TARGET_ID", "target-fixture"), \
              patch.object(client, "APPROVED_ROUTE_EPOCH", 2), \
              patch.object(client, "APPROVED_CONTROL_TOKEN_PATH", "/tmp/control"), \
+             patch.object(client, "APPROVED_POST_JOURNAL_PATH", str(journal_file), create=True), \
              patch.object(client, "private_text", side_effect=secret), \
              patch.object(client.httpx, "AsyncClient", return_value=http, create=True), \
              patch.object(client.websockets, "connect", side_effect=connect, create=True):
@@ -778,6 +816,33 @@ class ReleaseControllerTests(unittest.TestCase):
                 release.ReleaseBlocked, "source pin differs: core_app.APPROVED_OLD_PRIMARY_IDENTITY"):
             release.verify_v2_release_sources(alternate, source)
         pin_path.write_bytes(original)
+        for flag in ("PRIVATE_WORKER_SCHEMA_ENABLED", "OWNER_WORKER_ENABLED"):
+            altered = original.replace((flag + " = True").encode(),
+                                       (flag + " = False").encode(), 1)
+            self.assertNotEqual(altered, original)
+            pin_path.write_bytes(altered)
+            alternate = copy.deepcopy(value)
+            alternate["owner_route_v2"]["source_sha256"]["core_app"] = (
+                hashlib.sha256(altered).hexdigest())
+            with self.subTest(flag=flag), self.assertRaisesRegex(
+                    release.ReleaseBlocked, "source pin differs: core_app." + flag):
+                release.verify_v2_release_sources(alternate, source)
+            pin_path.write_bytes(original)
+        journal_client = repo / release.V2_SOURCE_PATHS["erp_client"]
+        journal_original = journal_client.read_bytes()
+        altered = journal_original.replace(
+            b"APPROVED_POST_JOURNAL_PATH = '/srv/erp/channel-v2-separate/post.sqlite'",
+            b"APPROVED_POST_JOURNAL_PATH = '/srv/erp/channel-v2-separate/other.sqlite'", 1)
+        self.assertNotEqual(altered, journal_original)
+        journal_client.write_bytes(altered)
+        alternate = copy.deepcopy(value)
+        altered_sha = hashlib.sha256(altered).hexdigest()
+        alternate["owner_route_v2"]["source_sha256"]["erp_client"] = altered_sha
+        alternate["owner_route_v2"]["guest"]["module_sha256"] = altered_sha
+        with self.assertRaisesRegex(
+                release.ReleaseBlocked, "source pin differs: erp_client.APPROVED_POST_JOURNAL_PATH"):
+            release.verify_v2_release_sources(alternate, source)
+        journal_client.write_bytes(journal_original)
         relay_scope = repo / release.V2_SOURCE_PATHS["core_relay_scope"]
         relay_original = relay_scope.read_bytes()
         altered = relay_original.replace(b"version != 2", b"version != 1", 1)
@@ -874,6 +939,10 @@ class ReleaseControllerTests(unittest.TestCase):
              "primary_lease_snapshot_sha256", "0" * 64),
             ("Core WSS token byte hash", "operator_recovery", "owner_route_v2_readback",
              "erp_v2_control_token_readback_sha256", "0" * 64),
+            ("connection proof", "operator_recovery", "owner_route_v2_readback",
+             "provider_connection_verified", False),
+            ("route held", "operator_recovery", "owner_route_v2_readback",
+             "route_held_verified", False),
             ("old project", "operator_recovery", "owner_route_v2_readback",
              "old_project_invisible_verified", False),
             ("private new ledger", "operator_recovery", "owner_route_v2_readback",
@@ -920,6 +989,10 @@ class ReleaseControllerTests(unittest.TestCase):
              "event_http_hmac_rejection_verified", False),
             ("exact event POST", "erp_channel_client", "owner_route_v2_readback",
              "event_http_exact_post_verified", False),
+            ("guest journal private", "erp_channel_client", "owner_route_v2_readback",
+             "post_journal_private_verified", False),
+            ("guest journal uncertain", "erp_channel_client", "owner_route_v2_readback",
+             "post_journal_uncertain_count", 1),
             ("proxy test digest", "erp_channel_client", "owner_route_v2_readback",
              "proxy_test_readback_sha256", "0" * 64),
             ("binding owner", "erp_channel_client", "owner_route_v2_readback",

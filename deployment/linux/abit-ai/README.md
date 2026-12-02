@@ -134,7 +134,11 @@ plus the source-pinned target in its hello. The 3,000,000 byte body,
 owner/target/epoch, private config path and control-token path are deliberately
 unset. The private config contract is
 `agentic-gateway/erp_channel_v2-config.schema.json`; no token or ERP API key
-belongs in Git. The v2 unit proposes a separate service identity and path,
+belongs in Git. The native POST client also requires a distinct source-pinned,
+pre-existing 0600 `guest_post_v2` SQLite journal under a guest-owned 0700
+directory. Its empty baseline is signed and backed up before route enable;
+rollback preserves the latest confirmed and uncertain rows, never restores
+an older snapshot over them, and never retries an uncertain native POST. The v2 unit proposes a separate service identity and path,
 which require an actual guest-host readback before approval. The direct stop
 script has no stop authority; only the signed operator route may stop v2.
 
@@ -169,7 +173,11 @@ Before any canary Project is created, the ERP site must have the exact
 this Project and its v1 outbox/project route were absent when the v2 route
 was installed. The new Core ledger/roster must be private and the Project
 must be absent from the old primary roster, inbox and invocation tables.
-The old ledger path must be proved from the running `abit-ai.service`
+The held Core route epoch must be exactly one less than the final
+enabled epoch pinned in ERP site config and guest client. Core's private
+worker schema and worker-enable literals must both be reviewed true before
+activation; their current source-held false values block production. The
+old ledger path must be proved from the running `abit-ai.service`
 MainPID, start ticks, source-matching launcher/unit, command digest,
 DATA_DIR and open ledger file identity. The six-field signed readback must
 equal the literal `APPROVED_OLD_PRIMARY_IDENTITY` in Core source, including

@@ -12,6 +12,7 @@
     "install_separate_core_route_worker_guest_and_wss_proxy",
     "prove_same_owner_target_epoch_and_worker_pre_effect_fence",
     "verify_durable_native_request_replay_suppression_across_wss_reconnect",
+    "verify_guest_post_journal_private_empty_and_backed_up",
     "enable_held_route_with_original_command_id_and_epoch_cas",
     "create_distinct_canary_project_and_first_immutable_v2_event_pin",
     "verify_original_packet_handoff_receipt_one_erp_result_zero_duplicates"
@@ -20,6 +21,7 @@
     "reconcile_original_uncertain_command_without_replay",
     "hold_v2_owner_route_with_new_epoch_cas",
     "stop_only_new_v2_guest_worker_and_route_units",
+    "preserve_latest_guest_post_journal_and_unknown_rows",
     "restore_three_erp_application_images_from_pinned_artifacts",
     "verify_eight_container_roles_and_preserved_site_records",
     "verify_old_primary_and_legacy_erp_channel_still_running"

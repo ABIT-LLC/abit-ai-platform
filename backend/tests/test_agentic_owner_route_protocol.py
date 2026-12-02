@@ -174,6 +174,35 @@ class RouteContract(unittest.TestCase):
                 "SELECT state FROM governance_invocation WHERE invocation_id='old-running-0001'"
             ).fetchone()[0], 'running')
 
+    def test_held_private_worker_does_no_effect_until_enabled_cas(self):
+        from unittest.mock import AsyncMock
+        from open_webui.utils import agentic_owner_worker as worker
+        from open_webui.routers import agentic_owner_gateway as gateway
+
+        trust = {'project_id': 'PROJ-CANARY-0095',
+                 'owner_id': OWNER_A, 'target_id': TARGET}
+        self.registry.operator_cas(**self.command())
+        process = AsyncMock(return_value=False)
+        execute = AsyncMock(return_value=False)
+        with patch.object(worker, '_boundary', return_value=(self.registry.database, trust)), \
+             patch.object(gateway, 'V2_SIGNING_KEY_SHA256', self.pin), \
+             patch.object(worker, 'process_one_event', process), \
+             patch.object(worker, 'execute_one_invocation', execute):
+            self.assertFalse(asyncio.run(worker.OwnerWorker(None).tick()))
+            process.assert_not_awaited()
+            execute.assert_not_awaited()
+            self.registry.operator_cas(**self.command(
+                state='enabled', expected_epoch=1,
+                command_id='worker-enable-0002'))
+            self.assertFalse(asyncio.run(worker.OwnerWorker(None).tick()))
+            process.assert_awaited_once()
+            execute.assert_awaited_once()
+            with patch.object(gateway, 'V2_SIGNING_KEY_SHA256', '0' * 64), \
+                 self.assertRaises(worker.WorkerHeld):
+                asyncio.run(worker.OwnerWorker(None).tick())
+            self.assertEqual(process.await_count, 1)
+            self.assertEqual(execute.await_count, 1)
+
     def test_private_worker_allows_only_project_changed_without_roster(self):
         from open_webui.utils import agentic_governance as ledger
         from open_webui.utils import agentic_owner_worker as worker
@@ -205,8 +234,7 @@ class RouteContract(unittest.TestCase):
                                               route_epoch=2, bootstrap=True):
                 with worker.native_post_step(worker.native_step('bind-agent', project, 'developer')):
                     pass
-        with self.assertRaises(worker.WorkerHeld):
-            worker._queued_invocation(self.registry.database, trust)
+        self.assertIsNone(worker._queued_invocation(self.registry.database, trust))
         ledger.acknowledge_event(first['event_id'], project, actor='fixture',
                                  db_path=self.registry.database)
         later = event('task.ready', 'TASK-CANARY-0093')

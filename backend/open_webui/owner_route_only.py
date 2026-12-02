@@ -43,10 +43,10 @@ OLD_PRIMARY_UNIT = 'abit-ai.service'
 OLD_PRIMARY_LAUNCHER = Path('/srv/abit-dev-linux/abit-ai/deployment/run-production.py')
 OLD_PRIMARY_PYTHON = Path('/srv/abit-dev-linux/abit-ai/venv/bin/python')
 APPROVED_OLD_PRIMARY_IDENTITY = None
-# A fresh private ledger may admit only a separately fenced owner worker. This
-# remains false until the signed release proves the private file/old PID split.
-PRIVATE_WORKER_SCHEMA_ENABLED = False
-OWNER_WORKER_ENABLED = False
+# The reviewed private-worker source is enabled, but every live identity,
+# trust key and path pin below remains unset until signed release activation.
+PRIVATE_WORKER_SCHEMA_ENABLED = True
+OWNER_WORKER_ENABLED = True
 PROC_ROOT = Path('/proc')
 
 _REQUIRED_ENV = {

@@ -101,6 +101,24 @@ def _boundary():
     return owner_route_only.APPROVED_LEDGER_PATH, trust
 
 
+def _route_ready():
+    """A held unit is healthy but cannot start any original effect."""
+    from open_webui.routers import agentic_owner_gateway as gateway
+
+    path, trust = _boundary()
+    with ledger.connect(path) as db:
+        route = db.execute(
+            'SELECT owner,target_id,epoch,state,key_sha256 FROM owner_route WHERE owner=?',
+            (trust['owner_id'],),
+        ).fetchone()
+    if (route is None or route['target_id'] != trust['target_id']
+            or route['key_sha256'] != gateway.V2_SIGNING_KEY_SHA256
+            or type(route['epoch']) is not int or route['epoch'] < 1
+            or route['state'] not in {'held', 'enabled'}):
+        raise WorkerHeld('Private owner route CAS readback is unavailable')
+    return route['state'] == 'enabled'
+
+
 def _route(db, trust, *, bootstrap=False):
     route = db.execute(
         'SELECT owner,target_id,epoch,state FROM owner_route WHERE owner=?',
@@ -171,18 +189,21 @@ def _pending_event(path, trust):
 
 def _queued_invocation(path, trust):
     with ledger.connect(path) as db:
-        route = _route(db, trust)
         row = db.execute(
             """SELECT i.invocation_id,i.target_role,p.route_epoch FROM governance_invocation i
                JOIN owner_route_invocation p ON p.invocation_id=i.invocation_id
                WHERE i.erp_project=? AND i.state='queued'
                  AND i.automation_run_id IS NULL AND i.submitted_at IS NULL
-                 AND p.owner=? AND p.target_id=? AND p.route_epoch=?
+                 AND p.owner=? AND p.target_id=?
                ORDER BY i.created_at,i.invocation_id LIMIT 1""",
-            (trust['project_id'], trust['owner_id'], trust['target_id'],
-             route['epoch']),
+            (trust['project_id'], trust['owner_id'], trust['target_id']),
         ).fetchone()
-    return dict(row) if row else None
+        if row is None:
+            return None
+        route = _route(db, trust)
+        if row['route_epoch'] != route['epoch']:
+            raise WorkerHeld('Pinned queued original belongs to another route epoch')
+    return dict(row)
 
 
 def _no_unresolved_original(path, project, task=None):
@@ -302,6 +323,8 @@ class OwnerWorker:
         self.wakeup.set()
 
     async def tick(self):
+        if not _route_ready():
+            return False
         if await process_one_event(self.app):
             return True
         return await execute_one_invocation(self.app)

@@ -98,6 +98,7 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
                 APPROVED_CONTROL_TOKEN_FILE=token,
                 APPROVED_ERP_CONFIG_FILE=config,
                 APPROVED_OWNER_UID=os.geteuid(),
+                PRIVATE_WORKER_SCHEMA_ENABLED=False,
             ):
                 before = ledger.stat().st_mtime_ns
                 self.assertEqual(route.require_route_only_startup(values), ledger)

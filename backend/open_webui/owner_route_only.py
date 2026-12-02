@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import subprocess
 from typing import Mapping
 
 from fastapi import FastAPI, WebSocket
@@ -33,6 +34,16 @@ APPROVED_WEBUI_DATABASE_URL = None
 APPROVED_CONTROL_TOKEN_FILE = None
 APPROVED_ERP_CONFIG_FILE = None
 APPROVED_OWNER_UID = None
+
+# A future dedicated worker must pin the already-running primary process, not
+# merely the pathname of an old SQLite file. PID reuse, service restart, a
+# different mount view, or a changed launcher holds every new external effect.
+# No worker runs while this reviewed identity remains unset.
+OLD_PRIMARY_UNIT = 'abit-ai.service'
+OLD_PRIMARY_LAUNCHER = Path('/srv/abit-dev-linux/abit-ai/deployment/run-production.py')
+OLD_PRIMARY_PYTHON = Path('/srv/abit-dev-linux/abit-ai/venv/bin/python')
+APPROVED_OLD_PRIMARY_IDENTITY = None
+PROC_ROOT = Path('/proc')
 
 _REQUIRED_ENV = {
     'ABIT_CORE_STARTUP_PROFILE': PROFILE,
@@ -130,6 +141,97 @@ def require_route_only_startup(environ: Mapping[str, str] | None = None):
     if not needed <= present or installed != _ROUTE_SCHEMA_PINS:
         raise RuntimeError('Owner route ledger schema or installed fence differs')
     return ledger
+
+
+
+def _running_primary_identity(old_ledger):
+    """Read the live service and its mount view without opening writable state."""
+    if (not isinstance(old_ledger, Path) or not old_ledger.is_absolute()
+            or old_ledger.resolve() != old_ledger
+            or type(APPROVED_OWNER_UID) is not int):
+        raise RuntimeError('Old primary ledger source pin is unavailable')
+    try:
+        result = subprocess.run(
+            ['systemctl', 'show', OLD_PRIMARY_UNIT,
+             '-p', 'MainPID', '-p', 'ActiveState', '--no-pager'],
+            capture_output=True, text=True, timeout=3, check=True,
+        )
+        properties = dict(
+            line.split('=', 1) for line in result.stdout.splitlines() if '=' in line
+        )
+        if set(properties) != {'MainPID', 'ActiveState'} or properties['ActiveState'] != 'active':
+            raise ValueError('Old primary service is not active')
+        pid = int(properties['MainPID'])
+        if pid <= 1:
+            raise ValueError('Old primary service has no process')
+        proc = PROC_ROOT / str(pid)
+        status = (proc / 'status').read_text()
+        uid_lines = [line for line in status.splitlines() if line.startswith('Uid:')]
+        if len(uid_lines) != 1 or [int(item) for item in uid_lines[0].split()[1:]] != [APPROVED_OWNER_UID] * 4:
+            raise ValueError('Old primary process user changed')
+        raw_cmdline = (proc / 'cmdline').read_bytes()
+        if raw_cmdline != (
+            str(OLD_PRIMARY_PYTHON) + '\0' + str(OLD_PRIMARY_LAUNCHER) + '\0'
+        ).encode('utf-8'):
+            raise ValueError('Old primary launcher command changed')
+        stat_fields = (proc / 'stat').read_text().rpartition(') ')[2].split()
+        if len(stat_fields) < 20 or not stat_fields[19].isdigit():
+            raise ValueError('Old primary process start time is unavailable')
+        script_info = OLD_PRIMARY_LAUNCHER.lstat()
+        if (not stat.S_ISREG(script_info.st_mode)
+                or script_info.st_uid != APPROVED_OWNER_UID
+                or stat.S_IMODE(script_info.st_mode) & 0o002):
+            raise ValueError('Old primary launcher source changed')
+        script_hash = hashlib.sha256(OLD_PRIMARY_LAUNCHER.read_bytes()).hexdigest()
+        old_info = old_ledger.lstat()
+        mounted = (proc / 'root' / old_ledger.relative_to('/')).stat()
+        if (not stat.S_ISREG(old_info.st_mode)
+                or old_info.st_uid != APPROVED_OWNER_UID
+                or stat.S_IMODE(old_info.st_mode) != 0o600
+                or (old_info.st_dev, old_info.st_ino) != (mounted.st_dev, mounted.st_ino)):
+            raise ValueError('Old primary sees a different ledger inode')
+        return {
+            'pid': pid,
+            'start_ticks': int(stat_fields[19]),
+            'cmdline_sha256': hashlib.sha256(raw_cmdline).hexdigest(),
+            'launcher_sha256': script_hash,
+            'ledger_dev': old_info.st_dev,
+            'ledger_ino': old_info.st_ino,
+        }
+    except (OSError, ValueError, subprocess.SubprocessError):
+        raise RuntimeError('Old primary process or ledger identity is unavailable') from None
+
+
+def require_private_worker_boundary():
+    """Fail closed before every future v2 worker ERP, model, or ledger effect.
+
+    The signed release must source-pin the initial live process readback.
+    This guard does not start a worker or process an inbox event.
+    """
+    from open_webui.routers import agentic_owner_gateway as gateway
+
+    if (not isinstance(APPROVED_OLD_PRIMARY_IDENTITY, dict)
+            or set(APPROVED_OLD_PRIMARY_IDENTITY) != {
+                'pid', 'start_ticks', 'cmdline_sha256', 'launcher_sha256',
+                'ledger_dev', 'ledger_ino'
+            }
+            or any(type(APPROVED_OLD_PRIMARY_IDENTITY[key]) is not int
+                   or APPROVED_OLD_PRIMARY_IDENTITY[key] <= 0
+                   for key in ('pid', 'start_ticks', 'ledger_dev', 'ledger_ino'))
+            or any(not isinstance(APPROVED_OLD_PRIMARY_IDENTITY[key], str)
+                   or len(APPROVED_OLD_PRIMARY_IDENTITY[key]) != 64
+                   or any(ch not in '0123456789abcdef'
+                          for ch in APPROVED_OLD_PRIMARY_IDENTITY[key])
+                   for key in ('cmdline_sha256', 'launcher_sha256'))):
+        raise RuntimeError('Reviewed old primary process identity is unavailable')
+    require_route_only_startup()
+    old_ledger = gateway.V2_EVENT_OLD_LEDGER_PATH
+    if old_ledger == APPROVED_LEDGER_PATH:
+        raise RuntimeError('Dedicated worker cannot share the old primary ledger')
+    trust = gateway._v2_event_trust()  # Read-only old-project absence and key proof.
+    if _running_primary_identity(old_ledger) != APPROVED_OLD_PRIMARY_IDENTITY:
+        raise RuntimeError('Old primary process or ledger identity changed')
+    return trust
 
 
 def _loopback(host):

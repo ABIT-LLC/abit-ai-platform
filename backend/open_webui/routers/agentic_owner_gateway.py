@@ -455,7 +455,14 @@ async def receive_erp_event_v2(request: Request):
     from open_webui.utils import agentic_governance as ledger
     from open_webui.utils.agentic_bridge import canonical, digest, verify_event
 
-    trust = _v2_event_trust()
+    from open_webui.owner_route_only import require_private_worker_boundary
+
+    # A stale old-service PID or a different ledger mount cannot accept new
+    # intent, even if the source-pinned pathname still looks empty.
+    try:
+        trust = require_private_worker_boundary()
+    except RuntimeError:
+        raise HTTPException(503, 'Approved ERP v2 event route is unavailable') from None
     raw = bytearray()
     async for chunk in request.stream():
         raw.extend(chunk)

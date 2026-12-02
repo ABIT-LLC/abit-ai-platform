@@ -888,6 +888,7 @@ process.stdout.write('verified\\n');
     def test_v2_event_inbox_is_separate_signed_idempotent_and_held(self):
         from fastapi import HTTPException
         from open_webui.routers import agentic_owner_gateway as gateway
+        from open_webui import owner_route_only
         from open_webui.utils import agentic_governance as ledger
         from open_webui.utils.agentic_bridge import canonical, digest, signing_headers
 
@@ -930,12 +931,23 @@ process.stdout.write('verified\\n');
 
         with patch.object(ledger, 'path', return_value=self.registry.database), \
              patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}), \
+             patch.object(owner_route_only, 'require_private_worker_boundary',
+                          side_effect=gateway._v2_event_trust), \
              patch.multiple(gateway,
                  V2_EVENT_PROJECT_ID=project, V2_EVENT_OWNER_ID=owner,
                  V2_TARGET_ID=TARGET, V2_EVENT_SECRET_FILE=secret_file,
                  V2_EVENT_SECRET_SHA256=hashlib.sha256(secret.encode()).hexdigest(),
                  V2_EVENT_OLD_LEDGER_PATH=old_path,
                  V2_TRUST_OWNER_UID=os.geteuid()):
+            with patch.object(owner_route_only, 'require_private_worker_boundary',
+                              side_effect=RuntimeError('old primary PID changed')):
+                with self.assertRaises(HTTPException) as drift:
+                    call(body)
+                self.assertEqual(drift.exception.status_code, 503)
+            with ledger.connect(self.registry.database) as db:
+                self.assertEqual(db.execute(
+                    'SELECT count(*) FROM governance_inbox WHERE event_id=?',
+                    (body['event_id'],)).fetchone()[0], 0)
             first = call(body)
             self.assertEqual((first['event_id'], first['durable'], first['duplicate']),
                              (body['event_id'], True, False))

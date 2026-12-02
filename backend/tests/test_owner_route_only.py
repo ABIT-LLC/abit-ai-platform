@@ -138,6 +138,94 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(RuntimeError, 'installed fence differs'):
                     route.require_route_only_startup(values)
 
+    def test_future_worker_requires_live_old_primary_process_and_mount_identity(self):
+        with tempfile.TemporaryDirectory(prefix='old-primary-', dir=os.environ['TMPDIR']) as tmp:
+            home = Path(tmp)
+            old = home / 'old.sqlite'
+            old.write_bytes(b'synthetic old ledger')
+            old.chmod(0o600)
+            launcher = home / 'run-production.py'
+            launcher.write_text('source-reviewed production launcher')
+            launcher.chmod(0o660)
+            python = Path('/fixed/python')
+            proc = home / 'proc'
+            process = proc / '12345'
+            process.mkdir(parents=True)
+            (process / 'status').write_text('Uid:\t' + '\t'.join(
+                [str(os.geteuid())] * 4) + '\n')
+            command = (str(python) + '\0' + str(launcher) + '\0').encode()
+            (process / 'cmdline').write_bytes(command)
+            fields = ['S'] + ['0'] * 18 + ['998877']
+            (process / 'stat').write_text('12345 (python) ' + ' '.join(fields))
+            (process / 'root').symlink_to('/')
+            service = SimpleNamespace(stdout='MainPID=12345\nActiveState=active\n')
+            with patch.multiple(
+                    route, PROC_ROOT=proc, OLD_PRIMARY_PYTHON=python,
+                    OLD_PRIMARY_LAUNCHER=launcher,
+                    APPROVED_OWNER_UID=os.geteuid()), \
+                 patch.object(route.subprocess, 'run', return_value=service) as show:
+                original = route._running_primary_identity(old)
+                self.assertEqual(original['pid'], 12345)
+                self.assertEqual(original['start_ticks'], 998877)
+                self.assertEqual(original['ledger_ino'], old.stat().st_ino)
+                self.assertEqual(original['cmdline_sha256'],
+                                 hashlib.sha256(command).hexdigest())
+                self.assertEqual(original['launcher_sha256'],
+                                 hashlib.sha256(launcher.read_bytes()).hexdigest())
+                self.assertEqual(show.call_args.args[0][:3],
+                                 ['systemctl', 'show', 'abit-ai.service'])
+                (process / 'stat').write_text(
+                    '12345 (python) ' + ' '.join(fields[:-1] + ['998878']))
+                self.assertNotEqual(route._running_primary_identity(old), original)
+                (process / 'stat').write_text('12345 (python) ' + ' '.join(fields))
+                (process / 'cmdline').write_bytes(b'/wrong/python\0')
+                with self.assertRaisesRegex(RuntimeError, 'identity is unavailable'):
+                    route._running_primary_identity(old)
+                (process / 'cmdline').write_bytes(command)
+                (process / 'root').unlink()
+                (process / 'root').symlink_to(home)
+                with self.assertRaisesRegex(RuntimeError, 'identity is unavailable'):
+                    route._running_primary_identity(old)
+                (process / 'root').unlink()
+                (process / 'root').symlink_to('/')
+                bad_service = SimpleNamespace(stdout='MainPID=12345\nActiveState=inactive\n')
+                with patch.object(route.subprocess, 'run', return_value=bad_service):
+                    with self.assertRaisesRegex(RuntimeError, 'identity is unavailable'):
+                        route._running_primary_identity(old)
+
+    def test_future_worker_guard_is_held_without_reviewed_pid_and_denies_drift(self):
+        from open_webui.routers import agentic_owner_gateway as gateway
+
+        old = Path('/synthetic/old.sqlite')
+        private = Path('/synthetic/private/agentic-governance.sqlite')
+        snapshot = {
+            'pid': 12345, 'start_ticks': 998877,
+            'cmdline_sha256': 'a' * 64, 'launcher_sha256': 'b' * 64,
+            'ledger_dev': 2, 'ledger_ino': 3,
+        }
+        with patch.multiple(
+                route, APPROVED_LEDGER_PATH=private,
+                APPROVED_OLD_PRIMARY_IDENTITY=None), \
+             patch.object(route, 'require_route_only_startup', return_value=private) as startup, \
+             patch.object(gateway, '_v2_event_trust', return_value={}) as trust, \
+             patch.object(gateway, 'V2_EVENT_OLD_LEDGER_PATH', old), \
+             patch.object(route, '_running_primary_identity', return_value=snapshot) as process:
+            with self.assertRaisesRegex(RuntimeError, 'identity is unavailable'):
+                route.require_private_worker_boundary()
+            startup.assert_not_called()
+            route.APPROVED_OLD_PRIMARY_IDENTITY = snapshot
+            self.assertEqual(route.require_private_worker_boundary(), {})
+            startup.assert_called_once()
+            trust.assert_called_once()
+            process.assert_called_once_with(old)
+            route.APPROVED_OLD_PRIMARY_IDENTITY = {**snapshot, 'pid': 12346}
+            with self.assertRaisesRegex(RuntimeError, 'identity changed'):
+                route.require_private_worker_boundary()
+            route.APPROVED_OLD_PRIMARY_IDENTITY = snapshot
+            with patch.object(gateway, 'V2_EVENT_OLD_LEDGER_PATH', private):
+                with self.assertRaisesRegex(RuntimeError, 'cannot share'):
+                    route.require_private_worker_boundary()
+
     async def test_only_local_v2_http_and_dedicated_websocket_pass(self):
         called = []
         async def inner(scope, receive, send):

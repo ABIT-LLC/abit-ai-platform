@@ -50,11 +50,12 @@ function localBase(value) {
 async function post(base, route, body, headers, { fetchImpl = fetch, timeoutMs = 15000, sensitiveValues = [], verifyResponse = null } = {}) {
   const raw = canonical(body);
   if (Buffer.byteLength(raw) > MAX_BYTES) throw fail('Gateway request exceeds its transport bound');
+  const actionRoute=route==='call'||route==='v2/call';
   let response;
   try { response = await fetchImpl(localBase(base) + '/api/v1/agentic/gateway/' + route, {
     method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: raw,
     redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
-  }); } catch { throw Object.assign(fail('Governed gateway Core response is unavailable; preserve the original request'),{notSubmitted:route!=='call'}); }
+  }); } catch { throw Object.assign(fail('Governed gateway Core response is unavailable; preserve the original request'),{notSubmitted:!actionRoute}); }
   if (!response.ok) {
     let detail='';
     if ((response.headers.get('content-type')||'').toLowerCase().includes('application/json') && response.body) {
@@ -65,7 +66,7 @@ async function post(base, route, body, headers, { fetchImpl = fetch, timeoutMs =
           if(typeof text==='string' && text.trim() && Buffer.byteLength(text)<=1500 && !secrets.some(x=>text.includes(x)) && !/[<>\u0000-\u0008\u000b-\u001f]|traceback|authorization|bearer\s|(?:api[_-]?key|token|secret|password|cookie|credential)\s*[:=]/i.test(text))detail=text.trim();}
       } catch {} finally {await reader.cancel().catch(()=>{});}
     } else if(response.body) await response.body.cancel().catch(()=>{});
-    const failure=Object.assign(fail('Core HTTP '+response.status+(detail?': '+detail:': governed request rejected; preserve the original request')),{notSubmitted:route!=='call'});
+    const failure=Object.assign(fail('Core HTTP '+response.status+(detail?': '+detail:': governed request rejected; preserve the original request')),{notSubmitted:!actionRoute});
     if(detail)failure.safeCoreDetail=true;
     throw failure;
   }

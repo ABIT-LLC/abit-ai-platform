@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import wire from './wire.cjs';
+import route from './route_v2.cjs';
 const CORE = 'http://127.0.0.1:8888';
 const EDGE_FILE = '/var/lib/abit-ai-agentic-gateway/edge-token';
 export const TOOL = 'agentic_governance_action';
@@ -7,15 +8,16 @@ const DESCRIPTION='Execute a server-admitted ERP governance operation using the 
 function authenticated(authInfo) {
   return authInfo && typeof authInfo.clientId==='string' && authInfo.clientId.length>0 && authInfo.clientId.length<=512 && typeof authInfo.family==='string' && authInfo.family.length>0 && authInfo.family.length<=512 && Array.isArray(authInfo.scopes) && authInfo.scopes.includes('development') && Number.isSafeInteger(authInfo.expiresAt) && authInfo.expiresAt>Math.floor(Date.now()/1000);
 }
-export function governedToolDescriptor() {
+export function governedToolDescriptor(v2 = false) {
   return {name:TOOL,description:DESCRIPTION,inputSchema:{type:'object',properties:{
     session_id:{type:'string',pattern:wire.ID.source},call_id:{type:'string',pattern:wire.ID.source},
-    operation:{type:'string',maxLength:80},arguments:{type:'object',additionalProperties:{}}},
-    required:['session_id','call_id','operation','arguments'],additionalProperties:false},
+    operation:{type:'string',maxLength:80},arguments:{type:'object',additionalProperties:{}},
+    ...(v2?{route_binding:{type:'object',description:'Exact signed owner route from the server admission receipt'}}:{})},
+    required:['session_id','call_id','operation','arguments',...(v2?['route_binding']:[])],additionalProperties:false},
     annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},
     _meta:{securitySchemes:[{type:'oauth2',scopes:['development']}]}};
 }
-export function augmentToolList(raw, response, authInfo) {
+export function augmentToolList(raw, response, authInfo, v2 = false) {
   let rpc;
   try { rpc=Buffer.isBuffer(raw)?JSON.parse(raw.toString('utf8')):raw; } catch { return response; }
   if(rpc?.method!=='tools/list' || Array.isArray(rpc))return response;
@@ -29,7 +31,7 @@ export function augmentToolList(raw, response, authInfo) {
   // Preserve every ordinary descriptor and pagination field. Only the owned
   // tool is canonicalized, once on the terminal page of the backend listing.
   const tools=reply.result.tools.filter(item=>item.name!==TOOL);
-  if(cursor===undefined)tools.push(governedToolDescriptor());
+  if(cursor===undefined)tools.push(governedToolDescriptor(v2));
   const result={...reply,result:{...reply.result,tools}};
   return Buffer.isBuffer(response)?Buffer.from(JSON.stringify(result)):result;
 }
@@ -46,8 +48,9 @@ export function governedContent(input, result, verifiedRaw = null) {
   const {preview_base64,...metadata}=value;
   return [{type:'text',text:JSON.stringify({...result,result:metadata})},{type:'image',mimeType:'image/jpeg',data:preview_base64}];
 }
-export function createGatewayEdge({ coreUrl = CORE, secretFile = EDGE_FILE, fetchImpl = fetch } = {}) {
-  const base = wire.localBase(coreUrl);
+export function createGatewayEdge({ coreUrl = CORE, secretFile = EDGE_FILE, fetchImpl = fetch, routesV2 = null } = {}) {
+  const routes=routesV2===null?null:route.edgeRoutes(routesV2);
+  const base = routes?null:wire.localBase(coreUrl);
   return async function governedRpc(raw, authInfo) {
     let rpc;
     try { rpc = Buffer.isBuffer(raw) ? JSON.parse(raw.toString('utf8')) : raw; } catch { return null; }
@@ -59,7 +62,10 @@ export function createGatewayEdge({ coreUrl = CORE, secretFile = EDGE_FILE, fetc
     try {
       if (rpc.jsonrpc !== '2.0' || (typeof rpc.id !== 'string' && !Number.isSafeInteger(rpc.id)) || (typeof rpc.id === 'string' && rpc.id.length > 160)) throw wire.fail();
       wire.exact(rpc.params,Object.hasOwn(rpc.params,'_meta')?['name','arguments','_meta']:['name','arguments']);
-      const input = rpc.params.arguments;wire.exact(input,['session_id','call_id','operation','arguments']);
+      const input = rpc.params.arguments;
+      wire.exact(input, routes && input?.operation!=='transport.describe'
+        ? ['session_id','call_id','operation','arguments','route_binding']
+        : ['session_id','call_id','operation','arguments']);
       const clientSession = rpc.params._meta?.['openai/session'];
       if (!authenticated(authInfo)) throw wire.fail('Authenticated governed connection is unavailable');
       const connectionHash=wire.digest([authInfo.clientId,authInfo.family]);
@@ -71,20 +77,23 @@ export function createGatewayEdge({ coreUrl = CORE, secretFile = EDGE_FILE, fetc
         return {jsonrpc:'2.0',id:rpc.id,result:{content:[{type:'text',text:JSON.stringify(facts)}]}};
       }
       if (typeof clientSession !== 'string' || !clientSession || clientSession.length > 512 || typeof input.session_id !== 'string' || typeof input.call_id !== 'string' || !wire.ID.test(input.session_id) || !wire.ID.test(input.call_id) || typeof input.operation !== 'string' || !/^[A-Za-z][A-Za-z0-9_.:-]{0,79}$/.test(input.operation) || !wire.object(input.arguments)) throw wire.fail('Governed session metadata and exact operation are required');
+      const target=routes?route.edgeTarget(input.route_binding,input.session_id,connectionHash,routes):null;
       const body = { connection_hash:connectionHash,
         client_session_hash:wire.sha256(clientSession), session_id:input.session_id,
-        call_id:input.call_id, operation:input.operation, arguments:input.arguments };
-      const stamp = String(Math.floor(Date.now()/1000));const secret = wire.secretFile(secretFile);
+        call_id:input.call_id, operation:input.operation, arguments:input.arguments,
+        ...(routes?{route_binding:input.route_binding}:{}) };
+      const stamp = String(Math.floor(Date.now()/1000));
+      const secret = wire.secretFile(target?target.secretFile:secretFile);
       const signature = crypto.createHmac('sha256',secret).update(stamp+'\n'+wire.canonical(body)).digest('hex');
       const requestWire=wire.canonical(body);
       let verifiedRaw=null;
-      const result = await wire.post(base,'call',body,
+      const result = await wire.post(target?wire.localBase(target.coreUrl):base,routes?'v2/call':'call',body,
         {'X-ABIT-Gateway-Time':stamp,'X-ABIT-Gateway-Signature':signature,'Accept-Encoding':'identity'},
         {fetchImpl,timeoutMs:60000,sensitiveValues:[secret],verifyResponse(responseBytes,responseHeaders){
           const observed=responseHeaders.get('x-abit-gateway-response-signature')||'';
           if(!wire.HASH.test(observed))throw wire.fail('Signed gateway action receipt is missing');
           const expected=crypto.createHmac('sha256',secret)
-            .update('agov-action-response-v1\n'+stamp+'\n'+requestWire+'\n')
+            .update((routes?'agov-action-response-v2\n':'agov-action-response-v1\n')+stamp+'\n'+requestWire+'\n')
             .update(responseBytes).digest();
           if(!crypto.timingSafeEqual(Buffer.from(observed,'hex'),expected))
             throw wire.fail('Signed gateway action receipt is invalid');
@@ -99,7 +108,7 @@ export function createGatewayEdge({ coreUrl = CORE, secretFile = EDGE_FILE, fetc
 export function registerGovernedTool(server, z) {
   server.registerTool(TOOL, {
     description:DESCRIPTION,
-    inputSchema:{session_id:z.string().regex(wire.ID),call_id:z.string().regex(wire.ID),operation:z.string().max(80),arguments:z.record(z.string(),z.unknown())},
+    inputSchema:{session_id:z.string().regex(wire.ID),call_id:z.string().regex(wire.ID),operation:z.string().max(80),arguments:z.record(z.string(),z.unknown()),route_binding:z.unknown().optional()},
     annotations:{readOnlyHint:false,destructiveHint:false,idempotentHint:false,openWorldHint:true},
     _meta:{securitySchemes:[{type:'oauth2',scopes:['development']}]},
   }, async () => ({isError:true,content:[{type:'text',text:'Governed actions require the authenticated OAuth gateway edge. Direct backend execution is denied.'}]}));

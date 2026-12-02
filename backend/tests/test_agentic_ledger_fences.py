@@ -90,21 +90,38 @@ class DurableLedger(unittest.TestCase):
             )
             self.assertEqual(verify.stdout.strip(), 'visible')
 
-    def test_primary_cannot_claim_or_reconcile_registered_owner_queue(self):
+    def test_new_owner_invocation_is_atomically_pinned_and_primary_cannot_claim(self):
         from open_webui.utils.agentic_owner_route_protocol import ensure_route_schema
 
-        queued, _ = self.enqueue()
         with g.connect(self.db) as db:
             ensure_route_schema(db)
             db.execute(
                 "INSERT INTO owner_route VALUES(?,?,?,?,?,?)",
-                (OWNER, 'a' * 64, 'owner-target-2', 1, 'held', 'b' * 64),
+                (OWNER, 'a' * 64, 'owner-target-2', 2, 'enabled', 'b' * 64),
             )
+        queued, _ = self.enqueue()
+        with g.connect(self.db) as db:
+            pin = db.execute(
+                'SELECT * FROM owner_route_invocation WHERE invocation_id=?',
+                (queued['invocation_id'],),
+            ).fetchone()
+            self.assertEqual((pin['owner'], pin['target_id'], pin['route_epoch']),
+                             (OWNER, 'owner-target-2', 2))
+            with self.assertRaises(sqlite3.DatabaseError):
+                db.execute(
+                    "UPDATE governance_invocation SET state='running' WHERE invocation_id=?",
+                    (queued['invocation_id'],),
+                )
+            with self.assertRaises(sqlite3.DatabaseError):
+                db.execute(
+                    "UPDATE owner_route_invocation SET route_epoch=3 WHERE invocation_id=?",
+                    (queued['invocation_id'],),
+                )
         self.assertIsNone(self.claim())
         self.assertEqual(g.find(queued['invocation_id'], self.db, include_private=True)['state'], 'queued')
         self.assertEqual(g.recoverable(self.db)['queued_for_reconciliation'], [])
 
-    def test_primary_does_not_settle_registered_owner_expired_original(self):
+    def test_old_unpinned_original_keeps_primary_recovery_after_registration(self):
         from open_webui.utils.agentic_owner_route_protocol import ensure_route_schema
 
         queued, _ = self.enqueue()
@@ -120,8 +137,30 @@ class DurableLedger(unittest.TestCase):
                 "INSERT INTO owner_route VALUES(?,?,?,?,?,?)",
                 (OWNER, 'a' * 64, 'owner-target-2', 1, 'held', 'b' * 64),
             )
-        self.assertEqual(g.recoverable(self.db)['stale_marked_uncertain'], 0)
-        self.assertEqual(g.find(queued['invocation_id'], self.db, include_private=True)['state'], 'running')
+            self.assertIsNone(db.execute(
+                'SELECT 1 FROM owner_route_invocation WHERE invocation_id=?',
+                (queued['invocation_id'],),
+            ).fetchone())
+        self.assertEqual(g.recoverable(self.db)['stale_marked_uncertain'], 1)
+        self.assertEqual(g.find(queued['invocation_id'], self.db, include_private=True)['state'], 'uncertain')
+
+    def test_held_owner_route_refuses_new_work_before_task_lease(self):
+        from open_webui.utils.agentic_owner_route_protocol import ensure_route_schema
+
+        with g.connect(self.db) as db:
+            ensure_route_schema(db)
+            db.execute(
+                "INSERT INTO owner_route VALUES(?,?,?,?,?,?)",
+                (OWNER, 'a' * 64, 'owner-target-2', 1, 'held', 'b' * 64),
+            )
+        with self.assertRaisesRegex(ValueError, 'Owner route is held'):
+            self.enqueue()
+        self.assertIsNone(g.find('invocation-00000001', self.db))
+        with g.connect(self.db) as db:
+            self.assertIsNone(db.execute(
+                'SELECT invocation_id FROM governance_task_lease WHERE erp_project=? AND erp_task=?',
+                (P, T),
+            ).fetchone())
 
     def test_existing_nonregular_database_is_rejected_without_open(self):
         other = self.db.parent / 'other.sqlite'

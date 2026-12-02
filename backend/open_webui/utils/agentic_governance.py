@@ -462,7 +462,7 @@ def _enqueue(
     ):
         raise ValueError("Invalid scoped agent invocation")
     registered = db.execute(
-        'SELECT agent_id FROM governance_agent WHERE erp_project=? AND role=?', (project, target_role)
+        'SELECT agent_id,owner_id FROM governance_agent WHERE erp_project=? AND role=?', (project, target_role)
     ).fetchone()
     if not registered:
         raise ValueError("Target agent is not registered for this ERP project")
@@ -490,6 +490,15 @@ def _enqueue(
         if event_id:
             _ack_event(db, event_id, invocation_id, project)
         return _public(prior), False
+    route = None
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_route'"
+    ).fetchone():
+        route = db.execute(
+            'SELECT * FROM owner_route WHERE owner=?', (registered['owner_id'],)
+        ).fetchone()
+        if route is not None and route['state'] != 'enabled':
+            raise ValueError('Owner route is held; no new invocation may be admitted')
     if gate is not None or version:
         _gate(db, project, gate)
         _task_gate(db, project, task)
@@ -555,6 +564,14 @@ def _enqueue(
             parent_invocation_id,
         ),
     )
+    if route is not None:
+        db.execute(
+            '''INSERT INTO owner_route_invocation
+               (invocation_id,owner,connection_hash,target_id,route_epoch,key_sha256,created_at)
+               VALUES(?,?,?,?,?,?,?)''',
+            (invocation_id, route['owner'], route['connection_hash'],
+             route['target_id'], route['epoch'], route['key_sha256'], now),
+        )
     if event_id:
         _ack_event(db, event_id, invocation_id, project)
     _event(
@@ -685,16 +702,15 @@ def _owned(db, invocation_id, run_id, token, states):
     return row if lease and tuple(lease) == (invocation_id, row['lease_fence']) else None
 
 
-def _routed_owner_for_agent(db, agent_id):
-    """Primary worker has no authority to claim a registered owner."""
+def _owner_invocation_pinned(db, invocation_id):
+    """Primary work continues only for old unpinned originals."""
     if db.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_route'"
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_route_invocation'"
     ).fetchone() is None:
         return False
     return db.execute(
-        """SELECT 1 FROM owner_route r
-           JOIN governance_agent a ON a.owner_id=r.owner
-           WHERE a.agent_id=? LIMIT 1""", (agent_id,),
+        'SELECT 1 FROM owner_route_invocation WHERE invocation_id=?',
+        (invocation_id,),
     ).fetchone() is not None
 
 
@@ -703,7 +719,7 @@ def claim_invocation(invocation_id, run_id=None, *, gate, db_path=None, serializ
         row = db.execute("SELECT * FROM governance_invocation WHERE invocation_id=?", (invocation_id,)).fetchone()
         if not row or row['state'] != 'queued':
             return None
-        if _routed_owner_for_agent(db, row['agent_id']):
+        if _owner_invocation_pinned(db, row['invocation_id']):
             return None
         if row['packet_version'] != 1:
             raise ValueError('Execution requires a versioned WorkPacket; refresh legacy queued work')
@@ -1217,7 +1233,7 @@ def recoverable(db_path: Path | None = None) -> dict:
             "SELECT * FROM governance_invocation WHERE state='running' AND ((lease_expires_at IS NOT NULL AND lease_expires_at<?) OR (lease_expires_at IS NULL AND updated_at<?))",
             (now, now - RUN_STALE_SECONDS),
         ).fetchall():
-            if _routed_owner_for_agent(db, row['agent_id']):
+            if _owner_invocation_pinned(db, row['invocation_id']):
                 continue
             db.execute(
                 "UPDATE governance_invocation SET state='uncertain',reason='Execution lease expired; reconcile original run without replay',updated_at=? WHERE invocation_id=?",
@@ -1240,6 +1256,6 @@ def recoverable(db_path: Path | None = None) -> dict:
                 "SELECT invocation_id,agent_id FROM governance_invocation WHERE state='queued' AND submitted_at IS NULL AND dispatch_attempts<? ORDER BY created_at,invocation_id LIMIT 50",
                 (MAX_DISPATCH_ATTEMPTS,),
             )
-            if not _routed_owner_for_agent(db, r['agent_id'])
+            if not _owner_invocation_pinned(db, r['invocation_id'])
         ]
         return {'stale_marked_uncertain': stale, 'queued_for_reconciliation': queued}

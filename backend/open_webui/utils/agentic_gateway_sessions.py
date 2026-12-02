@@ -576,6 +576,11 @@ async def proof(scope, *, bridge, project_gate, config, registry, db_path=None,
                 session_secret=None):
     """Read-only capability negotiation. It does not admit a session or run."""
     await _authority(scope, bridge=bridge, project_gate=project_gate, config=config, db_path=db_path)
+    if session_secret is None:
+        from open_webui.utils.agentic_owner_route_protocol import pinned_invocation_route
+        with connect(db_path) as db:
+            if pinned_invocation_route(db, scope['invocation_id']) is not None:
+                raise ValueError('Owner-routed invocation requires a signed v2 proof')
     if not registry or any(not isinstance(x, Operation) for x in registry.values()):
         raise CapabilityUnavailable('No real gateway operation registry is installed')
     supported = {x.capability for x in registry.values()}
@@ -636,7 +641,7 @@ async def admit(value, *, bridge, project_gate, config, registry, db_path=None,
     sid = expected_sid
     admission = canonical(value)
     from open_webui.utils.agentic_owner_route_protocol import (
-        owner_route_registered, pin_admission_in_transaction,
+        key_sha256, pinned_invocation_route, pin_admission_in_transaction,
         pinned_admission_route, verify_admission_route,
     )
 
@@ -663,9 +668,17 @@ async def admit(value, *, bridge, project_gate, config, registry, db_path=None,
             if (route is None) == wants_v2:
                 raise ValueError('Original gateway protocol cannot be changed')
         else:
-            registered = owner_route_registered(db, scope['owner'])
-            if registered != wants_v2:
-                raise ValueError('Registered owner route cannot fall back to v1 admission')
+            invocation_route = pinned_invocation_route(db, scope['invocation_id'])
+            if (invocation_route is None) == wants_v2:
+                raise ValueError('Original invocation route protocol cannot be changed')
+            if wants_v2 and (
+                invocation_route['owner'] != scope['owner']
+                or invocation_route['connection_hash'] != profile['mcp_connection_hash']
+                or invocation_route['target_id'] != route_target_id
+                or invocation_route['route_epoch'] != route_expected_epoch
+                or invocation_route['key_sha256'] != key_sha256(route_signer.public_key())
+            ):
+                raise ValueError('Signed owner route differs from invocation cutover pin')
             _owned(db, scope['invocation_id'])
             db.execute(
                 'INSERT INTO governance_gateway_session VALUES(?,?,?,?,?,NULL,?,?)',

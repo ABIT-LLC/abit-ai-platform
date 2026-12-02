@@ -44,7 +44,7 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
                 directory = Path(tmp)
                 directory.chmod(0o2750)
                 token_file = directory / 'receipt-token'
-                token_file.write_text('r' * 48)
+                token_file.write_text('r' * 48 + '\n')
                 token_file.chmod(0o640)
                 with patch.multiple(
                     gateway,

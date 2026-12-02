@@ -64,6 +64,47 @@ def feature(payload: dict): pass
         self.assertEqual(errors, [])
         self.assertIn(("POST", "/brand-new-feature"), {(o.method, o.path) for o in operations})
 
+    def test_route_only_gateway_is_inventory_root_but_never_public_primary(self):
+        self.write("backend/open_webui/routers/agentic_owner_gateway.py", """from fastapi import APIRouter
+router = APIRouter()
+@router.post("/gateway/v2/proof")
+def proof(): pass
+@router.post("/gateway/v2/admit")
+def admit(): pass
+@router.post("/gateway/v2/receipt")
+def receipt(): pass
+@router.post("/gateway/v2/original-receipt")
+def original_receipt(): pass
+@router.post("/gateway/v2/call")
+def call(): pass
+""")
+        self.write("backend/open_webui/owner_route_only.py", """from fastapi import FastAPI
+from open_webui.routers import agentic_owner_gateway as owner
+PREFIX = "/api/v1/agentic"
+def build():
+    inner = FastAPI()
+    inner.include_router(owner.router, prefix=PREFIX)
+    return inner
+""")
+        operations, errors = guard.check(self.root)
+        self.assertEqual(errors, [])
+        self.assertNotIn(
+            ("POST", "/api/v1/agentic/gateway/v2/proof"),
+            {(item.method, item.path) for item in operations},
+        )
+        self.write("backend/open_webui/routers/orphan.py", """from fastapi import APIRouter
+router = APIRouter()
+@router.get("/orphan")
+def orphan(): pass
+""")
+        self.assertIn("unregistered router with HTTP operations", self.errors())
+        (self.root / "backend/open_webui/routers/orphan.py").unlink()
+        self.append("backend/open_webui/main.py", """
+from open_webui.routers import agentic_owner_gateway
+app.include_router(agentic_owner_gateway.router, prefix="/api/v1/agentic")
+""")
+        self.assertIn("must not be mounted by the public primary app", self.errors())
+
     def test_unregistered_new_router_fails(self):
         self.write("backend/open_webui/routers/new_feature.py", """from fastapi import APIRouter
 router = APIRouter()

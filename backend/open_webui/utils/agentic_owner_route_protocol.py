@@ -85,6 +85,37 @@ ROUTE_SCHEMA_SQL = '''
                 BEFORE DELETE ON owner_route_command
                 BEGIN SELECT RAISE(ABORT,'Route command audit is immutable'); END;
 
+              CREATE TABLE IF NOT EXISTS owner_route_invocation (
+                invocation_id TEXT PRIMARY KEY,
+                owner TEXT NOT NULL,
+                connection_hash TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                route_epoch INTEGER NOT NULL CHECK(route_epoch>=1),
+                key_sha256 TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                FOREIGN KEY(invocation_id) REFERENCES governance_invocation(invocation_id)
+              );
+              CREATE TRIGGER IF NOT EXISTS owner_route_invocation_no_update
+                BEFORE UPDATE ON owner_route_invocation
+                BEGIN SELECT RAISE(ABORT,'Owner invocation route pin is immutable'); END;
+              CREATE TRIGGER IF NOT EXISTS owner_route_invocation_no_delete
+                BEFORE DELETE ON owner_route_invocation
+                BEGIN SELECT RAISE(ABORT,'Owner invocation route pin is immutable'); END;
+              -- The already-running primary process has no source-level v2
+              -- partition. Even if it sees a newly queued v2 row, SQLite
+              -- denies a claim or replay before any lease/state mutation.
+              -- A dedicated owner worker must add a separately reviewed
+              -- fenced claim path before any v2 work can execute.
+              CREATE TRIGGER IF NOT EXISTS owner_route_invocation_no_legacy_claim
+                BEFORE UPDATE OF state,automation_run_id,lease_token,
+                                 lease_expires_at,submitted_at
+                ON governance_invocation
+                WHEN EXISTS(
+                  SELECT 1 FROM owner_route_invocation p
+                  WHERE p.invocation_id=OLD.invocation_id
+                )
+                BEGIN SELECT RAISE(ABORT,'Owner-routed invocation requires dedicated worker'); END;
+
               CREATE TABLE IF NOT EXISTS governance_gateway_session_route (
                 session_id TEXT PRIMARY KEY,
                 binding_json TEXT NOT NULL,
@@ -300,11 +331,15 @@ def sign_route_offer(db, *, proof, connection_hash, target_id, private_key):
             or type(proof.get('expires_at')) is not int):
         raise RouteDenied('Original scope proof is not route-bindable')
     row = db.execute('SELECT * FROM owner_route WHERE owner=?', (owner,)).fetchone()
-    if (row is None or row['state'] != 'enabled'
+    invocation = pinned_invocation_route(db, scope.get('invocation_id'))
+    if (row is None or invocation is None or row['state'] != 'enabled'
             or row['connection_hash'] != connection_hash
             or row['target_id'] != target_id
-            or row['key_sha256'] != key_sha256(private_key.public_key())):
-        raise RouteDenied('Original owner route is unavailable')
+            or row['key_sha256'] != key_sha256(private_key.public_key())
+            or any(invocation[key] != row[key] for key in (
+                'owner', 'connection_hash', 'target_id', 'key_sha256'))
+            or invocation['route_epoch'] != row['epoch']):
+        raise RouteDenied('Original owner route or invocation pin is unavailable')
     offer = {
         'protocol_version': 2, 'owner': owner,
         'connection_hash': connection_hash, 'target_id': target_id,
@@ -365,6 +400,22 @@ def verify_route_offer(value, *, proof, public_key, owner, connection_hash,
     return offer
 
 
+
+def pinned_invocation_route(db, invocation_id):
+    """Read the immutable transaction-bound route of one new original."""
+    if not _id(invocation_id, COMMAND):
+        raise RouteDenied('Invalid owner invocation identity')
+    if db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_route_invocation'"
+    ).fetchone() is None:
+        return None
+    row = db.execute(
+        'SELECT * FROM owner_route_invocation WHERE invocation_id=?',
+        (invocation_id,),
+    ).fetchone()
+    return dict(row) if row else None
+
+
 def owner_route_registered(db, owner):
     """A registered owner must never silently fall back to v1 admission."""
     if not _id(owner, OWNER):
@@ -398,7 +449,7 @@ def pin_admission_in_transaction(db, *, owner, connection_hash, session_id,
             and _id(admission_digest, HASH) and _id(target_id, TARGET)):
         raise RouteDenied('Exact admitted owner route inputs are required')
     session = db.execute(
-        'SELECT scope_json,admission_json,connection_hash FROM governance_gateway_session '
+        'SELECT invocation_id,scope_json,admission_json,connection_hash FROM governance_gateway_session '
         'WHERE session_id=?', (session_id,),
     ).fetchone()
     if (session is None or session['connection_hash'] != connection_hash
@@ -409,13 +460,17 @@ def pin_admission_in_transaction(db, *, owner, connection_hash, session_id,
     if pinned_admission_route(db, session_id) is not None:
         raise RouteDenied('Original session route is already pinned')
     row = db.execute('SELECT * FROM owner_route WHERE owner=?', (owner,)).fetchone()
-    if (row is None or row['state'] != 'enabled'
+    invocation = pinned_invocation_route(db, session['invocation_id'])
+    if (row is None or invocation is None or row['state'] != 'enabled'
             or row['connection_hash'] != connection_hash
             or row['target_id'] != target_id
             or row['key_sha256'] != key_sha256(private_key.public_key())
+            or any(invocation[key] != row[key] for key in (
+                'owner', 'connection_hash', 'target_id', 'key_sha256'))
+            or invocation['route_epoch'] != row['epoch']
             or (expected_epoch is not None
                 and (type(expected_epoch) is not int or row['epoch'] != expected_epoch))):
-        raise RouteDenied('Owner route target, epoch or signing key is unavailable')
+        raise RouteDenied('Owner route target, epoch or invocation pin is unavailable')
     issued_at = int(time.time() if now is None else now)
     if issued_at < 0:
         raise RouteDenied('Invalid route issue time')

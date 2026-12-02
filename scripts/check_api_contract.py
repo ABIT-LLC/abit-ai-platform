@@ -17,6 +17,8 @@ import sys
 
 HTTP_METHODS = frozenset(("get", "post", "put", "patch", "delete", "options", "head", "trace"))
 MAIN = "open_webui.main.app"
+ROUTE_ONLY = "open_webui.owner_route_only.inner"
+OWNER_ROUTER = "open_webui.routers.agentic_owner_gateway.router"
 UI_MODULE = "open_webui.utils.developer_ui"
 SLACK_UI_MODULE = "open_webui.utils.slack_ui"
 
@@ -217,9 +219,29 @@ def check(root: Path, policy_path: Path | None = None):
         for child, child_prefix, child_visible in includes.get(key, []):
             visit(child, prefix + child_prefix, visible and child_visible, stack + (key,))
 
-    for key in [MAIN] + helpers:
+    if MAIN in objects:
+        visit(MAIN)
+    primary_reached = set(reached)
+    if OWNER_ROUTER in primary_reached:
+        errors.append("owner route v2 gateway must not be mounted by the public primary app")
+    for key in helpers:
         if key in objects:
             visit(key)
+    # Sidecar operations are checked separately; they are never part of the
+    # primary app's OpenAPI/Postman inventory returned by this guard.
+    primary_operations = list(operations)
+    if "open_webui.owner_route_only" in by_module:
+        if ROUTE_ONLY not in objects:
+            errors.append("route-only app must declare its statically named FastAPI router")
+        else:
+            visit(ROUTE_ONLY)
+            sidecar = operations[len(primary_operations):]
+            expected = {("POST", "/api/v1/agentic/gateway/v2/" + name)
+                        for name in ("proof", "admit", "receipt", "original-receipt", "call")}
+            if {(item.method, item.path) for item in sidecar} != expected or any(
+                    not item.visible for item in sidecar):
+                errors.append("route-only app must expose exactly five visible v2 POST operations")
+    operations = primary_operations
     for key in sorted(set(declarations) - reached):
         errors.append(f"unregistered router with HTTP operations: {key}")
     required = {"/api/v1/developer/", "/api/v1/developer/openapi.json", "/api/v1/developer/postman.json"}

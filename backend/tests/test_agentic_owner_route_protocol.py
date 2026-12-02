@@ -124,6 +124,38 @@ class RouteContract(unittest.TestCase):
         self.assertEqual((live['state'], live['epoch']), ('enabled', 2))
         return live
 
+    def pin_synthetic_invocation(self, ident):
+        """Model a future dedicated worker's already claimed fixture original."""
+        from open_webui.utils import agentic_governance as ledger
+
+        with ledger.connect(self.registry.database) as db:
+            db.execute(
+                """INSERT OR IGNORE INTO governance_agent
+                   (agent_id,erp_project,erp_user,role,owner_id,created_at)
+                   VALUES(?,?,?,?,?,?)""",
+                ('agent-route-fixture-0001', 'PROJ-0091', 'owner@example.test',
+                 'developer', OWNER_A, 1),
+            )
+            db.execute(
+                """INSERT INTO governance_invocation
+                   (invocation_id,erp_project,erp_task,from_role,target_role,
+                    agent_id,context_hash,context,task_revision,state,created_at,updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (ident, 'PROJ-0091', 'TASK-0091', 'project_manager',
+                 'developer', 'agent-route-fixture-0001', 'a' * 64,
+                 'synthetic route fixture', 'rev-1', 'running', 1, 1),
+            )
+            active = db.execute(
+                'SELECT * FROM owner_route WHERE owner=?', (OWNER_A,),
+            ).fetchone()
+            db.execute(
+                """INSERT INTO owner_route_invocation
+                   (invocation_id,owner,connection_hash,target_id,route_epoch,
+                    key_sha256,created_at) VALUES(?,?,?,?,?,?,?)""",
+                (ident, OWNER_A, CONN_A, TARGET, active['epoch'],
+                 self.pin, 1),
+            )
+
     def test_new_owner_begins_held_and_exact_cas_is_idempotent(self):
         held = self.registry.operator_cas(**self.command())
         self.assertEqual(held, self.registry.operator_cas(**self.command()))
@@ -314,6 +346,7 @@ process.stdout.write('verified\\n');
     def _atomic_gateway_session(self, *, commit=True):
         from open_webui.utils import agentic_gateway_sessions as gateway
         self.enable()
+        self.pin_synthetic_invocation('original-invocation-0001')
         scope = {'owner': OWNER_A, 'task_id': 'TASK-1', 'role': 'developer',
                  'invocation_id': 'original-invocation-0001'}
         admission = {'scope': scope, 'original': 'one-admission'}
@@ -514,12 +547,67 @@ process.stdout.write('verified\\n');
             'result': None, 'replayed': True,
         })
 
-    def test_admit_pins_route_once_and_registered_owner_cannot_fall_back(self):
+    def test_existing_owner_unpinned_original_keeps_v1_admission_and_receipt(self):
+        from contextlib import ExitStack
         from types import SimpleNamespace
         from open_webui.utils import agentic_gateway_sessions as gateway
         from open_webui.utils import agentic_relay_scope
 
         self.enable()
+        scope = {
+            'owner': OWNER_A, 'account_id': 'a' * 64,
+            'invocation_id': 'legacy-invocation-0001',
+            'run_id': 'legacy-run-0001', 'work_packet_digest': 'c' * 64,
+            'job_id': 'aibit_' + 'f' * 48, 'tool_scopes': ['context.read'],
+        }
+        async def authority(*args, **kwargs):
+            return None
+        with ExitStack() as stack:
+            for item in (
+                patch.object(gateway, '_authority', side_effect=authority),
+                patch.object(gateway, '_profile',
+                             return_value={'mcp_connection_hash': CONN_A}),
+                patch.object(gateway, '_owned', return_value=None),
+                patch.object(gateway, 'edge_secret', return_value='e' * 40),
+            ):
+                stack.enter_context(item)
+            async def handler(*args, **kwargs):
+                return {}
+            operations = {'context.read': gateway.Operation(
+                'context.read', frozenset({'developer'}), handler,
+            )}
+            old_proof = asyncio.run(gateway.proof(
+                scope, bridge=None, project_gate=None, config={},
+                registry=operations, db_path=self.registry.database,
+            ))
+            self.assertEqual(old_proof['protocol_version'], 1)
+            stack.enter_context(patch.object(
+                agentic_relay_scope, '_proof', return_value=old_proof,
+            ))
+            value = {
+                'protocol_version': 1, 'scope': scope,
+                'preflight_proof': old_proof, 'submission_proof': old_proof,
+            }
+            accepted = asyncio.run(gateway.admit(
+                value, bridge=None, project_gate=None, config={},
+                registry=operations, db_path=self.registry.database,
+            ))
+            self.assertNotIn('route_binding', accepted)
+            self.assertEqual(gateway.original_receipt(
+                value, db_path=self.registry.database,
+            ), accepted)
+            with gateway.connect(self.registry.database) as db:
+                self.assertIsNone(route.pinned_admission_route(
+                    db, old_proof['gateway_session_id'],
+                ))
+
+    def test_admit_pins_route_once_and_pinned_invocation_cannot_fall_back(self):
+        from types import SimpleNamespace
+        from open_webui.utils import agentic_gateway_sessions as gateway
+        from open_webui.utils import agentic_relay_scope
+
+        self.enable()
+        self.pin_synthetic_invocation('original-invocation-0001')
         scope = {
             'owner': OWNER_A, 'account_id': 'a' * 64,
             'invocation_id': 'original-invocation-0001',
@@ -643,6 +731,7 @@ process.stdout.write('verified\\n');
         from open_webui.utils.agentic_bridge import digest
 
         self.enable()
+        self.pin_synthetic_invocation('original-invocation-0001')
         secret = 'target-only-' + 'v' * 40
         scope = {
             'owner': OWNER_A, 'account_id': 'a' * 64,
@@ -738,6 +827,7 @@ process.stdout.write('verified\\n');
         from open_webui.utils.agentic_bridge import digest
 
         self.enable()
+        self.pin_synthetic_invocation('original-invocation-0002')
         secret = 'target-only-' + 'v' * 40
         scope = {
             'owner': OWNER_A, 'account_id': 'a' * 64,

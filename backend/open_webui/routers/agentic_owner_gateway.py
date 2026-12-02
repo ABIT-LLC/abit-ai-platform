@@ -102,11 +102,11 @@ def _read_receipt_token():
                 os.close(fd)
         finally:
             os.close(directory)
-        if hashlib.sha256(raw).hexdigest() != V2_RECEIPT_READ_TOKEN_SHA256:
-            raise ValueError('Receipt token differs from source pin')
         token = raw.decode('ascii').strip()
         if not 32 <= len(token) <= 256 or any(ch.isspace() for ch in token):
             raise ValueError('Receipt token syntax changed')
+        if hashlib.sha256(token.encode('ascii')).hexdigest() != V2_RECEIPT_READ_TOKEN_SHA256:
+            raise ValueError('Receipt token differs from source pin')
         return token
     except (OSError, UnicodeError, ValueError):
         raise HTTPException(503, 'Approved original receipt reader is unavailable') from None

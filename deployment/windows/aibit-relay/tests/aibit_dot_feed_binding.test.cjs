@@ -438,7 +438,8 @@ function actualShapedToolContext(base) {
   // imports, adapter construction, admission or network/browser operations run.
   const fs = require('node:fs');
   const gateway = fs.readFileSync(require.resolve('../../../linux/abit-ai/agentic-gateway/relay.cjs'), 'utf8');
-  const start = gateway.indexOf('function toolContext('), end = gateway.indexOf('function createGatewayAdapter(');
+  const start = gateway.indexOf('function toolContext(');
+  const end = gateway.indexOf('\nfunction ', start + 1);
   assert.ok(start >= 0 && end > start);
   const toolContext = vm.runInNewContext('(' + gateway.slice(start, end) + ')', {
     w: {ID: /^[A-Za-z0-9_-]{1,160}$/, fail: () => Error('Existing governed intake bound')},

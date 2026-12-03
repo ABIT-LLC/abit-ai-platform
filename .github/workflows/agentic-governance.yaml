@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
@@ -32,7 +33,13 @@ jobs:
               if match and match[1].lower() in needed:
                   found[match[1].lower()] = match[0]
           assert set(found) == needed, 'Missing direct application dependency pins'
-          print('\n'.join(found.values()))
+          # open_webui.__init__ imports Typer when a focused fixture uses
+          # package imports. The application lockfile pins this transitive dep.
+          import tomllib
+          locked = [item['version'] for item in tomllib.loads(Path('uv.lock').read_text())['package']
+                    if item['name'] == 'typer']
+          assert locked == ['0.25.1'], 'Typer application lock pin changed'
+          print('\n'.join([*found.values(), 'typer==0.25.1']))
           PY
           python -m pip install -r "${RUNNER_TEMP}/governance-test-requirements.txt"
       - name: Prepare isolated approved workspace fixture
@@ -41,5 +48,5 @@ jobs:
         run: |
           python scripts/run_agentic_governance_tests.py \
             --output-dir "$RUNNER_TEMP/orch21-governance" \
-            --expected-commit "$GITHUB_SHA" \
+            --expected-commit "${{ github.event.pull_request.head.sha || github.sha }}" \
             --expected-modules 68 --expected-tests 1084

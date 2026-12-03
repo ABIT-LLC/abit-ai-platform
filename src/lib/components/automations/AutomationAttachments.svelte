@@ -87,9 +87,7 @@
 			if (!item.id && item.file) {
 				// Images are kept as binary for vision; documents must finish text extraction.
 				const isImage = item.kind === 'image';
-				const uploaded = await uploadFile(
-					localStorage.token, item.file, null, !isImage, !isImage
-				);
+				const uploaded = await uploadFile(localStorage.token, item.file, null, !isImage, !isImage);
 				if (!uploaded?.id || uploaded.error) {
 					throw new Error(uploaded?.error || 'Upload failed. Please retry.');
 				}
@@ -111,15 +109,21 @@
 			const resolvedKind = kindOf(item.name, result.meta?.content_type ?? '');
 			if (!resolvedKind) throw new Error('Unsupported file format.');
 			item.kind = resolvedKind;
-			if (!Number.isFinite(Number(result.meta?.size)) ||
-				Number(result.meta?.size) <= 0 || Number(result.meta?.size) > MAX_FILE_BYTES) {
+			if (
+				!Number.isFinite(Number(result.meta?.size)) ||
+				Number(result.meta?.size) <= 0 ||
+				Number(result.meta?.size) > MAX_FILE_BYTES
+			) {
 				throw new Error('Attachment must be between 1 byte and 10 MB.');
 			}
 
 			if (item.kind === 'image') {
 				await loadPreview(item);
-			} else if (result.data?.status !== 'completed' ||
-				typeof result.data?.content !== 'string' || !result.data.content.trim()) {
+			} else if (
+				result.data?.status !== 'completed' ||
+				typeof result.data?.content !== 'string' ||
+				!result.data.content.trim()
+			) {
 				throw new Error('Document text extraction did not finish. Retry or choose another file.');
 			} else if (result.data.content.length > 50_000) {
 				throw new Error('Document text exceeds 50,000 characters.');
@@ -201,7 +205,9 @@
 
 <div
 	class="px-5 pb-3"
-	on:dragover={(event) => { if (event.dataTransfer?.types.includes('Files')) event.preventDefault(); }}
+	on:dragover={(event) => {
+		if (event.dataTransfer?.types.includes('Files')) event.preventDefault();
+	}}
 	on:drop={handleDrop}
 	role="group"
 	aria-label="Automation attachments"
@@ -228,12 +234,15 @@
 		<span aria-hidden="true">+</span> Attach files
 	</button>
 	<p class="text-xs text-gray-500 mt-1.5">
-		Paste screenshots, choose files or drag them here. PNG/JPEG, PDF, DOCX, XLSX, TXT, MD, CSV and JSON; max 10 files, 10 MB each.
+		Paste screenshots, choose files or drag them here. PNG/JPEG, PDF, DOCX, XLSX, TXT, MD, CSV and
+		JSON; max 10 files, 10 MB each.
 	</p>
 	{#if items.length}
 		<ul class="flex flex-wrap gap-2 mt-2" aria-label="Automation attachments">
 			{#each items as item (item.key)}
-				<li class="rounded-lg border border-gray-200 dark:border-gray-700 px-2.5 py-2 max-w-48 min-w-24">
+				<li
+					class="rounded-lg border border-gray-200 dark:border-gray-700 px-2.5 py-2 max-w-48 min-w-24"
+				>
 					{#if item.preview}
 						<img src={item.preview} alt={item.name} class="h-20 w-28 object-contain" />
 					{:else if item.kind === 'document'}
@@ -246,7 +255,12 @@
 						<p role="status" class="text-xs text-gray-500">Uploading or checking...</p>
 					{:else if item.status === 'error'}
 						<p role="alert" class="text-xs text-red-500">{item.error}</p>
-						<button type="button" class="text-xs underline mr-2" {disabled} on:click={() => process(item)}>
+						<button
+							type="button"
+							class="text-xs underline mr-2"
+							{disabled}
+							on:click={() => process(item)}
+						>
 							Retry
 						</button>
 					{/if}
@@ -255,8 +269,8 @@
 						class="text-xs underline"
 						{disabled}
 						aria-label={'Remove ' + item.name}
-						on:click={() => remove(item)}
-					>Remove</button>
+						on:click={() => remove(item)}>Remove</button
+					>
 				</li>
 			{/each}
 		</ul>

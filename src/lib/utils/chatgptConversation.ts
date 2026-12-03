@@ -9,7 +9,8 @@ export const safeChatGPTConversationUrl = (value: unknown): string | null => {
 			url.port ||
 			url.username ||
 			url.password
-		) return null;
+		)
+			return null;
 		const path = url.pathname.replace(/\/$/, '');
 		const conversation = '[A-Za-z0-9_-]{5,190}';
 		const general = new RegExp(`^/c/${conversation}$`);

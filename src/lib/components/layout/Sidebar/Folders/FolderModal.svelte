@@ -78,7 +78,11 @@
 				});
 				const result = await response.json().catch(() => ({}));
 				if (!response.ok) throw new Error(result.detail || 'ChatGPT project creation failed');
-				if (result?.ok !== true || typeof result?.folder_id !== 'string' || !result.folder_id.trim()) {
+				if (
+					result?.ok !== true ||
+					typeof result?.folder_id !== 'string' ||
+					!result.folder_id.trim()
+				) {
 					throw new Error('Project creation was not confirmed. Retry the same request.');
 				}
 				await onSubmit({ synced: true, folder_id: result.folder_id });

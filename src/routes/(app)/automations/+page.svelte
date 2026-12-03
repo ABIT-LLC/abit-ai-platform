@@ -619,7 +619,9 @@
 									className={`size-3.5 shrink-0 transition-transform ${collapsedFolderKeys.has(group.key) ? '-rotate-90' : ''}`}
 								/>
 								<FolderIcon className="size-4 shrink-0 text-gray-500" />
-								<span class="min-w-0 flex-1 truncate text-[0.8125rem] font-semibold text-gray-800 dark:text-gray-200">
+								<span
+									class="min-w-0 flex-1 truncate text-[0.8125rem] font-semibold text-gray-800 dark:text-gray-200"
+								>
 									{group.name}
 								</span>
 								<span class="shrink-0 text-xs tabular-nums text-gray-500 dark:text-gray-400">
@@ -629,137 +631,143 @@
 							{#if !collapsedFolderKeys.has(group.key)}
 								<div class="grid gap-y-0.5 pl-4">
 									{#each group.items as automation (automation.id)}
-						<div
-							role="button"
-							tabindex="0"
-							aria-label={$i18n.t('Open automation')}
-							class="group flex min-h-8 w-full cursor-pointer items-center gap-2 overflow-hidden rounded-xl px-2 py-1 text-left"
-							on:click={() => {
-								goto(`/automations/${automation.id}`);
-							}}
-							on:keydown={(e) => {
-								if (e.key === 'Enter' || e.key === ' ') {
-									e.preventDefault();
-									goto(`/automations/${automation.id}`);
-								}
-							}}
-						>
-							<div class="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
-								<div class="flex min-w-0 flex-1 flex-col overflow-hidden">
-									<div class="flex min-w-0 items-center gap-2 overflow-hidden">
-										<div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-											<Tooltip content={automation.name} className="min-w-0" placement="top-start">
-												<div
-													class="truncate text-[0.8125rem] leading-5 text-gray-800 group-hover:underline dark:text-gray-200"
-												>
-													{automation.name}
-												</div>
-											</Tooltip>
-
-											<Tooltip
-												content={automation.last_run_at
-													? dayjs(automation.last_run_at / 1000000).format('LLLL')
-													: $i18n.t('Never')}
-											>
-												<div
-													class="shrink-0 truncate text-[0.6875rem] leading-5 text-gray-400 dark:text-gray-600"
-												>
-													{formatLastRun(automation)}
-												</div>
-											</Tooltip>
-										</div>
-									</div>
-								</div>
-							</div>
-
-							<div
-								class="hidden max-w-56 shrink-0 self-center truncate text-right text-[0.6875rem] leading-5 text-gray-500 dark:text-gray-500 md:block"
-							>
-								<Tooltip
-									content={`${formatRRule(automation.data.rrule)} · ${formatDestination(automation)}`}
-									className="min-w-0"
-								>
-									<div class="truncate">
-										{formatRRule(automation.data.rrule)} · {formatDestination(automation)}
-									</div>
-								</Tooltip>
-							</div>
-
-							<div class="flex shrink-0 flex-row items-center self-center">
-								{#if shiftKey}
-									<Tooltip content={$i18n.t('Delete')}>
-										<button
-											class="flex size-6 items-center justify-center rounded-lg text-gray-400 transition dark:text-gray-500"
-											type="button"
-											aria-label={$i18n.t('Delete')}
-											on:click={(e) => {
-												e.preventDefault();
-												e.stopPropagation();
-												deleteHandler(automation);
-											}}
-										>
-											<GarbageBin className="size-4" />
-										</button>
-									</Tooltip>
-								{:else}
-									<div class="flex shrink-0 flex-row items-center gap-1.5 self-center">
-										<AutomationMenu
-											show={openAutomationMenuId === automation.id}
-											editHandler={() => {
+										<div
+											role="button"
+											tabindex="0"
+											aria-label={$i18n.t('Open automation')}
+											class="group flex min-h-8 w-full cursor-pointer items-center gap-2 overflow-hidden rounded-xl px-2 py-1 text-left"
+											on:click={() => {
 												goto(`/automations/${automation.id}`);
 											}}
-											cloneHandler={() => {
-												cloneHandler(automation);
-											}}
-											runHandler={() => {
-												runNowHandler(automation);
-											}}
-											deleteHandler={() => {
-												deleteTarget = automation;
-												showDeleteConfirm = true;
-											}}
-											onClose={() => {
-												openAutomationMenuId = null;
-											}}
-										>
-											<button
-												class="flex size-6 items-center justify-center rounded-lg text-gray-400 transition dark:text-gray-500"
-												type="button"
-												aria-label={$i18n.t('Automation Menu')}
-												on:click={(e) => {
+											on:keydown={(e) => {
+												if (e.key === 'Enter' || e.key === ' ') {
 													e.preventDefault();
-													e.stopPropagation();
-													openAutomationMenuId =
-														openAutomationMenuId === automation.id ? null : automation.id;
-												}}
-											>
-												<EllipsisHorizontal className="size-4" />
-											</button>
-										</AutomationMenu>
-
-										<button
-											class="flex h-6 items-center"
-											type="button"
-											on:click={(e) => {
-												e.stopPropagation();
-												e.preventDefault();
+													goto(`/automations/${automation.id}`);
+												}
 											}}
 										>
-											<Tooltip
-												content={automation.is_active ? $i18n.t('Enabled') : $i18n.t('Disabled')}
+											<div class="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+												<div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+													<div class="flex min-w-0 items-center gap-2 overflow-hidden">
+														<div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+															<Tooltip
+																content={automation.name}
+																className="min-w-0"
+																placement="top-start"
+															>
+																<div
+																	class="truncate text-[0.8125rem] leading-5 text-gray-800 group-hover:underline dark:text-gray-200"
+																>
+																	{automation.name}
+																</div>
+															</Tooltip>
+
+															<Tooltip
+																content={automation.last_run_at
+																	? dayjs(automation.last_run_at / 1000000).format('LLLL')
+																	: $i18n.t('Never')}
+															>
+																<div
+																	class="shrink-0 truncate text-[0.6875rem] leading-5 text-gray-400 dark:text-gray-600"
+																>
+																	{formatLastRun(automation)}
+																</div>
+															</Tooltip>
+														</div>
+													</div>
+												</div>
+											</div>
+
+											<div
+												class="hidden max-w-56 shrink-0 self-center truncate text-right text-[0.6875rem] leading-5 text-gray-500 dark:text-gray-500 md:block"
 											>
-												<Switch
-													bind:state={automation.is_active}
-													on:change={() => {
-														toggleHandler(automation);
-													}}
-												/>
-											</Tooltip>
-										</button>
-									</div>
-								{/if}
-							</div>
-						</div>
+												<Tooltip
+													content={`${formatRRule(automation.data.rrule)} · ${formatDestination(automation)}`}
+													className="min-w-0"
+												>
+													<div class="truncate">
+														{formatRRule(automation.data.rrule)} · {formatDestination(automation)}
+													</div>
+												</Tooltip>
+											</div>
+
+											<div class="flex shrink-0 flex-row items-center self-center">
+												{#if shiftKey}
+													<Tooltip content={$i18n.t('Delete')}>
+														<button
+															class="flex size-6 items-center justify-center rounded-lg text-gray-400 transition dark:text-gray-500"
+															type="button"
+															aria-label={$i18n.t('Delete')}
+															on:click={(e) => {
+																e.preventDefault();
+																e.stopPropagation();
+																deleteHandler(automation);
+															}}
+														>
+															<GarbageBin className="size-4" />
+														</button>
+													</Tooltip>
+												{:else}
+													<div class="flex shrink-0 flex-row items-center gap-1.5 self-center">
+														<AutomationMenu
+															show={openAutomationMenuId === automation.id}
+															editHandler={() => {
+																goto(`/automations/${automation.id}`);
+															}}
+															cloneHandler={() => {
+																cloneHandler(automation);
+															}}
+															runHandler={() => {
+																runNowHandler(automation);
+															}}
+															deleteHandler={() => {
+																deleteTarget = automation;
+																showDeleteConfirm = true;
+															}}
+															onClose={() => {
+																openAutomationMenuId = null;
+															}}
+														>
+															<button
+																class="flex size-6 items-center justify-center rounded-lg text-gray-400 transition dark:text-gray-500"
+																type="button"
+																aria-label={$i18n.t('Automation Menu')}
+																on:click={(e) => {
+																	e.preventDefault();
+																	e.stopPropagation();
+																	openAutomationMenuId =
+																		openAutomationMenuId === automation.id ? null : automation.id;
+																}}
+															>
+																<EllipsisHorizontal className="size-4" />
+															</button>
+														</AutomationMenu>
+
+														<button
+															class="flex h-6 items-center"
+															type="button"
+															on:click={(e) => {
+																e.stopPropagation();
+																e.preventDefault();
+															}}
+														>
+															<Tooltip
+																content={automation.is_active
+																	? $i18n.t('Enabled')
+																	: $i18n.t('Disabled')}
+															>
+																<Switch
+																	bind:state={automation.is_active}
+																	on:change={() => {
+																		toggleHandler(automation);
+																	}}
+																/>
+															</Tooltip>
+														</button>
+													</div>
+												{/if}
+											</div>
+										</div>
 									{/each}
 								</div>
 							{/if}

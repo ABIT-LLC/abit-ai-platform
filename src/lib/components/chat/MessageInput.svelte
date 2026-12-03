@@ -2392,7 +2392,9 @@
 														}}
 													>
 														{#if selectedLinuxTool}
-															<span class="size-2 rounded-full bg-emerald-500 shadow-[0_0_0_2px_rgba(16,185,129,0.18)]"></span>
+															<span
+																class="size-2 rounded-full bg-emerald-500 shadow-[0_0_0_2px_rgba(16,185,129,0.18)]"
+															></span>
 															<span class="text-xs font-medium">Linux selected</span>
 														{:else}
 															<Wrench className="size-4" strokeWidth="1.75" />
@@ -2590,18 +2592,22 @@
 								<div class="self-end flex space-x-1 mr-1 min-w-0 gap-[0.03125rem]">
 									<div class="flex min-w-0 max-w-[10rem] items-center sm:max-w-[13rem]">
 										{#if modelSelectionLocked || isSyncedChatGPTProject($selectedFolder)}
-<ChatGPTModelLock />
-{:else}
-<ModelSelector
-											bind:this={modelSelector}
-											bind:selectedModels
-											showSetDefault={!history?.currentId && !modelSelectionLocked && !isSyncedChatGPTProject($selectedFolder)}
-												disabled={Boolean(modelSelectionLocked || isSyncedChatGPTProject($selectedFolder))}
-											placement="auto"
-											align="end"
-											triggerClassName="items-center gap-1.5 rounded-lg pl-2 pr-1.5 py-1 text-[0.8125rem] font-normal text-gray-600 transition-colors duration-100 hover:bg-gray-50/40 hover:text-gray-700 dark:text-gray-300 dark:hover:bg-gray-800/40 dark:hover:text-gray-200"
-										/>
-{/if}
+											<ChatGPTModelLock />
+										{:else}
+											<ModelSelector
+												bind:this={modelSelector}
+												bind:selectedModels
+												showSetDefault={!history?.currentId &&
+													!modelSelectionLocked &&
+													!isSyncedChatGPTProject($selectedFolder)}
+												disabled={Boolean(
+													modelSelectionLocked || isSyncedChatGPTProject($selectedFolder)
+												)}
+												placement="auto"
+												align="end"
+												triggerClassName="items-center gap-1.5 rounded-lg pl-2 pr-1.5 py-1 text-[0.8125rem] font-normal text-gray-600 transition-colors duration-100 hover:bg-gray-50/40 hover:text-gray-700 dark:text-gray-300 dark:hover:bg-gray-800/40 dark:hover:text-gray-200"
+											/>
+										{/if}
 									</div>
 
 									{#if hasChatVariables}

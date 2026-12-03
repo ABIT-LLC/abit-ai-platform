@@ -3,11 +3,13 @@ import asyncio
 import base64
 import copy
 import hashlib
+import io
 import importlib.util
 import ipaddress
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1720,6 +1722,62 @@ class ReleaseControllerTests(unittest.TestCase):
         intent = private_dir / ("operator-" + command["route"]["command_id"] + ".intent")
         self.assertEqual(intent.read_text().strip(),
                          hashlib.sha256(release.canonical_json(command)).hexdigest())
+
+    def test_v2_guest_snapshot_counts_all_phases_and_matches_rollback_contract(self):
+        """The guest's stopped-writer snapshot must be accepted with zero rows."""
+        source = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_eight_operator"]
+        spec = importlib.util.spec_from_file_location("v2_guest_operator_snapshot", source)
+        guest_operator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guest_operator)
+        private = self.root / "guest-journal"
+        private.mkdir(mode=0o700)
+        proc_fixture = self.root / "empty-proc"
+        proc_fixture.mkdir()
+        journal = private / "post.sqlite"
+        with sqlite3.connect(journal) as db:
+            db.execute("""CREATE TABLE guest_post_v2 (
+                request_id TEXT PRIMARY KEY, target_id TEXT, route_epoch INTEGER,
+                owner_id TEXT, fingerprint TEXT, body_sha256 TEXT, phase TEXT,
+                status INTEGER, response_headers TEXT, response_body BLOB)""")
+        journal.chmod(0o600)
+        manifest = {"release_id": "ABIT-ORCH-21-fixture-12345678",
+                    "journal_writer_unit": "abit-erp-agentic-channel-v2.service",
+                    "journal_owner_uid": os.geteuid(), "containers": {}}
+        original_path = Path
+
+        def fixture_path(value):
+            return proc_fixture if str(value) == "/proc" else original_path(value)
+
+        def capture():
+            output = types.SimpleNamespace(buffer=io.BytesIO())
+            error = io.StringIO()
+            with patch.object(guest_operator, "JOURNAL", journal), \
+                 patch.object(guest_operator, "Path", side_effect=fixture_path), \
+                 patch.object(guest_operator.subprocess, "check_output",
+                              return_value="LoadState=loaded\nActiveState=inactive\n"), \
+                 patch.object(guest_operator.sys, "stdout", output), \
+                 patch.object(guest_operator.sys, "stderr", error):
+                guest_operator.snapshot_journal(manifest, "a" * 64, "b" * 64)
+            self.assertTrue(error.getvalue().startswith("ORCH21_SNAPSHOT_RECEIPT="))
+            receipt = json.loads(error.getvalue().split("=", 1)[1])
+            artifact = self.root / "snapshot.sqlite"
+            artifact.write_bytes(output.buffer.getvalue())
+            self.assertEqual(receipt["journal"]["artifact_sha256"],
+                             hashlib.sha256(artifact.read_bytes()).hexdigest())
+            self.assertTrue(release._v2_journal_snapshot(
+                {**receipt["journal"], "artifact_path": str(artifact)},
+                {"post_journal_path": str(journal)}))
+            return receipt["journal"]["row_counts"]
+
+        self.assertEqual(capture(), {"prepared": 0, "sent": 0,
+                                     "confirmed": 0, "uncertain": 0})
+        with sqlite3.connect(journal) as db:
+            db.execute("""INSERT INTO guest_post_v2
+                (request_id, target_id, route_epoch, owner_id, fingerprint,
+                 body_sha256, phase) VALUES (?,?,?,?,?,?,'confirmed')""",
+                       ("request-1", "target-1", 1, "owner-1", "fingerprint", "hash"))
+        self.assertEqual(capture(), {"prepared": 0, "sent": 0,
+                                     "confirmed": 1, "uncertain": 0})
 
     def test_v2_fixed_operator_transport_uses_only_pinned_argv(self):
         path = SOURCE.with_name("v2_operator_transport.py")

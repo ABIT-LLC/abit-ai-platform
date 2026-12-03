@@ -75,6 +75,8 @@ V2_SOURCE_PATHS = {
     "erp_config_contract": "deployment/linux/abit-ai/agentic-gateway/erp_channel_v2-config.schema.json",
     "erp_unit": "deployment/linux/abit-ai/abit-erp-agentic-channel-v2.service",
     "erp_eight_operator": "deployment/linux/abit-ai/erp_eight_service_operator.py",
+    "guest_bridge_forwarder": "deployment/linux/abit-ai/guest_bridge_forwarder_v2.py",
+    "guest_bridge_forwarder_unit": "deployment/linux/abit-ai/abit-erp-owner-route-v2-forwarder.service",
     "erp_launcher": "deployment/linux/abit-ai/agentic-gateway/run_client_v2.py",
     "erp_stop": "deployment/linux/abit-ai/agentic-gateway/stop_client_v2.py",
     "proxy": "deployment/linux/abit-ai/owner-route-v2-proxy-active.conf",
@@ -1232,6 +1234,27 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             or "proxy_pass " in listener
             or "ssl_verify_client off;" in listener):
         raise ReleaseBlocked("owner route v2 private TLS listener differs")
+    bridge = _safe_release_path(repo, V2_SOURCE_PATHS["guest_bridge_forwarder"])
+    for name, value in {
+        "LISTEN_HOST": "172.19.0.1", "LISTEN_PORT": 18445,
+        "UPSTREAM_HOST": "127.0.0.1", "UPSTREAM_PORT": 18444,
+        "MAX_CONNECTIONS": 16, "MAX_BYTES_EACH_DIRECTION": 4 * 1024 * 1024,
+    }.items():
+        if _v2_source_literal(bridge, name) != value:
+            raise ReleaseBlocked("owner route v2 guest bridge pin differs: " + name)
+    bridge_text = _read_regular(bridge, 1024 * 1024).decode("utf-8")
+    if 'ALLOWED_NETWORK = ipaddress.ip_network("172.19.0.0/16")' not in bridge_text:
+        raise ReleaseBlocked("owner route v2 guest bridge network differs")
+    bridge_unit = _read_regular(_safe_release_path(
+        repo, V2_SOURCE_PATHS["guest_bridge_forwarder_unit"]),
+        1024 * 1024).decode("utf-8")
+    unit_required = (
+        "User=codex", "Group=codex", "Restart=no", "NoNewPrivileges=yes",
+        "ProtectSystem=strict", "CapabilityBoundingSet=",
+        "ExecStart=/usr/bin/python3 -B /opt/abit-erp-agentic-channel-v2/guest_bridge_forwarder_v2.py",
+    )
+    if any(bridge_unit.count(item) != 1 for item in unit_required):
+        raise ReleaseBlocked("owner route v2 guest bridge unit differs")
     client = _safe_release_path(repo, V2_SOURCE_PATHS["erp_client"])
     try:
         literal_strings = {node.value for node in ast.walk(ast.parse(_read_regular(client, 1024 * 1024)))

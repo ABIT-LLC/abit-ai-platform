@@ -4,6 +4,7 @@ import base64
 import copy
 import hashlib
 import importlib.util
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -1003,6 +1004,17 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseBlocked, "private TLS listener differs"):
             release.verify_v2_release_sources(bad_listener, source)
         listener_path.write_bytes(listener_original)
+        bridge_path = repo / release.V2_SOURCE_PATHS["guest_bridge_forwarder"]
+        bridge_original = bridge_path.read_bytes()
+        bridge_changed = bridge_original.replace(b'LISTEN_PORT = 18445', b'LISTEN_PORT = 18446', 1)
+        self.assertNotEqual(bridge_original, bridge_changed)
+        bridge_path.write_bytes(bridge_changed)
+        bad_bridge = copy.deepcopy(value)
+        bad_bridge["owner_route_v2"]["source_sha256"]["guest_bridge_forwarder"] = (
+            hashlib.sha256(bridge_changed).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked, "guest bridge pin differs: LISTEN_PORT"):
+            release.verify_v2_release_sources(bad_bridge, source)
+        bridge_path.write_bytes(bridge_original)
         pin_path = repo / release.V2_SOURCE_PATHS["core_app"]
         original = pin_path.read_bytes()
         altered = original.replace(b"APPROVED_OWNER_UID = 1000", b"APPROVED_OWNER_UID = 1001")
@@ -3280,6 +3292,68 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseBlocked, "unknown rollback"):
             applier.rollback()
         self.assertEqual(len(applier.applied), 1)
+
+
+class GuestBridgeForwarderTests(unittest.TestCase):
+    def test_only_allowed_peer_reaches_one_bounded_opaque_upstream(self):
+        path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["guest_bridge_forwarder"]
+        spec = importlib.util.spec_from_file_location("orch21_guest_bridge_forwarder", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+
+        async def exercise():
+            calls = []
+
+            async def upstream(reader, writer):
+                calls.append(await reader.readexactly(5))
+                writer.write(b"ok:" + calls[-1])
+                await writer.drain()
+                writer.close()
+                await writer.wait_closed()
+
+            backend = await asyncio.start_server(upstream, "127.0.0.1", 0)
+            port = backend.sockets[0].getsockname()[1]
+            async def request(bridge, payload):
+                server = await asyncio.start_server(bridge.handle, "127.0.0.1", 0)
+                listen = server.sockets[0].getsockname()[1]
+                try:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", listen)
+                    writer.write(payload)
+                    await writer.drain()
+                    try:
+                        response = await asyncio.wait_for(reader.read(64), 3)
+                    except ConnectionResetError:
+                        response = b""
+                    writer.close()
+                    try:
+                        await writer.wait_closed()
+                    except OSError:
+                        pass
+                    return response
+                finally:
+                    server.close()
+                    await server.wait_closed()
+            try:
+                allowed = module.OpaqueBridge(
+                    allowed_network=ipaddress.ip_network("127.0.0.0/8"),
+                    upstream_port=port)
+                self.assertEqual(await request(allowed, b"hello"), b"ok:hello")
+                self.assertEqual(calls, [b"hello"])
+                denied = module.OpaqueBridge(
+                    allowed_network=ipaddress.ip_network("192.0.2.0/24"),
+                    upstream_port=port)
+                self.assertEqual(await request(denied, b"hello"), b"")
+                self.assertEqual(calls, [b"hello"])
+                capped = module.OpaqueBridge(
+                    allowed_network=ipaddress.ip_network("127.0.0.0/8"),
+                    upstream_port=port, byte_limit=4)
+                self.assertEqual(await request(capped, b"hello"), b"")
+                self.assertEqual(calls, [b"hello"])
+            finally:
+                backend.close()
+                await backend.wait_closed()
+
+        asyncio.run(exercise())
 
 
 if __name__ == "__main__":

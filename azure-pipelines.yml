@@ -261,12 +261,13 @@ jobs:
           [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || { echo "exact expectedErpMainCommit parameter required" >&2; exit 2; }
           erp_root="$(Agent.TempDirectory)/orch21-erp-main"
           test "$(gh api repos/ABIT-LLC/AI_ERPNEXT --jq '(.id == 1480614709) and (.full_name == "ABIT-LLC/AI_ERPNEXT") and (.private == true) and (.fork == false) and (.archived == false)')" = true
-          test "$(gh api repos/ABIT-LLC/AI_ERPNEXT/pulls/33 --jq "(.merged == true) and (.merge_commit_sha == \"$expected\") and (.head.sha == \"0779b75ff5cdb35f569a89ffb0dc677e94281e73\")")" = true
+          test "$(gh api repos/ABIT-LLC/AI_ERPNEXT/pulls/33 --jq "(.merged == true) and (.merge_commit_sha == \"56701d2bb128e5f71153908ab88c1f9d7213c91b\") and (.head.sha == \"0779b75ff5cdb35f569a89ffb0dc677e94281e73\")")" = true
+          test "$(gh api repos/ABIT-LLC/AI_ERPNEXT/pulls/34 --jq "(.merged == true) and (.merge_commit_sha == \"$expected\") and (.head.sha == \"e62661f164d221b30c2c548e2ed750424127af33\")")" = true
           gh repo clone ABIT-LLC/AI_ERPNEXT "$erp_root" -- --no-checkout --depth 1
           cd "$erp_root"
           git checkout --detach "$expected"
           test "$(git rev-parse HEAD)" = "$expected"
-          test "$(git rev-parse 'HEAD^{tree}')" = 21c74856a965645d4b3112e2ddb0cc9852ec0c9e
+          test "$(git rev-parse 'HEAD^{tree}')" = 75abbeb3f973febe365bbacc50979cde68d86f94
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
           AGOV_FRAPPE_DECORATOR_CONTAINER='' "$ABIT_PYTHON" -m unittest discover -s tests -p 'test_*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erpnext-main.log"
           node --test tests/test_agentic_approval_plan_ui.cjs tests/test_task_progress.cjs tests/test_agentic_dashboard_ui.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erpnext-main-node.log"
@@ -300,7 +301,7 @@ jobs:
           target.write_text(json.dumps(summary, indent=2) + '\n')
           print(json.dumps(summary))
           ERP_MAIN_SUMMARY
-        displayName: Verify exact merged ERPNext main including PR33 v2 mTLS and no-replay
+        displayName: Verify exact merged ERPNext main including PR33 mTLS and PR34 private origin
         env:
           EXPECTED_ERP_MAIN_COMMIT: ${{ parameters.expectedErpMainCommit }}
           ABIT_PYTHON: $(ABIT_PYTHON)

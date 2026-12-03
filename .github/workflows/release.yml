@@ -1,12 +1,25 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Release — Create GitHub release from CHANGELOG, trigger Docker builds
-# Runs on pushes to main when package.json version changes
+# Manual publication after the signed operator release route is verified.
+# The source gate below does not substitute for role-signed receipts.
 # ─────────────────────────────────────────────────────────────────────────────
 name: Release
 
 on:
-  push:
-    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Exact package.json version for the approved release"
+        required: true
+        type: string
+      release_id:
+        description: "Manifest-bound ORCH-21 release ID"
+        required: true
+        type: string
+      manifest_sha256:
+        description: "Exact SHA-256 of the ready release manifest"
+        required: true
+        type: string
 
 concurrency:
   group: release-${{ github.ref }}
@@ -31,24 +44,28 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check whether the pushed version changed
+      - name: Verify exact ready release request
         id: package_change
         env:
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.sha }}
+          VERSION: ${{ inputs.version }}
+          RELEASE_ID: ${{ inputs.release_id }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
         run: |
-          [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$AFTER" =~ ^[0-9a-f]{40}$ ]]
-          git cat-file -e "$BEFORE^{commit}"
-          git cat-file -e "$AFTER^{commit}"
-          set +e
-          git diff --quiet "$BEFORE" "$AFTER" -- package.json
-          status=$?
-          set -e
-          case "$status" in
-            0) echo "changed=false" >> "$GITHUB_OUTPUT" ;;
-            1) echo "changed=true" >> "$GITHUB_OUTPUT" ;;
-            *) exit "$status" ;;
-          esac
+          set -euo pipefail
+          test "$GITHUB_REF" = refs/heads/main
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          [[ "$RELEASE_ID" =~ ^ABIT-ORCH-21-[A-Za-z0-9-]{8,80}$ ]]
+          [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(jq -r '.version' package.json)" = "$VERSION"
+          manifest=deployment/abitdot-only-continuation-20261123/release-manifest.json
+          test "$(sha256sum "$manifest" | cut -d' ' -f1)" = "$MANIFEST_SHA256"
+          jq -e --arg release "$RELEASE_ID" '
+            .schema_version == 2 and
+            .ready_for_production == true and
+            .release_id == $release and
+            .execution_architecture.owner_route_protocol == 2
+          ' "$manifest"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
 
       - name: Read version
         if: steps.package_change.outputs.changed == 'true'
@@ -91,9 +108,13 @@ jobs:
         uses: actions/github-script@v8
         with:
           script: |
-            github.rest.actions.createWorkflowDispatch({
+            await github.rest.actions.createWorkflowDispatch({
               owner: context.repo.owner,
               repo: context.repo.repo,
               workflow_id: 'docker.yaml',
               ref: 'v${{ steps.pkg.outputs.version }}',
+              inputs: {
+                release_id: '${{ inputs.release_id }}',
+                manifest_sha256: '${{ inputs.manifest_sha256 }}',
+              },
             })

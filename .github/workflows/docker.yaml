@@ -2,12 +2,15 @@ name: Create and publish Docker images with specific build args
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-      - dev
-    tags:
-      - v*
+    inputs:
+      release_id:
+        description: "Manifest-bound ORCH-21 release ID"
+        required: true
+        type: string
+      manifest_sha256:
+        description: "Exact SHA-256 of the ready release manifest"
+        required: true
+        type: string
 
 concurrency:
   group: docker-${{ github.ref }}
@@ -17,13 +20,38 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
+  source-release-gate:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - name: Verify exact ready release source
+        env:
+          RELEASE_ID: ${{ inputs.release_id }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]]
+          [[ "$RELEASE_ID" =~ ^ABIT-ORCH-21-[A-Za-z0-9-]{8,80}$ ]]
+          [[ "$MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "${GITHUB_REF#refs/tags/}" = "v$(jq -r '.version' package.json)"
+          manifest=deployment/abitdot-only-continuation-20261123/release-manifest.json
+          test "$(sha256sum "$manifest" | cut -d' ' -f1)" = "$MANIFEST_SHA256"
+          jq -e --arg release "$RELEASE_ID" '
+            .schema_version == 2 and
+            .ready_for_production == true and
+            .release_id == $release and
+            .execution_architecture.owner_route_protocol == 2
+          ' "$manifest"
+
   api-contract:
     permissions:
       contents: read
     uses: ./.github/workflows/api-contract.yaml
 
   build:
-    needs: [api-contract]
+    needs: [api-contract, source-release-gate]
     runs-on: ${{ matrix.platform.runner }}
     permissions:
       contents: read
@@ -161,7 +189,7 @@ jobs:
   merge:
     runs-on: ubuntu-latest
     needs: [build]
-    if: ${{ !cancelled() }}
+    if: ${{ needs.build.result == 'success' }}
     permissions:
       contents: read
       packages: write

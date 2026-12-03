@@ -609,8 +609,10 @@ def snapshot_journal(manifest, manifest_sha, command_sha):
             require(columns == ["request_id","target_id","route_epoch","owner_id","fingerprint",
                                 "body_sha256","phase","status","response_headers","response_body"],
                     "Guest journal schema changed")
-            counts = dict(dest.execute("SELECT phase,COUNT(*) FROM guest_post_v2 GROUP BY phase").fetchall())
-            require(set(counts) <= {"prepared","sent","confirmed","uncertain"}, "Guest journal phase changed")
+            counts = {phase: 0 for phase in ("prepared", "sent", "confirmed", "uncertain")}
+            observed = dict(dest.execute("SELECT phase,COUNT(*) FROM guest_post_v2 GROUP BY phase").fetchall())
+            require(set(observed) <= set(counts), "Guest journal phase changed")
+            counts.update(observed)
             rows_hash = hashlib.sha256()
             for row in dest.execute("SELECT request_id,target_id,route_epoch,owner_id,fingerprint,"
                                     "body_sha256,phase,status,response_headers,hex(response_body) "

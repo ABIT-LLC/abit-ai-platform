@@ -8,8 +8,9 @@ import importlib.util
 import json
 import os
 import subprocess
+import sys
 import time
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -38,6 +39,11 @@ class RouteContract(unittest.TestCase):
     def setUp(self):
         self.temp = TemporaryDirectory(prefix='orch21-route-registry-')
         self.addCleanup(self.temp.cleanup)
+        env = ModuleType('open_webui.env')
+        env.DATA_DIR = Path(self.temp.name)
+        env_patch = patch.dict(sys.modules, {'open_webui.env': env})
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
         from open_webui.utils import agentic_governance as ledger
         database = Path(self.temp.name) / 'route.sqlite'
         with ledger.connect(database):
@@ -327,7 +333,9 @@ class RouteContract(unittest.TestCase):
         from open_webui.utils import agentic_erp_runtime as runtime
         from open_webui.utils import agentic_events
         from open_webui.utils import agentic_owner_worker as worker
-        from open_webui.routers import agentic_governance as primary
+        from open_webui import routers
+        primary = ModuleType('open_webui.routers.agentic_governance')
+        primary._config = lambda: {}
         from open_webui.utils.agentic_bridge import digest
 
         private_dir = Path(self.temp.name) / 'worker'
@@ -366,7 +374,8 @@ class RouteContract(unittest.TestCase):
                 db_path=kwargs['db_path'])
 
         with patch.object(worker, '_boundary', return_value=(private, trust)), \
-             patch.object(primary, '_config', return_value={}), \
+             patch.dict(sys.modules, {'open_webui.routers.agentic_governance': primary}), \
+             patch.object(routers, 'agentic_governance', primary, create=True), \
              patch.object(runtime, 'configured_channel_v2',
                           return_value=SimpleNamespace(
                               status=lambda: {'connected': True}), create=True), \
@@ -566,7 +575,9 @@ class RouteContract(unittest.TestCase):
         from open_webui.utils import agentic_result_store as store
         from open_webui.utils import agentic_orchestrator as orchestrator
         from open_webui.utils import agentic_bridge as bridge_module
-        from open_webui.routers import agentic_governance as primary
+        from open_webui import routers
+        primary = ModuleType('open_webui.routers.agentic_governance')
+        primary._config = lambda: {}
         from open_webui.utils.agentic_bridge import digest
 
         trust = {'owner_id': OWNER_A, 'project_id': 'PROJ-CANARY-RECOVERY',
@@ -601,7 +612,8 @@ class RouteContract(unittest.TestCase):
              patch.object(runtime, 'configured_channel_v2',
                           return_value=SimpleNamespace(
                               status=lambda: {'connected': True})), \
-             patch.object(primary, '_config', return_value={}), \
+             patch.dict(sys.modules, {'open_webui.routers.agentic_governance': primary}), \
+             patch.object(routers, 'agentic_governance', primary, create=True), \
              patch.object(store, 'get_result', return_value=saved), \
              patch.object(bridge_module, 'ERPBridge', return_value=bridge), \
              patch.object(orchestrator, 'advance', advance), \

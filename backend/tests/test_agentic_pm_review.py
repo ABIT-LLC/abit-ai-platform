@@ -13,6 +13,7 @@ import importlib
 import json
 import types
 import unittest
+from test_agentic_controls_events import NestedFixtureCleanup
 from unittest.mock import AsyncMock
 
 import test_agentic_executor_flow as executor_fixture
@@ -22,7 +23,7 @@ PROJECT, TASK, ROLE_USERS, SECRET = (
 )
 
 
-class PMReview(unittest.IsolatedAsyncioTestCase):
+class PMReview(NestedFixtureCleanup, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.f = executor_fixture.ExecutorFlow(
             'test_developer_then_separate_qa_pass_with_real_artifact_bytes_and_receipt'

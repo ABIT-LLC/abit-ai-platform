@@ -96,12 +96,14 @@ jobs:
           ABIT_PYTHON: $(ABIT_PYTHON)
       - bash: |
           set -euo pipefail
-          mkdir -p "$(Agent.TempDirectory)/orch21-governance/static" "$(Agent.TempDirectory)/orch21-governance/data" "$(Agent.TempDirectory)/orch21-logs"
-          STATIC_DIR="$(Agent.TempDirectory)/orch21-governance/static" \
-          DATA_DIR="$(Agent.TempDirectory)/orch21-governance/data" \
-          WEBUI_SECRET_KEY='ORCH21-AZURE-TEST-ONLY-2026-11-30' \
-          PYTHONPATH="$(Build.SourcesDirectory)/backend/tests:$(Build.SourcesDirectory)/backend" \
-          "$ABIT_PYTHON" -m unittest discover -s backend/tests -p 'test_agentic*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/governance.log"
+          mkdir -p "$(Agent.TempDirectory)/orch21-logs" "$(Build.ArtifactStagingDirectory)/orch21"
+          "$ABIT_PYTHON" scripts/run_agentic_governance_tests.py \
+            --output-dir "$(Agent.TempDirectory)/orch21-logs/governance-modules" \
+            --expected-commit "$(Build.SourceVersion)" \
+            --expected-modules 68 --expected-tests 1084 \
+            2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/governance.log"
+          cp "$(Agent.TempDirectory)/orch21-logs/governance-modules/summary.json" \
+            "$(Build.ArtifactStagingDirectory)/orch21/governance-summary.json"
         displayName: Verify governed authorization and original-run recovery
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)

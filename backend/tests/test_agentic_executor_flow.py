@@ -21,6 +21,7 @@ import sys
 import tempfile
 import types
 import unittest
+from test_agentic_controls_events import NestedFixtureCleanup
 from unittest.mock import patch, AsyncMock
 
 from PIL import Image
@@ -398,7 +399,7 @@ class ControlledDot:
         self.recorded.append(run_id)
 
 
-class ExecutorFlow(unittest.IsolatedAsyncioTestCase):
+class ExecutorFlow(NestedFixtureCleanup, unittest.IsolatedAsyncioTestCase):
     async def test_invalid_it_action_packet_is_rejected_before_adapter_preflight_or_run(self):
         with patch.dict(ROLE_USERS, {'it_manager': 'ai-operations@abitcons.com'}):
             self.ledger.enroll(PROJECT, 'verified-owner', {'it_manager': ROLE_USERS['it_manager']}, self.db)

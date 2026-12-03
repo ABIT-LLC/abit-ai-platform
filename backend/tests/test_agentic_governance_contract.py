@@ -18,11 +18,11 @@ sys.modules.setdefault("open_webui", types.ModuleType("open_webui"))
 sys.modules.setdefault("open_webui.utils", types.ModuleType("open_webui.utils"))
 sys.modules["open_webui"].__path__ = [str(MODULE.parent.parent)]
 sys.modules["open_webui.utils"].__path__ = [str(MODULE.parent)]
-sys.modules["open_webui.env"] = env
 spec = importlib.util.spec_from_file_location("agentic_governance_contract", MODULE)
 module = importlib.util.module_from_spec(spec)
 assert spec and spec.loader
-spec.loader.exec_module(module)
+with patch.dict(sys.modules, {"open_webui.env": env}):
+    spec.loader.exec_module(module)
 
 PROJ = "PROJ-0091"
 OTHER = "PROJ-0197"

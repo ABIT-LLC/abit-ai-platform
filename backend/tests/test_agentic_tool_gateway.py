@@ -15,6 +15,7 @@ import tempfile
 import time
 import types
 import unittest
+from test_agentic_controls_events import NestedFixtureCleanup
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1] / 'open_webui/utils'
@@ -71,7 +72,7 @@ class Bridge:
         raise AssertionError(path)
 
 
-class Gateway(unittest.IsolatedAsyncioTestCase):
+class Gateway(NestedFixtureCleanup, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

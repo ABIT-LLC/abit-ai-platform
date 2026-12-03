@@ -38,4 +38,8 @@ jobs:
       - name: Prepare isolated approved workspace fixture
         run: sudo install -d -o "$(id -un)" -g "$(id -gn)" /srv/abit-dev-linux/abit-ai/deployment
       - name: Verify isolated authorization, lifecycle and original-run recovery
-        run: python -m unittest discover -s backend/tests -p 'test_agentic*.py' -v
+        run: |
+          python scripts/run_agentic_governance_tests.py \
+            --output-dir "$RUNNER_TEMP/orch21-governance" \
+            --expected-commit "$GITHUB_SHA" \
+            --expected-modules 68 --expected-tests 1084

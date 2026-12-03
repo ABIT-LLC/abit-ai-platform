@@ -18,7 +18,19 @@ T = 'TASK-fixture-0001'
 SECOND = 'TASK-fixture-0002'
 
 
-class Fixture(unittest.IsolatedAsyncioTestCase):
+class NestedFixtureCleanup:
+    def doCleanups(self):
+        # A nested IsolatedAsyncioTestCase never ran run(), so its runner is
+        # absent. Execute its synchronous fixture cleanups directly.
+        if self._asyncioRunner is None:
+            while self._cleanups:
+                function, args, kwargs = self._cleanups.pop()
+                function(*args, **kwargs)
+            return True
+        return super().doCleanups()
+
+
+class Fixture(NestedFixtureCleanup, unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)

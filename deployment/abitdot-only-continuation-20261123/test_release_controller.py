@@ -1891,6 +1891,105 @@ class ReleaseControllerTests(unittest.TestCase):
             "--manifest-sha256 " + manifest_sha)
         self.assertEqual(len(calls), 6)
 
+    def test_v2_guest_snapshot_transport_preserves_binary_and_fails_closed(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_snapshot_transport_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        helper = self.root / "snapshot-core-helper.py"
+        helper.write_bytes(b"fixed helper")
+        ssh_config = self.root / "snapshot-ssh-config"
+        ssh_config.write_bytes(b"fixed ssh config")
+        ssh_config.chmod(0o600)
+        known_hosts = self.root / "snapshot-known-hosts"
+        known_hosts.write_bytes(b"fixed host key")
+        known_hosts.chmod(0o600)
+        artifact_dir = self.root / "private-snapshot-artifacts"
+        artifact_dir.mkdir(mode=0o700)
+        db_path = self.root / "source-post.sqlite"
+        with sqlite3.connect(db_path) as db:
+            db.execute("CREATE TABLE guest_post_v2 (request_id TEXT PRIMARY KEY)")
+        binary = db_path.read_bytes()
+        artifact_sha = hashlib.sha256(binary).hexdigest()
+        manifest_sha, operator_sha, preimage_sha = "a" * 64, "b" * 64, "c" * 64
+        release_id = "ABIT-ORCH-21-snapshot-12345678"
+        receipt = {
+            "schema": transport.GUEST_OPERATOR_SCHEMA,
+            "mode": "snapshot-journal",
+            "release_id": release_id,
+            "manifest_sha256": manifest_sha,
+            "command_sha256": operator_sha,
+            "preimage_sha256": preimage_sha,
+            "result_sha256": hashlib.sha256(b"{}").hexdigest(),
+            "original_request_replayed": False,
+            "image_roles": {}, "container_roles": {},
+            "journal": {
+                "path": transport.GUEST_JOURNAL_PATH,
+                "artifact_sha256": artifact_sha,
+                "rows_sha256": "d" * 64,
+                "row_counts": {"prepared": 0, "sent": 0, "confirmed": 0,
+                               "uncertain": 0},
+                "private_verified": True, "stopped_writer_verified": True,
+            },
+        }
+        state = {"receipt": receipt}
+        calls = []
+        def run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            self.assertEqual(argv[0], "/usr/bin/ssh")
+            self.assertIn(" snapshot-journal ", argv[-1])
+            self.assertEqual(kwargs["timeout"], 90)
+            self.assertEqual(kwargs["input"], b"")
+            self.assertTrue(callable(kwargs["preexec_fn"]))
+            os.write(kwargs["stdout"], binary)
+            value = state["receipt"]
+            stderr = (b"ORCH21_SNAPSHOT_RECEIPT=" +
+                      json.dumps(value, sort_keys=True).encode() + b"\n") if value else b""
+            os.write(kwargs["stderr"], stderr)
+            return types.SimpleNamespace(returncode=0)
+        with patch.object(transport, "CORE_HELPER", helper), \
+             patch.object(transport, "SSH_CONFIG", ssh_config), \
+             patch.object(transport, "SSH_KNOWN_HOSTS", known_hosts), \
+             patch.object(transport, "APPROVED_SSH_CONFIG_SHA256",
+                          hashlib.sha256(ssh_config.read_bytes()).hexdigest()), \
+             patch.object(transport, "APPROVED_SSH_KNOWN_HOSTS_SHA256",
+                          hashlib.sha256(known_hosts.read_bytes()).hexdigest()), \
+             patch.object(transport.subprocess, "run", side_effect=run):
+            fixed = transport.FixedV2OperatorCommandRoute(
+                core_helper_sha256=hashlib.sha256(helper.read_bytes()).hexdigest(),
+                ssh_config_sha256=hashlib.sha256(ssh_config.read_bytes()).hexdigest())
+            kwargs = {"release_id": release_id, "manifest_sha256": manifest_sha,
+                      "operator_sha256": operator_sha,
+                      "preimage_sha256": preimage_sha, "artifact_dir": artifact_dir}
+            snapshot = fixed.snapshot_guest_journal(**kwargs)
+            self.assertEqual(snapshot["artifact_sha256"], artifact_sha)
+            self.assertEqual(Path(snapshot["artifact_path"]).read_bytes(), binary)
+            self.assertTrue(release._v2_journal_snapshot(
+                snapshot, {"post_journal_path": transport.GUEST_JOURNAL_PATH}))
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "already exists"):
+                fixed.snapshot_guest_journal(**kwargs)
+            self.assertEqual(len(calls), 1)
+            bad = dict(receipt)
+            bad["release_id"] = "ABIT-ORCH-21-snapshot-invalid"
+            bad["journal"] = {**receipt["journal"], "row_counts": {"confirmed": 0}}
+            state["receipt"] = bad
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "receipt identity"):
+                fixed.snapshot_guest_journal(
+                    **{**kwargs, "release_id": bad["release_id"]})
+            self.assertEqual(len(calls), 2)
+            altered = {**receipt, "release_id": "ABIT-ORCH-21-snapshot-tampered",
+                       "journal": {**receipt["journal"], "artifact_sha256": "e" * 64}}
+            state["receipt"] = altered
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "artifact digest"):
+                fixed.snapshot_guest_journal(
+                    **{**kwargs, "release_id": altered["release_id"]})
+            self.assertEqual(len(calls), 3)
+            state["receipt"] = None
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "receipt is invalid"):
+                fixed.snapshot_guest_journal(
+                    **{**kwargs, "release_id": "ABIT-ORCH-21-snapshot-missing"})
+            self.assertEqual(len(calls), 4)
+
     def test_v2_never_enters_legacy_stop_start_controller(self):
         value, source, _, _, _, _ = self.files()
         value = v2_manifest()

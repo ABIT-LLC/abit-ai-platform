@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import resource
 import stat
 import subprocess
 
@@ -28,6 +29,7 @@ GUEST_OPERATOR_SCHEMA = "abit.orch21.erp-eight-service-operator.v1"
 GUEST_OPERATOR_MODES = frozenset(("preflight", "install", "readback", "rollback", "journal-read"))
 GUEST_JOURNAL_PATH = "/var/lib/abit-erp-agentic-channel-v2/post.sqlite"
 GUEST_JOURNAL_SCHEMA_SHA256 = "4aa320ef038837fe8c60fe1172d6a6a3fef845f9cbcf5209b0781cde4e569411"
+MAX_GUEST_SNAPSHOT_BYTES = 64 * 1024 * 1024
 GUEST_IMAGE_ROLES = frozenset(("backend_worker", "scheduler", "frontend"))
 GUEST_CONTAINER_ROLES = frozenset((
     "backend", "agentic_governance_worker", "scheduler", "frontend",
@@ -228,3 +230,146 @@ class FixedV2OperatorCommandRoute:
               or receipt["journal"] != {}):
             raise OperatorRouteDenied("guest operator receipt identity differs")
         return receipt
+
+
+    def snapshot_guest_journal(self, *, release_id: str, manifest_sha256: str,
+                               operator_sha256: str, preimage_sha256: str,
+                               artifact_dir: Path) -> dict:
+        """Preserve one stopped-writer guest SQLite snapshot without retry.
+
+        The guest emits binary SQLite on stdout and a bounded receipt on stderr.
+        An exclusive private local artifact survives any ambiguous outcome for
+        operator reconciliation. This method never reissues the guest command.
+        """
+        if (type(release_id) is not str or _RELEASE_ID.fullmatch(release_id) is None
+                or any(type(value) is not str or _SHA256.fullmatch(value) is None
+                       for value in (manifest_sha256, operator_sha256, preimage_sha256))
+                or not isinstance(artifact_dir, Path) or not artifact_dir.is_absolute()):
+            raise OperatorRouteDenied("unreviewed guest snapshot identity")
+        if (_sha(SSH_CONFIG) != self.ssh_config_sha256
+                or _sha(SSH_KNOWN_HOSTS) != APPROVED_SSH_KNOWN_HOSTS_SHA256):
+            raise OperatorRouteDenied("guest SSH route changed")
+        for path in (SSH_CONFIG, SSH_KNOWN_HOSTS):
+            info = path.lstat()
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+                raise OperatorRouteDenied("guest SSH trust file custody changed")
+        parent = artifact_dir.lstat()
+        if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+                or stat.S_IMODE(parent.st_mode) != 0o700):
+            raise OperatorRouteDenied("guest snapshot artifact directory is not private")
+        artifact = artifact_dir / (release_id + ".guest-post-journal.sqlite")
+        receipt_artifact = artifact_dir / (release_id + ".guest-post-journal.receipt")
+        remote = (
+            "sudo -n python3 -B " + GUEST_OPERATOR_PATH + " snapshot-journal"
+            + " --manifest /root/orch21-erp-" + release_id + ".json"
+            + " --manifest-sha256 " + manifest_sha256
+        )
+        argv = ["/usr/bin/ssh", "-F", str(SSH_CONFIG), "-T",
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                "-o", "StrictHostKeyChecking=yes", SSH_HOST, remote]
+        flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(artifact, flags, 0o600)
+        except OSError as error:
+            raise OperatorRouteDenied("guest snapshot artifact already exists or is unavailable") from error
+        try:
+            try:
+                receipt_fd = os.open(receipt_artifact, flags, 0o600)
+            except OSError as error:
+                artifact.unlink()
+                raise OperatorRouteDenied("guest snapshot receipt artifact already exists or is unavailable") from error
+            try:
+                def limit_output() -> None:
+                    resource.setrlimit(resource.RLIMIT_FSIZE,
+                                       (MAX_GUEST_SNAPSHOT_BYTES, MAX_GUEST_SNAPSHOT_BYTES))
+                try:
+                    result = subprocess.run(argv, input=b"", stdout=fd,
+                                            stderr=receipt_fd, timeout=90,
+                                            check=False, preexec_fn=limit_output)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    raise OperatorRouteDenied("guest snapshot outcome is unknown") from error
+                info = os.fstat(fd)
+                receipt_info = os.fstat(receipt_fd)
+                if (result.returncode != 0 or receipt_info.st_size > 4096
+                        or info.st_size < 1
+                        or info.st_size > MAX_GUEST_SNAPSHOT_BYTES
+                        or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or info.st_uid != os.geteuid()
+                        or stat.S_IMODE(info.st_mode) != 0o600
+                        or not stat.S_ISREG(receipt_info.st_mode)
+                        or receipt_info.st_nlink != 1
+                        or receipt_info.st_uid != os.geteuid()
+                        or stat.S_IMODE(receipt_info.st_mode) != 0o600):
+                    raise OperatorRouteDenied("guest snapshot outcome is unknown")
+                os.fsync(receipt_fd)
+                os.lseek(receipt_fd, 0, os.SEEK_SET)
+                receipt_raw = os.read(receipt_fd, receipt_info.st_size)
+                if len(receipt_raw) != receipt_info.st_size:
+                    raise OperatorRouteDenied("guest snapshot receipt changed during read")
+                prefix = b"ORCH21_SNAPSHOT_RECEIPT="
+                if (not receipt_raw.startswith(prefix) or
+                        not receipt_raw.endswith(b"\n") or
+                        receipt_raw.count(b"\n") != 1):
+                    raise OperatorRouteDenied("guest snapshot receipt is invalid")
+                try:
+                    receipt = json.loads(receipt_raw[len(prefix):-1],
+                                         object_pairs_hook=_unique)
+                except (UnicodeDecodeError, ValueError, TypeError) as error:
+                    raise OperatorRouteDenied("guest snapshot receipt is invalid") from error
+            finally:
+                os.close(receipt_fd)
+            expected = {"schema", "mode", "release_id", "manifest_sha256",
+                        "command_sha256", "preimage_sha256", "result_sha256",
+                        "original_request_replayed", "image_roles",
+                        "container_roles", "journal"}
+            detail = receipt.get("journal") if type(receipt) is dict else None
+            counts = detail.get("row_counts") if type(detail) is dict else None
+            if (type(receipt) is not dict or set(receipt) != expected
+                    or receipt["schema"] != GUEST_OPERATOR_SCHEMA
+                    or receipt["mode"] != "snapshot-journal"
+                    or receipt["release_id"] != release_id
+                    or receipt["manifest_sha256"] != manifest_sha256
+                    or receipt["command_sha256"] != operator_sha256
+                    or receipt["preimage_sha256"] != preimage_sha256
+                    or receipt["result_sha256"] != hashlib.sha256(b"{}").hexdigest()
+                    or receipt["original_request_replayed"] is not False
+                    or receipt["image_roles"] != {}
+                    or receipt["container_roles"] != {}
+                    or type(detail) is not dict
+                    or set(detail) != {"path", "artifact_sha256", "rows_sha256",
+                                       "row_counts", "private_verified",
+                                       "stopped_writer_verified"}
+                    or detail["path"] != GUEST_JOURNAL_PATH
+                    or type(detail["artifact_sha256"]) is not str
+                    or _SHA256.fullmatch(detail["artifact_sha256"]) is None
+                    or type(detail["rows_sha256"]) is not str
+                    or _SHA256.fullmatch(detail["rows_sha256"]) is None
+                    or detail["private_verified"] is not True
+                    or detail["stopped_writer_verified"] is not True
+                    or type(counts) is not dict
+                    or set(counts) != {"prepared", "sent", "confirmed", "uncertain"}
+                    or any(type(value) is not int or value < 0
+                           for value in counts.values())):
+                raise OperatorRouteDenied("guest snapshot receipt identity differs")
+            os.fsync(fd)
+            os.lseek(fd, 0, os.SEEK_SET)
+            digest = hashlib.sha256()
+            remaining = info.st_size
+            while remaining:
+                block = os.read(fd, min(1024 * 1024, remaining))
+                if not block:
+                    raise OperatorRouteDenied("guest snapshot artifact changed during read")
+                digest.update(block)
+                remaining -= len(block)
+            after = os.fstat(fd)
+            if (after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns
+                    or digest.hexdigest() != detail["artifact_sha256"]):
+                raise OperatorRouteDenied("guest snapshot artifact digest differs")
+            directory = os.open(artifact_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+            return {**detail, "artifact_path": str(artifact)}
+        finally:
+            os.close(fd)

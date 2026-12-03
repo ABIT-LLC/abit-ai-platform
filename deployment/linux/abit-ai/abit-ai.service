@@ -1,7 +1,7 @@
 [Unit]
 Description=ABiT AI application
-Wants=network-online.target aibit-linux-relay-watchdog.service abit-ai-ollama.service
-After=network-online.target aibit-linux-relay-watchdog.service abit-ai-ollama.service
+Wants=network-online.target aibit-linux-relay-watchdog.service
+After=network-online.target aibit-linux-relay-watchdog.service
 ConditionPathExists=/srv/abit-dev-linux/abit-ai/config/final-snapshot.json
 
 [Service]

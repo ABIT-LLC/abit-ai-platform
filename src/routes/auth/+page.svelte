@@ -253,7 +253,7 @@
 </script>
 
 <svelte:head>
-<meta name="referrer" content="no-referrer" />
+	<meta name="referrer" content="no-referrer" />
 	<!-- LICENSE covers this Open WebUI browser-title identifier.
 	Do not alter, remove, obscure, or replace it except as LICENSE permits:
 	https://docs.openwebui.com/license. -->
@@ -328,7 +328,9 @@
 										{:else if mode === 'verify'}
 											Activate your account
 										{:else if mode === 'ldap'}
-											{$i18n.t(`Sign in to {{WEBUI_NAME}} with Active Directory`, { WEBUI_NAME: $WEBUI_NAME })}
+											{$i18n.t(`Sign in to {{WEBUI_NAME}} with Active Directory`, {
+												WEBUI_NAME: $WEBUI_NAME
+											})}
 										{:else if mode === 'signin'}
 											{$i18n.t(`Sign in to {{WEBUI_NAME}}`, { WEBUI_NAME: $WEBUI_NAME })}
 										{:else}
@@ -347,21 +349,60 @@
 								</div>
 
 								{#if mode === 'check-email'}
-								<div class="mt-5 rounded-2xl border border-gray-200 dark:border-gray-700 p-6 text-left" role="status">
-									<p class="text-base font-medium">Check your email to finish registering</p>
-									<p class="mt-2 text-sm text-gray-600 dark:text-gray-400">We sent an activation link to <strong>{email}</strong>. Open it and select Activate Account. The link expires in 24 hours.</p>
-									<p class="mt-2 text-xs text-gray-500">Check your spam folder if it hasn't arrived.</p>
-									<button class="mt-5 rounded-full border border-gray-300 dark:border-gray-700 px-4 py-2 text-sm w-full disabled:opacity-50" type="button" disabled={resendPending} on:click={resendActivation}>{resendPending ? 'Sending...' : 'Resend activation link'}</button>
-									<button class="mt-3 underline text-sm w-full" type="button" on:click={() => (mode = 'signin')}>Back to email sign in</button>
-								</div>
-							{:else if mode === 'verify'}
-								<div class="mt-5 rounded-2xl border border-gray-200 dark:border-gray-700 p-6 text-left">
-									<p class="text-sm text-gray-600 dark:text-gray-400">Confirm your email address to activate your AIBIT account. You will then be able to sign in with your email and password.</p>
-									{#if activationError}<p class="mt-3 text-sm text-red-600" role="alert">{activationError}</p>{/if}
-									<button class="mt-5 rounded-full bg-gray-900 dark:bg-gray-100 text-white dark:text-black px-4 py-3 text-sm w-full disabled:opacity-50" type="button" disabled={submitting} on:click={confirmActivation}>{submitting ? 'Activating...' : 'Activate Account'}</button>
-									<button class="mt-3 underline text-sm w-full" type="button" on:click={() => { verificationToken = ''; mode = 'signin'; window.history.replaceState(window.history.state, '', '/auth'); }}>Back to email sign in</button>
-								</div>
-							{:else if $config?.features.enable_login_form || $config?.features.enable_ldap || form}
+									<div
+										class="mt-5 rounded-2xl border border-gray-200 dark:border-gray-700 p-6 text-left"
+										role="status"
+									>
+										<p class="text-base font-medium">Check your email to finish registering</p>
+										<p class="mt-2 text-sm text-gray-600 dark:text-gray-400">
+											We sent an activation link to <strong>{email}</strong>. Open it and select
+											Activate Account. The link expires in 24 hours.
+										</p>
+										<p class="mt-2 text-xs text-gray-500">
+											Check your spam folder if it hasn't arrived.
+										</p>
+										<button
+											class="mt-5 rounded-full border border-gray-300 dark:border-gray-700 px-4 py-2 text-sm w-full disabled:opacity-50"
+											type="button"
+											disabled={resendPending}
+											on:click={resendActivation}
+											>{resendPending ? 'Sending...' : 'Resend activation link'}</button
+										>
+										<button
+											class="mt-3 underline text-sm w-full"
+											type="button"
+											on:click={() => (mode = 'signin')}>Back to email sign in</button
+										>
+									</div>
+								{:else if mode === 'verify'}
+									<div
+										class="mt-5 rounded-2xl border border-gray-200 dark:border-gray-700 p-6 text-left"
+									>
+										<p class="text-sm text-gray-600 dark:text-gray-400">
+											Confirm your email address to activate your AIBIT account. You will then be
+											able to sign in with your email and password.
+										</p>
+										{#if activationError}<p class="mt-3 text-sm text-red-600" role="alert">
+												{activationError}
+											</p>{/if}
+										<button
+											class="mt-5 rounded-full bg-gray-900 dark:bg-gray-100 text-white dark:text-black px-4 py-3 text-sm w-full disabled:opacity-50"
+											type="button"
+											disabled={submitting}
+											on:click={confirmActivation}
+											>{submitting ? 'Activating...' : 'Activate Account'}</button
+										>
+										<button
+											class="mt-3 underline text-sm w-full"
+											type="button"
+											on:click={() => {
+												verificationToken = '';
+												mode = 'signin';
+												window.history.replaceState(window.history.state, '', '/auth');
+											}}>Back to email sign in</button
+										>
+									</div>
+								{:else if $config?.features.enable_login_form || $config?.features.enable_ldap || form}
 									<div class="flex flex-col mt-4">
 										{#if mode === 'signup'}
 											<div class="mb-2">

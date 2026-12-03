@@ -645,8 +645,13 @@
 							</button>
 						{/if}
 					{:else if tabId === 'chatgpt'}
-						<button role="tab" aria-controls="tab-chatgpt" aria-selected={selectedTab === 'chatgpt'}
-							class={tabButtonClass(selectedTab === 'chatgpt')} on:click={() => selectTab('chatgpt')}>
+						<button
+							role="tab"
+							aria-controls="tab-chatgpt"
+							aria-selected={selectedTab === 'chatgpt'}
+							class={tabButtonClass(selectedTab === 'chatgpt')}
+							on:click={() => selectTab('chatgpt')}
+						>
 							<Link className="size-3.5" strokeWidth="2" /><span>ChatGPT account</span>
 						</button>
 					{:else if tabId === 'tools'}

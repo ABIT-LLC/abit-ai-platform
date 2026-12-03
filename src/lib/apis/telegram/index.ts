@@ -111,7 +111,10 @@ async function request<T>(
 	}
 }
 
-export async function getTelegramStatus(token: string, signal?: AbortSignal): Promise<TelegramStatus> {
+export async function getTelegramStatus(
+	token: string,
+	signal?: AbortSignal
+): Promise<TelegramStatus> {
 	const result = await request<TelegramStatus>(token, '/status', 'GET', undefined, signal);
 	if (
 		!result ||
@@ -158,7 +161,13 @@ export const confirmTelegramPairing = (token: string, id: string, signal?: Abort
 	request<TelegramStatus>(token, `/pairings/${encodeURIComponent(id)}/confirm`, 'POST', {}, signal);
 
 export const cancelTelegramPairing = (token: string, id: string, signal?: AbortSignal) =>
-	request<TelegramStatus>(token, `/pairings/${encodeURIComponent(id)}`, 'DELETE', undefined, signal);
+	request<TelegramStatus>(
+		token,
+		`/pairings/${encodeURIComponent(id)}`,
+		'DELETE',
+		undefined,
+		signal
+	);
 
 export const unlinkTelegram = (token: string, signal?: AbortSignal) =>
 	request<TelegramStatus>(token, '/link', 'DELETE', undefined, signal);

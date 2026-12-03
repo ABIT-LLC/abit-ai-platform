@@ -199,8 +199,12 @@
 
 	import { CHATGPT_RELAY_MODEL_ID, isSyncedChatGPTProject } from '$lib/utils/chatgptProject';
 	let activeChatFolder: { meta?: Record<string, unknown> } | null = null;
-	$: lockedChatGPTProject = isSyncedChatGPTProject($selectedFolder) || isSyncedChatGPTProject(activeChatFolder);
-	$: if (lockedChatGPTProject && (!equal(selectedModels, [CHATGPT_RELAY_MODEL_ID]) || atSelectedModel !== undefined)) {
+	$: lockedChatGPTProject =
+		isSyncedChatGPTProject($selectedFolder) || isSyncedChatGPTProject(activeChatFolder);
+	$: if (
+		lockedChatGPTProject &&
+		(!equal(selectedModels, [CHATGPT_RELAY_MODEL_ID]) || atSelectedModel !== undefined)
+	) {
 		atSelectedModel = undefined;
 		selectedModels = [CHATGPT_RELAY_MODEL_ID];
 	}
@@ -3289,10 +3293,10 @@
 		let selectedModelIds = lockedChatGPTProject
 			? [CHATGPT_RELAY_MODEL_ID]
 			: modelId
-			? [modelId]
-			: atSelectedModel !== undefined
-				? [atSelectedModel.id]
-				: selectedModels;
+				? [modelId]
+				: atSelectedModel !== undefined
+					? [atSelectedModel.id]
+					: selectedModels;
 		if (!modelId && history.messages[parentId]) {
 			history.messages[parentId].models = [...selectedModelIds];
 		}
@@ -3316,7 +3320,9 @@
 					content: '',
 					done: false,
 					model: model.id,
-					...(model.id === 'omniroute.abit-chatgpt-relay/project-management' ? { relayPhase: 'request_accepted', relayElapsed: 0 } : {}),
+					...(model.id === 'omniroute.abit-chatgpt-relay/project-management'
+						? { relayPhase: 'request_accepted', relayElapsed: 0 }
+						: {}),
 					modelName: model.name ?? model.id,
 					modelIdx: modelIdx ? modelIdx : _modelIdx,
 					timestamp: Math.floor(Date.now() / 1000) // Unix epoch
@@ -3469,88 +3475,108 @@
 			.map((token) => decodeURIComponent(JSON.parse(`"${token.replace(/"/g, '\\"')}"`)));
 	};
 
-    // AIBIT relay job snapshots are full, replaceable ChatGPT text; never
-    // synthesize fake tokens. The poll is read-only and survives reconnect.
-    let relayPollInFlight = false;
-    const pollAibitRelay = async () => {
-        if (relayPollInFlight || !localStorage?.token) return;
-        // Read-only reconciliation is also needed after a stale frontend
-        // completion flag, especially on refresh with a partial saved answer.
-        if (!$chatId || !Object.values(history.messages ?? {}).some(
-            (m: any) => m?.model === 'omniroute.abit-chatgpt-relay/project-management'
-        )) return;
-        relayPollInFlight = true;
-        const polledChatId = $chatId;
-        try {
-            const response = await fetch(`${WEBUI_API_BASE_URL}/chatgpt-relay/jobs?chat_id=${encodeURIComponent(polledChatId)}`, {
-                headers: { Authorization: `Bearer ${localStorage.token}` }
-            });
-            if (!response.ok) return;
-            const jobs = (await response.json())?.jobs ?? [];
-            if ($chatId !== polledChatId) return;
-            let changed = false;
-            for (const job of jobs) {
-                if (job.chat_id !== $chatId || !job.response_message_id) continue;
-                const message = history.messages?.[job.response_message_id];
-                if (!message || message.model !== 'omniroute.abit-chatgpt-relay/project-management') continue;
-                const conversationUrl = job.conversation_url || null;
-                if (message.relayConversationUrl !== conversationUrl) {
-                    message.relayConversationUrl = conversationUrl;
-                    changed = true;
-                }
-                // Streaming snapshots are replaceable, not append-only.
-                // A verified completed job must correct a stale partial answer
-                // even if another frontend handler prematurely set done=true.
-                if (job.response && (job.status === 'completed' || !message.done)
-                    && message.content !== job.response) {
-                    message.content = job.response;
-                    changed = true;
-                }
-                if (job.status === 'completed' && message.relayError) {
-                    message.relayError = '';
-                    changed = true;
-                }
-                // The durable job status wins over the last browser phase. Otherwise
-                // an unknown/failed job looks like it is still waiting forever.
-                const terminal = ['completed', 'failed', 'unknown'].includes(job.status);
-                const phase = terminal ? job.status : (job.phase || job.status);
-                const createdAt = Number(job.created_at) || Math.floor(Date.now() / 1000);
-                const elapsed = Math.max(0, Math.floor(
-                    (terminal ? (Number(job.updated_at) || createdAt) : Date.now() / 1000) - createdAt
-                ));
-                if (message.relayPhase !== phase || message.relayElapsed !== elapsed) {
-                    message.relayPhase = phase;
-                    message.relayElapsed = elapsed;
-                    changed = true;
-                }
-                // An HTTP 504 is a polling timeout, not proof that the relay
-                // failed. Replace its stale generic error with the job's status.
-                if (message.error) {
-                    delete message.error;
-                    changed = true;
-                }
-                if (message.done !== terminal) {
-                    message.done = terminal;
-                    changed = true;
-                }
-                const relayError = job.status === 'failed' || job.status === 'unknown'
-                    ? (job.error || 'Relay outcome unconfirmed. Check the original conversation before retrying.')
-                    : '';
-                if ((message.relayError ?? '') !== relayError) {
-                    message.relayError = relayError;
-                    changed = true;
-                }
-            }
-            if (changed) history = { ...history, messages: { ...history.messages } };
-        } catch (_) {
-            // Do not translate a disconnected poll into a failed ChatGPT send.
-        } finally { relayPollInFlight = false; }
-    };
-    onMount(() => {
-        const interval = setInterval(() => { void pollAibitRelay(); }, 1500);
-        void pollAibitRelay();
-        return () => clearInterval(interval);
-    });
+	// AIBIT relay job snapshots are full, replaceable ChatGPT text; never
+	// synthesize fake tokens. The poll is read-only and survives reconnect.
+	let relayPollInFlight = false;
+	const pollAibitRelay = async () => {
+		if (relayPollInFlight || !localStorage?.token) return;
+		// Read-only reconciliation is also needed after a stale frontend
+		// completion flag, especially on refresh with a partial saved answer.
+		if (
+			!$chatId ||
+			!Object.values(history.messages ?? {}).some(
+				(m: any) => m?.model === 'omniroute.abit-chatgpt-relay/project-management'
+			)
+		)
+			return;
+		relayPollInFlight = true;
+		const polledChatId = $chatId;
+		try {
+			const response = await fetch(
+				`${WEBUI_API_BASE_URL}/chatgpt-relay/jobs?chat_id=${encodeURIComponent(polledChatId)}`,
+				{
+					headers: { Authorization: `Bearer ${localStorage.token}` }
+				}
+			);
+			if (!response.ok) return;
+			const jobs = (await response.json())?.jobs ?? [];
+			if ($chatId !== polledChatId) return;
+			let changed = false;
+			for (const job of jobs) {
+				if (job.chat_id !== $chatId || !job.response_message_id) continue;
+				const message = history.messages?.[job.response_message_id];
+				if (!message || message.model !== 'omniroute.abit-chatgpt-relay/project-management')
+					continue;
+				const conversationUrl = job.conversation_url || null;
+				if (message.relayConversationUrl !== conversationUrl) {
+					message.relayConversationUrl = conversationUrl;
+					changed = true;
+				}
+				// Streaming snapshots are replaceable, not append-only.
+				// A verified completed job must correct a stale partial answer
+				// even if another frontend handler prematurely set done=true.
+				if (
+					job.response &&
+					(job.status === 'completed' || !message.done) &&
+					message.content !== job.response
+				) {
+					message.content = job.response;
+					changed = true;
+				}
+				if (job.status === 'completed' && message.relayError) {
+					message.relayError = '';
+					changed = true;
+				}
+				// The durable job status wins over the last browser phase. Otherwise
+				// an unknown/failed job looks like it is still waiting forever.
+				const terminal = ['completed', 'failed', 'unknown'].includes(job.status);
+				const phase = terminal ? job.status : job.phase || job.status;
+				const createdAt = Number(job.created_at) || Math.floor(Date.now() / 1000);
+				const elapsed = Math.max(
+					0,
+					Math.floor(
+						(terminal ? Number(job.updated_at) || createdAt : Date.now() / 1000) - createdAt
+					)
+				);
+				if (message.relayPhase !== phase || message.relayElapsed !== elapsed) {
+					message.relayPhase = phase;
+					message.relayElapsed = elapsed;
+					changed = true;
+				}
+				// An HTTP 504 is a polling timeout, not proof that the relay
+				// failed. Replace its stale generic error with the job's status.
+				if (message.error) {
+					delete message.error;
+					changed = true;
+				}
+				if (message.done !== terminal) {
+					message.done = terminal;
+					changed = true;
+				}
+				const relayError =
+					job.status === 'failed' || job.status === 'unknown'
+						? job.error ||
+							'Relay outcome unconfirmed. Check the original conversation before retrying.'
+						: '';
+				if ((message.relayError ?? '') !== relayError) {
+					message.relayError = relayError;
+					changed = true;
+				}
+			}
+			if (changed) history = { ...history, messages: { ...history.messages } };
+		} catch (_) {
+			// Do not translate a disconnected poll into a failed ChatGPT send.
+		} finally {
+			relayPollInFlight = false;
+		}
+	};
+	onMount(() => {
+		const interval = setInterval(() => {
+			void pollAibitRelay();
+		}, 1500);
+		void pollAibitRelay();
+		return () => clearInterval(interval);
+	});
 
 	const sendMessageSocket = async (
 		model,

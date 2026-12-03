@@ -126,10 +126,21 @@
 	let showPinnedNotes = false;
 	let showChannels = false;
 	let syncingChatGPT = false;
-	let chatgptSyncInfo: { count?: number; last_sync?: number; offline?: boolean; account_id?: string } | null = null;
+	let chatgptSyncInfo: {
+		count?: number;
+		last_sync?: number;
+		offline?: boolean;
+		account_id?: string;
+	} | null = null;
 	let chatgptSyncError = '';
 	let showRelayJobs = false;
-	let relayJobs: Array<{ job_id: string; project_id: string; status: string; response?: string; error?: string }> = [];
+	let relayJobs: Array<{
+		job_id: string;
+		project_id: string;
+		status: string;
+		response?: string;
+		error?: string;
+	}> = [];
 	let relayJobsLoading = false;
 
 	const relayRequest = async (route: string, method = 'GET') => {
@@ -138,7 +149,8 @@
 			headers: { Authorization: `Bearer ${localStorage.token}`, Accept: 'application/json' }
 		});
 		const data = await response.json().catch(() => ({}));
-		if (!response.ok) throw new Error(data.detail || data.message || `ChatGPT relay HTTP ${response.status}`);
+		if (!response.ok)
+			throw new Error(data.detail || data.message || `ChatGPT relay HTTP ${response.status}`);
 		return data;
 	};
 
@@ -340,11 +352,16 @@
 				return [];
 			})
 		]);
-		const visibleIds = new Set(filterProjectFoldersForAccount(
-			[...allFolderList, ...allSharedFolderList], chatgptSyncInfo?.account_id
-		).map((folder) => folder.id));
+		const visibleIds = new Set(
+			filterProjectFoldersForAccount(
+				[...allFolderList, ...allSharedFolderList],
+				chatgptSyncInfo?.account_id
+			).map((folder) => folder.id)
+		);
 		const folderList = allFolderList.filter((folder: { id: string }) => visibleIds.has(folder.id));
-		const sharedFolderList = allSharedFolderList.filter((folder: { id: string }) => visibleIds.has(folder.id));
+		const sharedFolderList = allSharedFolderList.filter((folder: { id: string }) =>
+			visibleIds.has(folder.id)
+		);
 		_folders.set(folderList.sort((a, b) => b.updated_at - a.updated_at));
 
 		sharedFolders = sharedFolderList;
@@ -1127,12 +1144,32 @@
 
 					<div>
 						<Tooltip content="abitdot · Telegram" placement="right">
-							<a href="/dot/telegram" aria-label="abitdot · Telegram"
+							<a
+								href="/dot/telegram"
+								aria-label="abitdot · Telegram"
 								class="cursor-pointer flex size-8 items-center justify-center transition group"
-								on:click={(e) => { e.stopImmediatePropagation(); e.preventDefault(); goto('/dot/telegram'); itemClickHandler(); }}
-								draggable="false">
-								<div class="flex size-[calc(30px*var(--app-text-scale,1))] items-center justify-center rounded-lg group-hover:bg-gray-100 dark:group-hover:bg-gray-900">
-									<svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 3-6 18-4-8-8-4 18-6Z" /><path d="m11 13 10-10" /></svg>
+								on:click={(e) => {
+									e.stopImmediatePropagation();
+									e.preventDefault();
+									goto('/dot/telegram');
+									itemClickHandler();
+								}}
+								draggable="false"
+							>
+								<div
+									class="flex size-[calc(30px*var(--app-text-scale,1))] items-center justify-center rounded-lg group-hover:bg-gray-100 dark:group-hover:bg-gray-900"
+								>
+									<svg
+										class="size-4 shrink-0"
+										viewBox="0 0 24 24"
+										fill="none"
+										stroke="currentColor"
+										stroke-width="1.5"
+										stroke-linecap="round"
+										stroke-linejoin="round"
+										aria-hidden="true"
+										><path d="m21 3-6 18-4-8-8-4 18-6Z" /><path d="m11 13 10-10" /></svg
+									>
 								</div>
 							</a>
 						</Tooltip>
@@ -1374,7 +1411,17 @@
 								on:click={itemClickHandler}
 								draggable="false"
 							>
-								<svg class="size-4 shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21 3-6 18-4-8-8-4 18-6Z" /><path d="m11 13 10-10" /></svg>
+								<svg
+									class="size-4 shrink-0"
+									viewBox="0 0 24 24"
+									fill="none"
+									stroke="currentColor"
+									stroke-width="1.5"
+									stroke-linecap="round"
+									stroke-linejoin="round"
+									aria-hidden="true"
+									><path d="m21 3-6 18-4-8-8-4 18-6Z" /><path d="m11 13 10-10" /></svg
+								>
 								<span class="text-[0.8125rem] leading-5">abitdot · Telegram</span>
 							</a>
 						</div>
@@ -1528,32 +1575,49 @@
 										on:click={syncChatGPTProjects}
 										class="w-full text-left rounded-md px-2 py-2 font-medium border border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-60"
 									>
-											{syncingChatGPT ? 'Syncing ChatGPT projects?' : 'Sync with ChatGPT'}
-										</button>
-										{#if chatgptSyncInfo}
-											<p class="px-2 text-gray-600 dark:text-gray-400">
-												{chatgptSyncInfo.count} projects | Last synced: {chatgptSyncInfo.last_sync ? new Date(chatgptSyncInfo.last_sync * 1000).toLocaleString() : 'Never synced'}{chatgptSyncInfo.offline ? ' | Cached / relay offline' : ''}
-											</p>
-										{/if}
-										{#if chatgptSyncError}
-										<p class="px-2 text-amber-700 dark:text-amber-300" role="status">Sync incomplete: {chatgptSyncError}</p>
+										{syncingChatGPT ? 'Syncing ChatGPT projects?' : 'Sync with ChatGPT'}
+									</button>
+									{#if chatgptSyncInfo}
+										<p class="px-2 text-gray-600 dark:text-gray-400">
+											{chatgptSyncInfo.count} projects | Last synced: {chatgptSyncInfo.last_sync
+												? new Date(chatgptSyncInfo.last_sync * 1000).toLocaleString()
+												: 'Never synced'}{chatgptSyncInfo.offline
+												? ' | Cached / relay offline'
+												: ''}
+										</p>
+									{/if}
+									{#if chatgptSyncError}
+										<p class="px-2 text-amber-700 dark:text-amber-300" role="status">
+											Sync incomplete: {chatgptSyncError}
+										</p>
 									{/if}
 									<button
 										type="button"
 										class="px-2 py-1 text-gray-600 dark:text-gray-300 hover:underline"
-										on:click={() => { showRelayJobs = !showRelayJobs; if (showRelayJobs) loadRelayJobs(); }}
+										on:click={() => {
+											showRelayJobs = !showRelayJobs;
+											if (showRelayJobs) loadRelayJobs();
+										}}
 									>
 										{showRelayJobs ? 'Hide relay jobs' : 'Show relay job status'}
-										</button>
-										{#if showRelayJobs}
-											<div class="max-h-56 overflow-y-auto px-2 space-y-2" aria-live="polite">
+									</button>
+									{#if showRelayJobs}
+										<div class="max-h-56 overflow-y-auto px-2 space-y-2" aria-live="polite">
 											{#each relayJobs as job (job.job_id)}
 												<details class="border-b border-gray-200 dark:border-gray-700 pb-1">
-													<summary class="cursor-pointer text-gray-700 dark:text-gray-200 break-all">{job.status} - {job.project_id ? job.project_id.slice(-8) : 'General chat'}</summary>
-													<p class="text-gray-600 dark:text-gray-300 whitespace-pre-wrap break-words">{job.response || job.error || 'Waiting for ChatGPT...'}</p>
+													<summary class="cursor-pointer text-gray-700 dark:text-gray-200 break-all"
+														>{job.status} - {job.project_id
+															? job.project_id.slice(-8)
+															: 'General chat'}</summary
+													>
+													<p
+														class="text-gray-600 dark:text-gray-300 whitespace-pre-wrap break-words"
+													>
+														{job.response || job.error || 'Waiting for ChatGPT...'}
+													</p>
 												</details>
 											{/each}
-									</div>
+										</div>
 									{/if}
 								</div>
 							{/if}

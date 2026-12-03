@@ -870,7 +870,7 @@
 						class="absolute z-10 right-2 hover-reveal self-center flex items-center dark:text-gray-300"
 					>
 						<FolderMenu
-					deletionDisabled={deletionProtected}
+							deletionDisabled={deletionProtected}
 							onEdit={() => {
 								showFolderModal = true;
 							}}

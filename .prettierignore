@@ -312,3 +312,11 @@ cypress/screenshots
 
 
 /static/*
+
+# Keep byte-pinned release records and generated contracts out of frontend formatting.
+# Executable deployment JS remains in the formatter scope.
+backend/open_webui/utils/agentic_contracts/
+deployment/**/*.json
+deployment/**/*.md
+docs/
+scripts/agentic_relay_prerequisites.json

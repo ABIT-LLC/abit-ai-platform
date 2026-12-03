@@ -2,11 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('$lib/constants', () => ({ WEBUI_API_BASE_URL: '/api/v1' }));
 
-import {
-	getTelegramStatus,
-	getTelegramMessages,
-	TelegramApiError
-} from './index';
+import { getTelegramStatus, getTelegramMessages, TelegramApiError } from './index';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -46,21 +42,32 @@ describe('Telegram API response safety', () => {
 
 	it('accepts a valid Telegram status and rejects a malformed message list', async () => {
 		const valid = {
-			configured: false, bot_username: null, public_url: null, linked: false,
-			binding: null, pairing: null, dot_connected: false,
-			dot_subscription_active: false, mcp_url: null
+			configured: false,
+			bot_username: null,
+			public_url: null,
+			linked: false,
+			binding: null,
+			pairing: null,
+			dot_connected: false,
+			dot_subscription_active: false,
+			mcp_url: null
 		};
 		vi.stubGlobal(
 			'fetch',
-			vi.fn().mockResolvedValueOnce(
-				new Response(JSON.stringify(valid), {
-					status: 200, headers: { 'Content-Type': 'application/json' }
-				})
-			).mockResolvedValueOnce(
-				new Response(JSON.stringify({ messages: null }), {
-					status: 200, headers: { 'Content-Type': 'application/json' }
-				})
-			)
+			vi
+				.fn()
+				.mockResolvedValueOnce(
+					new Response(JSON.stringify(valid), {
+						status: 200,
+						headers: { 'Content-Type': 'application/json' }
+					})
+				)
+				.mockResolvedValueOnce(
+					new Response(JSON.stringify({ messages: null }), {
+						status: 200,
+						headers: { 'Content-Type': 'application/json' }
+					})
+				)
 		);
 		await expect(getTelegramStatus('test-token')).resolves.toEqual(valid);
 		await expect(getTelegramMessages('test-token')).rejects.toBeInstanceOf(TelegramApiError);

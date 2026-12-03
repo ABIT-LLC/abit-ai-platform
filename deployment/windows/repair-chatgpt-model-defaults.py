@@ -106,7 +106,7 @@ def main() -> None:
         raise RuntimeError('Unexpected source repository.')
     if git('branch', '--show-current') != 'abit-projects':
         raise RuntimeError('Unexpected branch.')
-    if git('remote', 'get-url', 'abit-origin') != 'https://github.com/ABiT-Consulting/abit-ai-platform.git':
+    if git('remote', 'get-url', 'abit-origin') != 'https://github.com/ABIT-LLC/abit-ai-platform.git':
         raise RuntimeError('Unexpected project remote.')
     result = repair(DATA / 'webui.db', DATA / 'aibit-chatgpt-relay.sqlite', BACKUPS, apply=args.apply)
     print(json.dumps(result), flush=True)

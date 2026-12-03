@@ -1,0 +1,26 @@
+[Unit]
+Description=ABiT ERP separate native reverse channel protocol 2 (held)
+After=network-online.target
+Wants=network-online.target
+# No Requires/Conflicts/BindsTo relationship with the serving v1 unit.
+
+[Service]
+Type=simple
+User=erp-channel-v2
+Group=erp-channel-v2
+WorkingDirectory=/srv/erp/channel-v2-separate
+ExecStart=/usr/bin/python3 /srv/erp/channel-v2-separate/run_client_v2.py
+Restart=no
+TimeoutStopSec=30
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/srv/erp/channel-v2-separate
+StateDirectory=abit-erp-agentic-channel-v2
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/abit-erp-agentic-channel-v2
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

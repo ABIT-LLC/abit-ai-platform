@@ -19,7 +19,7 @@ from uuid import uuid4
 
 import sqlalchemy
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
-from sqlalchemy.orm import declarative_base
+from sqlalchemy.orm import column_property, declarative_base
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from fastapi import HTTPException, Depends, Request, status
 from PIL import Image
@@ -101,7 +101,7 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
                 AUTOMATION_RUN_COMPLETED="completed", AUTOMATION_RUN_FAILED="failed"),
             ERROR_MESSAGES=SimpleNamespace(NOT_FOUND="not found"))
         source_exec("routers/automations.py", ns,
-            {"create_new_automation", "update_automation_by_id", "check_automation_access"})
+            {"create_new_automation", "update_automation_by_id", "check_automation_access", "is_erp_managed"})
         self.context = context
 
     def form(self, ids=("png", "jpeg")):
@@ -209,7 +209,7 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException):
             await self.resolve([{"id":"jpeg"},{"id":"jpeg"}], self.owner)
 
-    async def run_fixture(self, target="chat", ids=("png","jpeg"), revoked=False):
+    async def run_fixture(self, target="chat", ids=("png","jpeg"), revoked=False, previous=None):
         ns = self.ns
         form = self.form(ids)
         if target == "channel":
@@ -222,6 +222,23 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
         payloads = []
         async def insert(chat_id, owner_id, form):
             history.append(form.chat)
+            return SimpleNamespace(id=chat_id)
+        prior = None
+        if previous is not None:
+            prior = {
+                "meta": {"automation_id": automation.id},
+                "history": {"currentId": "prior-assistant", "messages": {
+                    "prior-user": {"id": "prior-user", "parentId": None,
+                                   "role": "user", "content": "Earlier work"},
+                    "prior-assistant": {"id": "prior-assistant", "parentId": "prior-user",
+                                        "role": "assistant", "content": "Earlier reply",
+                                        "done": previous == "complete"},
+                }},
+            }
+        async def get_prior(chat_id, owner_id):
+            return SimpleNamespace(id=chat_id, chat=prior) if prior is not None else None
+        async def update(chat_id, patch):
+            history.append(patch)
             return SimpleNamespace(id=chat_id)
         async def complete(request, payload, user):
             payloads.append(payload)
@@ -244,10 +261,19 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
             Config=SimpleNamespace(get=AsyncMock(side_effect=lambda key, default=None: default if default is not None else True)),
             prompt_template=AsyncMock(side_effect=lambda p,u:p), parse_duration=lambda s:timedelta(hours=1),
             create_token=lambda **kwargs:"fixture-token", ChatForm=lambda **kw:SimpleNamespace(**kw),
-            MessageForm=lambda **kw:SimpleNamespace(**kw), Chats=SimpleNamespace(insert_new_chat=insert),
+            MessageForm=lambda **kw:SimpleNamespace(**kw),
+            Chats=SimpleNamespace(insert_new_chat=insert, update_chat_by_id=update,
+                                  get_chat_by_id_and_user_id=get_prior),
             _resolve_model_defaults=AsyncMock(return_value={}), _build_request=lambda *a,**kw:None,
             get_async_db=self.context, Folders=SimpleNamespace(), _record_run=AsyncMock())
-        source_exec("utils/automations.py", ns, {"execute_automation","_execute_channel_automation"})
+        if prior is not None:
+            ns["AutomationRuns"] = SimpleNamespace(get_by_automation=AsyncMock(
+                return_value=[SimpleNamespace(status="success", chat_id="existing-chat")]
+            ))
+        source_exec("utils/automations.py", ns, {
+            "execute_automation", "_execute_channel_automation",
+            "_automation_model_params", "_automation_chat_context",
+        })
         app = SimpleNamespace(state=SimpleNamespace(MODELS={"fixture":{"name":"Fixture"}},
             CHAT_COMPLETION_HANDLER=complete))
         with patch.dict("sys.modules", modules):
@@ -298,6 +324,24 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
         history, messages, payloads, _ = await self.run_fixture(ids=())
         self.assertEqual(payloads[0]["messages"][0]["content"], "Describe the images")
         self.assertEqual(payloads[0]["user_message"]["files"], [])
+
+    async def test_completed_chat_continuation_keeps_branch_and_new_attachments(self):
+        history, _, payloads, _ = await self.run_fixture(ids=("png", "pdf"), previous="complete")
+        self.assertEqual(len(history), 1)
+        self.assertEqual(history[0]["history"]["currentId"], payloads[0]["id"])
+        self.assertEqual(payloads[0]["chat_id"], "existing-chat")
+        self.assertEqual(payloads[0]["parent_id"], "prior-assistant")
+        self.assertEqual([message["role"] for message in payloads[0]["messages"]],
+                         ["user", "assistant", "user"])
+        self.assertIn("Monthly finance report", payloads[0]["messages"][-1]["content"][0]["text"])
+        new_user = next(message for message in history[0]["history"]["messages"].values()
+                        if message["role"] == "user")
+        self.assertEqual([file["id"] for file in new_user["files"]], ["png", "pdf"])
+
+    async def test_incomplete_previous_response_prevents_new_provider_submission(self):
+        history, _, payloads, _ = await self.run_fixture(ids=("png",), previous="incomplete")
+        self.assertEqual((history, payloads), ([], []))
+        self.assertEqual(self.ns["_record_run"].call_args.args[1], "error")
 
 
 if __name__ == "__main__":

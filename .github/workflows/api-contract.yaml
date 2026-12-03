@@ -34,7 +34,7 @@ jobs:
           python -m pip install -r "${RUNNER_TEMP}/api-test-requirements.txt"
 
       - name: Install frontend dependencies
-        run: npm ci --force
+        run: ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm ci --force
 
       - name: Verify API coverage, exports, permissions and portal
         run: npm run api:verify

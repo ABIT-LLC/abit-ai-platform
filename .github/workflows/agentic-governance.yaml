@@ -1,0 +1,52 @@
+name: Agentic Governance
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  governance-contracts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install focused test dependencies at application pins
+        shell: bash
+        run: |
+          python - <<'PY' > "${RUNNER_TEMP}/governance-test-requirements.txt"
+          import re
+          from pathlib import Path
+          needed = {'jsonschema', 'pillow', 'httpx', 'aiohttp', 'pydantic', 'sqlalchemy', 'aiosqlite', 'fastapi', 'pypdf', 'uvicorn', 'cryptography'}
+          found = {}
+          for line in Path('backend/requirements.txt').read_text().splitlines():
+              match = re.match(r'([A-Za-z0-9_-]+)(?:\[[^\]]+\])?(==[^\s#]+)', line)
+              if match and match[1].lower() in needed:
+                  found[match[1].lower()] = match[0]
+          assert set(found) == needed, 'Missing direct application dependency pins'
+          # open_webui.__init__ imports Typer when a focused fixture uses
+          # package imports. The application lockfile pins this transitive dep.
+          import tomllib
+          locked = [item['version'] for item in tomllib.loads(Path('uv.lock').read_text())['package']
+                    if item['name'] == 'typer']
+          assert locked == ['0.25.1'], 'Typer application lock pin changed'
+          print('\n'.join([*found.values(), 'typer==0.25.1']))
+          PY
+          python -m pip install -r "${RUNNER_TEMP}/governance-test-requirements.txt"
+      - name: Prepare isolated approved workspace fixture
+        run: sudo install -d -o "$(id -un)" -g "$(id -gn)" /srv/abit-dev-linux/abit-ai/deployment
+      - name: Verify isolated authorization, lifecycle and original-run recovery
+        run: |
+          python scripts/run_agentic_governance_tests.py \
+            --output-dir "$RUNNER_TEMP/orch21-governance" \
+            --expected-commit "${{ github.event.pull_request.head.sha || github.sha }}" \
+            --expected-modules 68 --expected-tests 1084

@@ -1,0 +1,44 @@
+{
+  "schema": "abit.orch21.owner-route-v2.erp-rollback.v1",
+  "action": "remove_new_v2_only",
+  "require_original_outcome_reconciliation": true,
+  "guest_v2_service": "abit-erp-agentic-channel-v2.service",
+  "core_v2_services": [
+    "abit-ai-owner-worker-v2.service",
+    "abit-ai-owner-route-v2.service"
+  ],
+  "preserve_services": [
+    "abit-ai.service",
+    "abit-erp-agentic-channel.service"
+  ],
+  "restore_erp_image_roles": [
+    "backend_worker",
+    "scheduler",
+    "frontend"
+  ],
+  "restore_erp_container_roles": [
+    "backend",
+    "agentic_governance_worker",
+    "scheduler",
+    "frontend"
+  ],
+  "preserve_erp_container_roles": [
+    "db",
+    "redis_cache",
+    "redis_queue",
+    "websocket"
+  ],
+  "require_exact_rollback_artifact_digest": true,
+  "require_erp_site_backup_and_restore_probe": true,
+  "uncertain_outcome": "hold_for_original_receipt_reconciliation",
+  "automatic_replay": false,
+  "preserve_latest_guest_post_journal": true,
+  "restore_older_guest_post_journal_on_uncertain": false,
+  "post_journal_table": "guest_post_v2",
+  "post_journal_phases": [
+    "prepared",
+    "sent",
+    "confirmed",
+    "uncertain"
+  ]
+}

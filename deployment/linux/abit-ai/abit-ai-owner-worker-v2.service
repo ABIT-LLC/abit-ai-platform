@@ -1,0 +1,24 @@
+[Unit]
+Description=ABiT AI separate owner route protocol 2 worker (held)
+After=network-online.target
+Wants=network-online.target
+# This unit cannot claim work until its reviewed source is implemented.
+
+[Service]
+Type=simple
+User=mcpdev
+Group=mcpdev
+WorkingDirectory=/srv/abit-dev-linux/abit-ai
+Environment=PYTHONPATH=/srv/abit-dev-linux/abit-ai/current/runtime
+Environment=ABIT_ORCH21_OWNER_ROUTE_PROTOCOL=2
+ExecStart=/srv/abit-dev-linux/abit-ai/venv/bin/python /srv/abit-dev-linux/abit-ai/deployment/linux/abit-ai/run-owner-worker-v2.py
+Restart=no
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/srv/abit-dev-linux/abit-ai/data
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

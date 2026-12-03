@@ -19,13 +19,20 @@ from pydantic import BaseModel, Field
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from open_webui.utils.developer_api import (
-    api_key_access,
-    build_postman,
-    build_schema,
-    catalog_counts,
-    realtime_catalog,
-)
+# Load the implementation without running open_webui's CLI package initializer.
+# The API contract suite installs only the application's pinned HTTP dependencies.
+_source = Path(__file__).resolve().parents[1] / "open_webui" / "utils" / "developer_api.py"
+_spec = importlib.util.spec_from_file_location("_abit_developer_api_under_test", _source)
+if _spec is None or _spec.loader is None:
+    raise RuntimeError("developer API test source could not be loaded")
+_module = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = _module
+_spec.loader.exec_module(_module)
+api_key_access = _module.api_key_access
+build_postman = _module.build_postman
+build_schema = _module.build_schema
+catalog_counts = _module.catalog_counts
+realtime_catalog = _module.realtime_catalog
 
 
 class FakeConfig:
@@ -173,6 +180,11 @@ def application():
 def load_documentation_router():
     """Import only the router, replacing services which would initialize the database."""
     replacements = {}
+    for name in ("open_webui", "open_webui.models", "open_webui.routers", "open_webui.utils"):
+        package = ModuleType(name)
+        package.__path__ = []
+        replacements[name] = package
+    replacements["open_webui.utils.developer_api"] = _module
     for name, members in {
         "open_webui.env": {"VERSION": "test-version"},
         "open_webui.models.config": {"Config": FakeConfig},

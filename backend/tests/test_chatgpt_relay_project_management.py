@@ -192,7 +192,9 @@ class ProjectManagementTests(unittest.IsolatedAsyncioTestCase):
                       {'model':MODEL,'message_ids':[{'model_id':'local','message_id':'reply'}]}):
             with self.assertRaises(HTTPException):
                 await self.ns['enforce_project_model']({'folder_id':folder.id, **extra}, ADMIN)
-        await self.ns['enforce_project_model']({'model':MODEL,'folder_id':folder.id}, ADMIN)
+        with self.assertRaises(HTTPException) as error:
+            await self.ns['enforce_project_model']({'model':MODEL,'folder_id':folder.id}, ADMIN)
+        self.assertEqual(error.exception.status_code, 410)
 
     async def test_general_chats_keep_normal_model_selection(self):
         await self.ns['enforce_project_model']({'model':'local'}, ADMIN)

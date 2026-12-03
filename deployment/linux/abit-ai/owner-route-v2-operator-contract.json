@@ -1,0 +1,71 @@
+{
+  "schema": "abit.orch21.owner-route-v2.operator-contract.v1",
+  "status": "held_until_signed_pins_full_operator_adapter_and_receipts",
+  "activation_sequence": [
+    "verify_exact_source_and_signed_role_receipts",
+    "prove_old_primary_pid_start_cmdline_launcher_and_open_ledger",
+    "prove_old_project_absent_from_primary_roster_inbox_invocations_and_v1_outbox",
+    "backup_core_and_erp_site_with_restore_probe",
+    "stage_three_erp_application_images_and_eight_container_readback",
+    "install_erp_v2_route_and_independent_secret_before_project",
+    "create_private_v2_core_ledger_roster_and_held_owner_route",
+    "install_separate_core_route_worker_guest_and_wss_proxy",
+    "prove_same_owner_target_epoch_and_worker_pre_effect_fence",
+    "verify_durable_native_request_replay_suppression_across_wss_reconnect",
+    "verify_guest_post_journal_private_empty_and_backed_up",
+    "enable_held_route_with_original_command_id_and_epoch_cas",
+    "create_distinct_canary_project_and_first_immutable_v2_event_pin",
+    "verify_original_packet_handoff_receipt_one_erp_result_zero_duplicates"
+  ],
+  "rollback_sequence": [
+    "reconcile_original_uncertain_command_without_replay",
+    "hold_v2_owner_route_with_new_epoch_cas",
+    "stop_only_new_v2_guest_worker_and_route_units",
+    "preserve_latest_guest_post_journal_and_unknown_rows",
+    "restore_three_erp_application_images_from_pinned_artifacts",
+    "verify_eight_container_roles_and_preserved_site_records",
+    "verify_old_primary_and_legacy_erp_channel_still_running"
+  ],
+  "unknown_acknowledgement": "hold_and_read_original_command_only",
+  "old_primary_stop_allowed": false,
+  "legacy_fallback_allowed": false,
+  "automatic_replay_allowed": false,
+  "self_signed_qa_or_release_allowed": false,
+  "event_http_proxy": {
+    "source_state": "active_candidate_requires_signed_vhost",
+    "path": "/api/v1/agentic/events/v2",
+    "method": "POST",
+    "tls_client_verify": "SUCCESS",
+    "tls_client_ca_sha256": "manifest-pinned",
+    "client_certificate_sha256": "manifest-pinned",
+    "core_upstream": "http://127.0.0.1:8891/api/v1/agentic/events/v2",
+    "forward_headers": [
+      "X-ABIT-Timestamp",
+      "X-ABIT-Event-ID",
+      "X-ABIT-Signature"
+    ],
+    "forward_body": "unmodified",
+    "core_auth": "signed-event-hmac-sha256",
+    "redirects_allowed": false,
+    "receipt_read": {
+      "path": "/api/v1/agentic/events/v2/receipt",
+      "method": "GET",
+      "tls_client_verify": "SUCCESS",
+      "core_upstream": "http://127.0.0.1:8891/api/v1/agentic/events/v2/receipt",
+      "query": [
+        "event_id",
+        "body_sha256",
+        "route_binding_sha256"
+      ],
+      "forward_headers": [
+        "X-ABIT-Timestamp",
+        "X-ABIT-Event-ID",
+        "X-ABIT-Receipt-Read-Signature"
+      ],
+      "core_auth": "agov-erp-event-read-v2-hmac-sha256",
+      "body_forwarded": false,
+      "replay_allowed": false
+    }
+  },
+  "durable_native_request_replay_gate": "source_reviewed_requires_live_journal_and_reconnect_probe"
+}

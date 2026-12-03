@@ -59,7 +59,7 @@ def plan():
     if Path(git('rev-parse','--show-toplevel').decode().strip()).resolve() != ROOT.resolve():
         raise RuntimeError('Unexpected source root')
     if git('branch','--show-current').decode().strip() != 'abit-projects': raise RuntimeError('Unexpected branch')
-    if git('remote','get-url','abit-origin').decode().strip() != 'https://github.com/ABiT-Consulting/abit-ai-platform.git':
+    if git('remote','get-url','abit-origin').decode().strip() != 'https://github.com/ABIT-LLC/abit-ai-platform.git':
         raise RuntimeError('Unexpected project remote')
     changes = []
     for relative in BACKEND:

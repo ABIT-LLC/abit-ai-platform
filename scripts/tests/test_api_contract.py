@@ -64,6 +64,51 @@ def feature(payload: dict): pass
         self.assertEqual(errors, [])
         self.assertIn(("POST", "/brand-new-feature"), {(o.method, o.path) for o in operations})
 
+    def test_route_only_gateway_is_inventory_root_but_never_public_primary(self):
+        self.write("backend/open_webui/routers/agentic_owner_gateway.py", """from fastapi import APIRouter
+router = APIRouter()
+@router.post("/gateway/v2/proof")
+def proof(): pass
+@router.post("/gateway/v2/admit")
+def admit(): pass
+@router.post("/gateway/v2/receipt")
+def receipt(): pass
+@router.post("/gateway/v2/original-receipt")
+def original_receipt(): pass
+@router.post("/gateway/v2/call")
+def call(): pass
+@router.post("/events/v2")
+def event(): pass
+@router.get("/events/v2/receipt")
+def event_receipt(): pass
+""")
+        self.write("backend/open_webui/owner_route_only.py", """from fastapi import FastAPI
+from open_webui.routers import agentic_owner_gateway as owner
+PREFIX = "/api/v1/agentic"
+def build():
+    inner = FastAPI()
+    inner.include_router(owner.router, prefix=PREFIX)
+    return inner
+""")
+        operations, errors = guard.check(self.root)
+        self.assertEqual(errors, [])
+        self.assertNotIn(
+            ("POST", "/api/v1/agentic/gateway/v2/proof"),
+            {(item.method, item.path) for item in operations},
+        )
+        self.write("backend/open_webui/routers/orphan.py", """from fastapi import APIRouter
+router = APIRouter()
+@router.get("/orphan")
+def orphan(): pass
+""")
+        self.assertIn("unregistered router with HTTP operations", self.errors())
+        (self.root / "backend/open_webui/routers/orphan.py").unlink()
+        self.append("backend/open_webui/main.py", """
+from open_webui.routers import agentic_owner_gateway
+app.include_router(agentic_owner_gateway.router, prefix="/api/v1/agentic")
+""")
+        self.assertIn("must not be mounted by the public primary app", self.errors())
+
     def test_unregistered_new_router_fails(self):
         self.write("backend/open_webui/routers/new_feature.py", """from fastapi import APIRouter
 router = APIRouter()
@@ -149,6 +194,27 @@ unknown = app
 def alias(): pass
 """)
         self.assertIn("unresolved API router unknown", self.errors())
+
+    def test_optional_slack_ui_router_is_counted_only_when_registered(self):
+        self.write("backend/open_webui/utils/slack_ui.py", """from fastapi import APIRouter
+
+def register_slack_ui(app, folder):
+    router = APIRouter()
+    for path in ("/dot/slack", "/dot/slack/"):
+        router.add_api_route(path, lambda: "", methods=["GET", "HEAD"])
+    app.include_router(router)
+""")
+        self.append("backend/open_webui/main.py", """
+from open_webui.utils.slack_ui import register_slack_ui
+register_slack_ui(app, "frontend")
+""")
+        operations, errors = guard.check(self.root)
+        self.assertEqual(errors, [])
+        self.assertEqual({(o.method, o.path) for o in operations if o.path.startswith("/dot/slack")},
+                         {(method, path) for method in ("GET", "HEAD") for path in ("/dot/slack", "/dot/slack/")})
+        main = self.root / "backend/open_webui/main.py"
+        main.write_text(main.read_text().replace('register_slack_ui(app, "frontend")', ''))
+        self.assertIn("unregistered router", self.errors())
 
     def test_optional_ui_literal_loop_and_exception(self):
         self.write("backend/open_webui/utils/developer_ui.py", """def register_developer_ui(app, folder):

@@ -1,0 +1,23 @@
+[Unit]
+Description=ABiT ORCH-21 ERP v2 opaque bridge to pinned reverse SSH route
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=codex
+Group=codex
+ExecStart=/usr/bin/python3 -B /opt/abit-erp-agentic-channel-v2/guest_bridge_forwarder_v2.py
+Restart=no
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_UNIX
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

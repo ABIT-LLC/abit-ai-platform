@@ -1,0 +1,22 @@
+[Unit]
+Description=ABiT ORCH-21 private guest reverse SSH tunnel for v2 TLS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=jimran@abitcons.com
+Group=mcpdev
+ExecStart=/usr/bin/ssh -F /srv/abit-dev-linux/.orch21-laldin-route/ssh_config -o ClearAllForwardings=no -o ExitOnForwardFailure=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=2 -N -T -R 127.0.0.1:18444:127.0.0.1:8892 orch21-laldin-erp-guest
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

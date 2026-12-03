@@ -129,10 +129,13 @@ class TestConversationLinks(unittest.IsolatedAsyncioTestCase):
                     good + '\n', 'http://chatgpt.com/c/' + CONV]:
             self.assertIsNone(safe(bad, ''), repr(bad))
 
-    async def test_completed_worker_saves_link(self):
-        response = await self.h.send()
-        job = self.ns['_job_record_by_id'](response['id'])
-        self.assertEqual(job['conversation_url'], f'https://chatgpt.com/c/{CONV}')
+    async def test_retired_worker_does_not_create_link_or_job(self):
+        with self.assertRaises(HTTPException) as raised:
+            await self.h.send()
+        self.assertEqual(raised.exception.status_code, 410)
+        with self.h.db() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM jobs').fetchone()[0], 0)
+        self.assertIsNone(self.h.last_payload)
 
     async def test_additive_migration_preserves_legacy_rows_and_is_repeatable(self):
         legacy = Path(self.h.tmp.name) / 'legacy.sqlite'

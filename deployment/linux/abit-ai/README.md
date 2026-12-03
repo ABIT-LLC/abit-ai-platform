@@ -108,3 +108,138 @@ Keep credentials, databases, browser profiles, model files and backups out of Gi
 - https://docs.ollama.com/linux
 - https://docs.ollama.com/faq
 - https://github.com/ollama/ollama/releases/tag/v0.40.13
+
+
+## ORCH-21 protocol-2 source staging
+
+The separate Core owner route and ERP guest protocol-2 source files in this
+directory are review artifacts. They do not install or start a service. The
+existing `abit-ai.service`, serving ERP protocol-1 unit, ERP site, and
+historical leases remain in place.
+
+The Core `run-owner-route-v2.py` launcher selects only
+`open_webui.owner_route_only` on loopback 127.0.0.1:8891. Its backend source
+pins for the authoritative ledger, WebUI database, UID, control/config files,
+signing key, edge key, receipt token, target and public trust remain unset.
+The separate worker source has a reviewed private event loop and claim fence.
+With a held owner route, each worker tick returns with zero external effects;
+only a signed enabled E+1 route permits work. Runtime identity, ledger, trust
+and old-primary pins are still unset, so the current source cannot start in
+production. No unit depends on, stops, or restarts the old primary.
+
+The guest `erp_channel_client_v2.py` is a separate native HTTP allowlist
+client. It uses only the fixed
+`wss://abit.ai/api/v1/agentic/erp-channel/v2` endpoint and sends protocol 2
+plus the source-pinned target in its hello. The 3,000,000 byte body,
+4 MiB frame and eight-request concurrency limits are unchanged. Its source
+owner/target/epoch, private config path and control-token path are deliberately
+unset. The private config contract is
+`agentic-gateway/erp_channel_v2-config.schema.json`; no token or ERP API key
+belongs in Git. The native POST client also requires a distinct source-pinned,
+pre-existing 0600 `guest_post_v2` SQLite journal under a guest-owned 0700
+directory. Its empty baseline is signed and backed up before route enable;
+rollback preserves the latest confirmed and uncertain rows, never restores
+an older snapshot over them, and never retries an uncertain native POST. The v2
+unit pins a separate `erp-channel-v2` identity and a 0700 systemd state
+directory for its pre-existing 0600 SQLite journal. The guest account does not
+yet exist; exact UID/GID and directory readback must precede startup. The direct stop
+script has no stop authority; only the signed operator route may stop v2.
+
+`owner-route-v2-proxy-active.conf` is the source-reviewed exact event POST,
+read-only receipt GET, and WSS route candidate, with only the fixed
+`127.0.0.1:8891` upstream, no proxy retry, redirect or cache, and a strict
+200000-byte event POST limit. Both event locations require a verified client
+TLS certificate; the installed TLS vhost must supply the separately pinned
+client CA. Core checks the unmodified POST body and
+`X-ABIT-Timestamp`, `X-ABIT-Event-ID`, `X-ABIT-Signature` HMAC. The receipt
+GET forwards only the original event ID, body digest, route-binding digest and
+fresh `X-ABIT-Receipt-Read-Signature` HMAC. It cannot create or replay an
+event. The old `owner-route-v2-proxy.conf` remains a held 503 template and is
+not an activation route. The release manifest pins the active source, client
+CA/certificate/key hashes and fixed read-only certificate binds. Signed live
+probes must prove mTLS, invalid-HMAC rejection, exact POST/GET/WSS routing,
+GET 404/409 and no uncertain POST replay before the first event.
+`owner-route-v2-erp-rollback.json` names only the new v2 services and the
+three ERP application image roles. It preserves the four data/ancillary
+containers, old Core and old ERP channel, and requires original-outcome
+reconciliation and an ERP site backup/restore probe. It performs no action.
+
+The controller's `owner_route_v2` plan must pin every source hash, separate
+guest module/config/token, three image roles, eight container identities,
+same owner/target/epoch, and signed independent readbacks. The Core-side v2 WSS control-token file is source-pinned to
+`/srv/abit-dev-linux/abit-ai/data/owner-route-v2/control-token-v2` under
+the same separate 0700 Core-owned private ledger directory. Its file is
+Core-owned 0600 and its signed stripped-byte digest must equal the
+guest-local control-token digest. The public root:mcpdev 2750 trust directory
+remains separate. The primary Core receipt-read token path
+and digest are separate source pins. The Relay scope source must reject
+protocol 1 in the route-only profile before credentials or network use.
+The ERP event source holds one new
+`PROJ-*` ID, matching owner and target, an independent event-secret path
+and digest, and the actual old primary ledger path.
+
+Before any canary Project is created, the ERP site must have the exact
+`abit_agentic_v2_event_routes` entry
+`{project_id, owner_id, target_id, route_epoch}` and the distinct
+`abit_agentic_v2_event_secret` installed. Signed readback must show that
+this Project and its v1 outbox/project route were absent when the v2 route
+was installed. The new Core ledger/roster must be private and the Project
+must be absent from the old primary roster, inbox and invocation tables.
+The held Core route epoch must be exactly one less than the final
+enabled epoch pinned in ERP site config and guest client. Core's private
+worker schema and worker-enable literals are reviewed true behind missing
+runtime identity/trust pins. Signed readback must prove worker dormancy while
+the route is held and enabled-only effects after the original CAS. The
+v2 `webui.db` must sit beside the private ledger, be owned by the route UID
+at 0600, contain the required owner user, and have a distinct inode from the
+old primary WebUI DB. Its signed source/path/inode readback, byte backup and
+restore probe are release gates; old Core data is untouched. The
+old ledger path must be proved from the running `abit-ai.service`
+MainPID, start ticks, source-matching launcher/unit, command digest,
+DATA_DIR and open ledger file identity. The six-field signed readback must
+equal the literal `APPROVED_OLD_PRIMARY_IDENTITY` in Core source, including
+ledger device/inode and launcher digest. A changed PID or ledger identity
+holds activation. The dedicated worker must recheck old-Project
+invisibility before each side effect.
+
+After a separately approved v2 adapter exists, its operator journal must
+record the original immutable command before each owner/epoch CAS, guest
+start, proxy change and ERP image operation. Unknown acknowledgements
+permit only original-command readback and hold; they never authorize a
+second mutation. A first event must atomically create the immutable ERP
+`outbox_project_route`, `outbox_route` and outbox, then the canary
+receipt must bind those digests, the exact earlier route-install readback,
+same owner/target/epoch/session, original packet/handoff/result/receipt,
+one ERP result and zero duplicates. Durable native request replay
+suppression across WSS reconnect remains a held Core/guest worker gate.
+Rollback must hold the new route,
+reconcile unknown operations, stop only v2 units, restore the three
+application images from exact artifacts, and preserve old Core/v1 channel,
+data containers and historical records.
+
+The release provenance pins the merged `ABIT-LLC/AI_ERPNEXT` main commit
+`56701d2bb128e5f71153908ab88c1f9d7213c91b` and tree
+`21c74856a965645d4b3112e2ddb0cc9852ec0c9e`, plus the exact deployed
+app commit/tree and signed build ancestry. The existing stop/start `apply_release` and acceptance path reject protocol
+2. The separate controller has a source-held final activation path: it checks
+the already staged private route, Core/WebUI DB and guest journal, writes one
+durable epoch-CAS intent, requires an operator-signed acknowledgement, then
+reads the exact enabled route and deployed identity. Unknown outcomes hold
+without retry. Manual rollback requires a distinct signed release approval,
+holds the new route at the next epoch, stops only new units, preserves the
+latest native POST journal, restores only three ERP application images, and
+checks all eight container roles and old services. The production action
+transport, source pins, completed worker and proxy, signed backup/QA/approval
+receipts, and exact deployed one-result canary remain required before GO.
+
+The route-only unit may be active while the owner route is held, but the
+separate worker must return with zero external effects on every held tick.
+The signed Core pre-CAS readback must prove that dormancy. The fixed
+`owner-route-v2-core-operator.py` accepts only one exact source-pinned route
+CAS, writes a durable private intent fence before calling Core's
+`OwnerRouteRegistry.operator_cas`, and refuses a repeated command ID after an
+unknown outcome. `v2_operator_transport.py` uses a fixed `sudo -n -u mcpdev`
+argv and the SHA-pinned Laldin SSH config/host for read-only guest legacy
+channel status. It does not sign operator/QA/release receipts or switch ERP
+images; production `APPROVED_V2_ACTIVATION` remains unset until a reviewed
+full action adapter and exact signed evidence exist.

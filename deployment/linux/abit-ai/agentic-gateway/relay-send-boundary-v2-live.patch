@@ -1,0 +1,75 @@
+--- a/aibit_relay.cjs
++++ b/aibit_relay.cjs
+@@ -14,6 +14,7 @@
+ const path = require('node:path');
+ const codexModes = require('./chatgpt_codex_modes.cjs');
+-const governedGateway = require('./agentic-gateway/relay.cjs').createGatewayAdapter();
++const governedGateway = require('./agentic-gateway/relay.cjs').createGatewayAdapter({routeV2:require('./agentic-gateway/route_config_v2.cjs').loadRelayRouteV2()});
++const {refreshAdmittedPrompt}=require('./agentic-gateway/send_boundary_v2.cjs');
+ const {createCaptureRegistry,identity:captureIdentity,originalIntakeFailure} = require('./original_dot_capture.cjs');
+ const {createOriginalDotBindings,exactConversationUrl} = require('./original_dot_bindings.cjs');
+ const USE_EXISTING_CHROME = Boolean(process.env.CHATGPT_EXISTING_CHROME_USER_DATA_DIR);
+@@ -1452,7 +1453,7 @@
+ 
+ 
+ async function submitPrompt(session, message, onProgress, lifecycle = null, useSendButtonClick = false) {
+-  const safeMessage = String(message || '').trim();
++  let safeMessage = String(message || '').trim();
+   if (!safeMessage) throw new Error('Message is required.');
+   const baseline = await stableComposerBaseline(session);
+   lifecycle?.phase?.('composer_baseline_complete');
+@@ -1469,8 +1470,8 @@
+   // safely compared to a newly submitted follow-up using the API.
+   let apiRateLimited = previousTail.status === 429;
+   const apiFollowupUnverifiable = Boolean(previousConversationId && !previousUserId);
+-  const expression = `(() => {
+-    const message = ${JSON.stringify(safeMessage)};
++  const expressionFor = (text) => `(() => {
++    const message = ${JSON.stringify(text)};
+     const composer = document.querySelector('#prompt-textarea') ||
+       document.querySelector('[data-testid*="prompt"][contenteditable="true"]') ||
+       document.querySelector('textarea[placeholder*="Message"]') ||
+@@ -1515,7 +1516,7 @@
+     return { ok: true, submitted: false, send: null };
+   })()`;
+   lifecycle?.phase?.('composer_fill_start');
+-  let filled = await session.evaluate(expression);
++  let filled = await session.evaluate(expressionFor(safeMessage));
+   lifecycle?.phase?.('composer_fill_complete');
+   if (!filled || !filled.ok) {
+     // The SPA may replace its composer during hydration, after the initial
+@@ -1532,12 +1533,14 @@
+         parseConversationId(afterRetry) !== previousConversationId) {
+       throw Object.assign(new Error('ChatGPT changed conversation during composer recovery; no message sent.'), {statusCode:409});
+     }
+-    filled = await session.evaluate(expression);
++    filled = await session.evaluate(expressionFor(safeMessage));
+     if (!filled || !filled.ok) throw new Error('ChatGPT message composer was not found after hydration; no message sent.');
+   }
+   await sleep(300);
+   // From this point a lost CDP response can hide an accepted submission.
+-  await lifecycle?.sending();
++  safeMessage = await refreshAdmittedPrompt({session,lifecycle,original:safeMessage,expressionFor,
++    previousProjectId,previousConversationId,parseProjectId,parseConversationId,
++    submissionState,sleep});
+   // Admit the original read-side capture before Send. A lost Send acknowledgement
+   // must not prevent a verified terminal observation from waking this handler.
+   // No cached root is borrowed: the observer must bind the full original context.
+@@ -3113,7 +3116,7 @@
+             const phase=String(state&&state.state||'');lastPhase=phase||lastPhase;
+             if(phase==='message_submitted'||phase==='waiting_for_response')submitted=true;
+             emit('progress',state);
+-          },{dot:true,dotStream:true,capture,observeOriginal:()=>observeOriginalDot(body),async sending(){if(body.governance_scope){scopeReceipt=(await governedGateway.admit(body)).receipt;capture.admit(scopeReceipt);}boundary=true;},
++          },{dot:true,dotStream:true,capture,observeOriginal:()=>observeOriginalDot(body),async sending(){if(body.governance_scope){const admitted=await governedGateway.admit(body);scopeReceipt=admitted.receipt;capture.admit(scopeReceipt);boundary=true;return admitted.payload.message;}boundary=true;},
+             guard(){capture?.guard();if(res.destroyed||Date.now()>deadline)throw Object.assign(Error('Original Dot response channel ended; reconcile without resending.'),{statusCode:504});},
+             phase(stage){lastStage=String(stage||'unknown').slice(0,48);}});
+           if(result.dot_handoff!==true||!result.response)throw Error('Dot result did not verify');
+@@ -3131,7 +3134,7 @@
+             lastPhase=phase;
+           }
+           if (phase==='message_submitted' || phase==='waiting_for_response') submitted=true;
+-        }, {dot:true,capture,observeOriginal:()=>observeOriginalDot(body), async sending(){if(body.governance_scope){scopeReceipt=(await governedGateway.admit(body)).receipt;capture.admit(scopeReceipt);}boundary=true;},guard(){capture?.guard();},
++        }, {dot:true,capture,observeOriginal:()=>observeOriginalDot(body), async sending(){if(body.governance_scope){const admitted=await governedGateway.admit(body);scopeReceipt=admitted.receipt;capture.admit(scopeReceipt);boundary=true;return admitted.payload.message;}boundary=true;},guard(){capture?.guard();},
+           phase(stage){lastStage=String(stage || 'unknown').slice(0,48);},
+         });
+ 

@@ -1,6 +1,8 @@
+from open_webui.utils import agentic_maintenance as _agov_maintenance
 import asyncio
 import logging
-from typing import Optional
+from typing import Optional, Literal
+from pydantic import BaseModel
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from open_webui.constants import ERROR_MESSAGES
@@ -11,6 +13,7 @@ from open_webui.models.automations import (
     AutomationListResponse,
     AutomationModel,
     AutomationResponse,
+    AutomationRun,
     AutomationRunModel,
     AutomationRuns,
     Automations,
@@ -29,6 +32,7 @@ from open_webui.utils.automations import (
     rrule_interval_seconds,
     validate_rrule,
 )
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -59,12 +63,48 @@ async def check_automations_permission(request, user):
         )
 
 
-def check_automation_access(automation, user):
+def check_automation_access(automation, user, *, mutation=False):
     if not automation or user.id != automation.user_id:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=ERROR_MESSAGES.NOT_FOUND,
         )
+    if mutation and is_erp_managed(automation):
+        raise HTTPException(409, 'This agent is managed by its ERP task')
+    if mutation and (automation.meta or {}).get('governance_managed') is True:
+        raise HTTPException(409, 'Project-governed agent runs require ERP Project authorization')
+
+
+def is_erp_managed(automation):
+    meta = automation.meta or {}
+    managed = meta.get('erp_managed')
+    return bool(meta.get('erp_task') and (managed is True or (automation.id.startswith('erp-') and managed is not False)))
+
+
+def erp_attempt_runs(automation: AutomationModel) -> list[AutomationRunModel]:
+    run = automation.meta.get('erp_run') or automation.meta.get('erp_legacy_run') or {}
+    attempts = run.get('previous_attempts', []) + run.get('attempts', [])
+    return [
+        AutomationRunModel(
+            id=attempt['id'],
+            automation_id=automation.id,
+            chat_id=attempt.get('chat_id'),
+            status='success' if attempt['phase'] == 'verified' else 'error' if attempt.get('finished') else 'running',
+            error=attempt.get('stop_reason'),
+            created_at=int(attempt['started'] * 1_000_000_000),
+            attempt_number=attempt['number'],
+            cycle=attempt.get('cycle'),
+        )
+        for attempt in reversed(attempts)
+    ]
+
+
+def automation_response_fields(automation: AutomationModel, last_run=None) -> dict:
+    fields = automation.model_dump()
+    if is_erp_managed(automation):
+        last_run = next(iter(erp_attempt_runs(automation)), None)
+        fields['last_run_at'] = last_run.created_at if last_run else None
+    return {**fields, 'last_run': last_run}
 
 
 async def check_automation_limits(request, user, rrule_str: str, db, is_create: bool = False):
@@ -147,17 +187,53 @@ async def check_automation_channel_access(form_data: AutomationForm, user, db: A
 
 async def enrich_automation(automation: AutomationModel, db: AsyncSession, tz: str = None) -> AutomationResponse:
     """Full enrichment for single-item views (includes next_runs computation)."""
-    last_run = await AutomationRuns.get_latest(automation.id, db=db)
+    last_run = None if is_erp_managed(automation) else await AutomationRuns.get_latest(automation.id, db=db)
+    remaining = automation.attempts_remaining
+    preview_count = 5 if remaining is None else min(5, remaining)
+    next_runs = (
+        await next_n_runs_ns(automation.data['rrule'], n=preview_count, tz=tz)
+        if automation.is_active and automation.next_run_at is not None and preview_count
+        else []
+    )
     return AutomationResponse(
-        **automation.model_dump(),
-        last_run=last_run,
-        next_runs=await next_n_runs_ns(automation.data['rrule'], tz=tz),
+        **automation_response_fields(automation, last_run),
+        next_runs=next_runs,
     )
 
 
 ############################
 # GetAutomationItems (paginated)
 ############################
+
+
+@router.get('/activity/daily')
+async def get_daily_activity_summary(
+    request: Request,
+    day: Optional[str] = None,
+    timezone: Optional[str] = None,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    await check_automations_permission(request, user)
+    from datetime import date
+    from open_webui.utils.daily_activity import daily_activity
+    try:
+        parsed = date.fromisoformat(day) if day else None
+        return await daily_activity(user.id, db, parsed, timezone or user.timezone or 'UTC')
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get('/context-map')
+async def context_map(
+    request: Request,
+    stale_hours: int = 24,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    await check_automations_permission(request, user)
+    from open_webui.utils.context_map import get_context_map
+    return await get_context_map(request, user, db, max(1, min(stale_hours, 8760)))
 
 
 @router.get('/list')
@@ -186,14 +262,13 @@ async def get_automation_items(
     )
 
     # Batch-fetch latest runs in a single query instead of N+1
-    ids = [item.id for item in result.items]
+    ids = [item.id for item in result.items if not is_erp_managed(item)]
     latest_runs = await AutomationRuns.get_latest_batch(ids, db=db) if ids else {}
 
     return {
         'items': [
             AutomationResponse(
-                **item.model_dump(),
-                last_run=latest_runs.get(item.id),
+                **automation_response_fields(item, latest_runs.get(item.id)),
             )
             for item in result.items
         ],
@@ -263,6 +338,16 @@ async def get_automation_by_id(
 ############################
 
 
+@router.post('/erp/assignment', status_code=410)
+async def erp_assignment(request: Request):
+    raise HTTPException(410, 'Legacy ERP task scheduler retired; use the governed ABiTdot event route.')
+
+
+@router.post('/{id}/erp-reset', status_code=410)
+async def reset_erp_agent(request: Request, id: str, user=Depends(get_admin_user), db: AsyncSession = Depends(get_async_session)):
+    raise HTTPException(410, 'Legacy ERP task reset retired; resume the original invocation through Agentic Governance.')
+
+
 @router.post('/{id}/update', response_model=AutomationResponse)
 async def update_automation_by_id(
     request: Request,
@@ -273,7 +358,7 @@ async def update_automation_by_id(
 ):
     await check_automations_permission(request, user)
     automation = await Automations.get_by_id(id, db=db)
-    check_automation_access(automation, user)
+    check_automation_access(automation, user, mutation=True)
     await check_automation_folder_access(form_data.folder_id, user, db)
     await check_automation_channel_access(form_data, user, db)
     await resolve_automation_attachments(form_data.data.attachments, user, db=db)
@@ -315,7 +400,9 @@ async def toggle_automation_by_id(
 ):
     await check_automations_permission(request, user)
     automation = await Automations.get_by_id(id, db=db)
-    check_automation_access(automation, user)
+    check_automation_access(automation, user, mutation=True)
+    if automation.is_stale:
+        return await enrich_automation(automation, db, tz=user.timezone)
     toggled = await Automations.toggle(id, await next_run_ns(automation.data['rrule'], tz=user.timezone), db=db)
     response = await enrich_automation(toggled, db, tz=user.timezone)
     await publish_event(
@@ -341,10 +428,25 @@ async def run_automation_by_id(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
-    await check_automations_permission(request, user)
+    """Start an authorized ABIT.AI agent run.
+
+    When an owner-scoped, verifiable abitdot primary adapter is installed and
+    explicitly enabled, the run is delegated with its original prompt, linked
+    ChatGPT project context and ERP task ownership. An acceptance receipt means
+    delegated, not completed. Without that supported adapter, the existing
+    model execution and status behavior remain unchanged.
+    With ABIT_ERP_DOT_WORKFLOW_ENABLED, ERP developer runs claim exclusive
+    ownership and use a separate abitdot conversation. Their verified replies
+    are saved for the ERP outcome contract, then handed to independent QA.
+    Blocked developer/QA results create assigned repair children; required
+    children must pass review before the parent resumes its own checks.
+    """
     automation = await Automations.get_by_id(id, db=db)
-    check_automation_access(automation, user)
-    asyncio.create_task(execute_automation(request.app, automation))
+    check_automation_access(automation, user, mutation=True)
+    try:
+        _agov_maintenance.spawn_automation(lambda: execute_automation(request.app, automation), automation.id)
+    except _agov_maintenance.MaintenanceDenied:
+        raise HTTPException(status_code=503, detail='Maintenance admission is closed; original work is preserved') from None
     await publish_event(
         request,
         EVENTS.AUTOMATION_RUN_STARTED,
@@ -353,6 +455,72 @@ async def run_automation_by_id(
         data={'name': automation.name},
     )
     return await enrich_automation(automation, db, tz=user.timezone)
+
+
+############################
+# DotPrimaryRunEvidence
+############################
+
+
+@router.get('/{id}/dot-primary-runs')
+async def get_dot_primary_runs(
+    request: Request,
+    id: str,
+    limit: int = 20,
+    user=Depends(get_verified_user),
+    db: AsyncSession = Depends(get_async_session),
+):
+    """Read owner-scoped, verifiable abitdot primary run receipts and replies.
+
+    A status of 'delegated' means the original Dot conversation returned a
+    verified response. It does not mark the ERPNext business task complete.
+    When the ERP Dot workflow is enabled, each developer/QA run uses a separate
+    Dot conversation with task-tree and project context. Returned developer
+    replies pass the ERP outcome/evidence contract. Blocking issues create
+    deduplicated child Tasks assigned to AI Developer; verified delivery is
+    assigned to independent QA. Unknown deliveries are not automatically replayed.
+    Historical Git changes, model settings and ERP task ownership are untouched.
+    The full private project prompt is not returned by this endpoint.
+    """
+    await check_automations_permission(request, user)
+    automation = await Automations.get_by_id(id, db=db)
+    check_automation_access(automation, user, mutation=False)
+    from pathlib import Path
+    from open_webui.env import DATA_DIR
+    from open_webui.utils.abitdot_primary import read_owner_primary_runs
+
+    items = read_owner_primary_runs(
+        user.id, id, Path(DATA_DIR) / 'abitdot-primary.sqlite', limit,
+    )
+    return {"automation_id": id, "items": items}
+
+
+class DotReconcileResponse(BaseModel):
+    automation_id: str
+    run_id: str
+    state: Literal['pending', 'reconciled', 'already_reconciled']
+    chat_id: Optional[str] = None
+    root_message_id: Optional[str] = None
+    reply_message_id: Optional[str] = None
+
+
+@router.post('/{id}/dot-primary-runs/{run_id}/reconcile', response_model=DotReconcileResponse)
+async def reconcile_dot_primary_run(
+    request: Request, id: str, run_id: str,
+    user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session),
+):
+    """Read the original owned Dot post and restore its verified reply without resending.
+
+    Requires automation write access, the exact original owner/run/ERP task,
+    an unchanged task revision and a verified owner-account Dot reply. An
+    active or incomplete delivery returns pending. Reconciliation saves a
+    model result; ERP completion still requires its outcome contract and QA.
+    """
+    await check_automations_permission(request, user)
+    automation = await Automations.get_by_id(id, db=db)
+    check_automation_access(automation, user, mutation=True)
+    from open_webui.utils.erp_dot_recovery import reconcile_dot_run
+    return await reconcile_dot_run(automation, user.id, run_id)
 
 
 ############################
@@ -369,7 +537,7 @@ async def delete_automation_by_id(
 ):
     await check_automations_permission(request, user)
     automation = await Automations.get_by_id(id, db=db)
-    check_automation_access(automation, user)
+    check_automation_access(automation, user, mutation=True)
     await AutomationRuns.delete_by_automation(id, db=db)
     result = await Automations.delete(id, db=db)
     if result:
@@ -397,7 +565,27 @@ async def get_automation_runs(
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
 ):
+    'Read owned execution history, including bounded ERP validation errors.\n\nERP rejection errors retain the HTTP status, ERP exception type and safe\nvalidation message. Timestamp conflicts are re-read and retried only while\ntask inputs, ownership and the intended status transition remain valid.\nUnknown writes and Dot submissions are never blindly replayed.'
     await check_automations_permission(request, user)
     automation = await Automations.get_by_id(id, db=db)
     check_automation_access(automation, user)
-    return await AutomationRuns.get_by_automation(id, skip=skip, limit=limit, db=db)
+    if is_erp_managed(automation):
+        start = max(0, skip)
+        size = max(0, limit)
+        attempts = erp_attempt_runs(automation)
+        managed = attempts[start:start + size]
+        if (automation.meta or {}).get('erp_standard_agent') and len(managed) < size:
+            managed += await AutomationRuns.get_by_automation(
+                id, skip=max(0, start - len(attempts)), limit=size - len(managed), db=db,
+            )
+        return managed
+    runs = await AutomationRuns.get_by_automation(id, skip=skip, limit=limit, db=db)
+    if (automation.meta or {}).get('erp_legacy_run') and len(runs) < limit:
+        if skip:
+            # Determine the offset into the archived worker runs.
+            count = await db.scalar(select(func.count()).select_from(AutomationRun).where(AutomationRun.automation_id == id))
+            start = max(0, skip - count)
+        else:
+            start = 0
+        runs += erp_attempt_runs(automation)[start:start + limit - len(runs)]
+    return runs

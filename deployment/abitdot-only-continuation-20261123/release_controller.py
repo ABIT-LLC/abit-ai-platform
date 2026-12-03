@@ -77,6 +77,7 @@ V2_SOURCE_PATHS = {
     "erp_eight_operator": "deployment/linux/abit-ai/erp_eight_service_operator.py",
     "guest_bridge_forwarder": "deployment/linux/abit-ai/guest_bridge_forwarder_v2.py",
     "guest_bridge_forwarder_unit": "deployment/linux/abit-ai/abit-erp-owner-route-v2-forwarder.service",
+    "ssh_tunnel_unit": "deployment/linux/abit-ai/abit-ai-owner-route-v2-ssh-tunnel.service",
     "erp_launcher": "deployment/linux/abit-ai/agentic-gateway/run_client_v2.py",
     "erp_stop": "deployment/linux/abit-ai/agentic-gateway/stop_client_v2.py",
     "proxy": "deployment/linux/abit-ai/owner-route-v2-proxy-active.conf",
@@ -1264,6 +1265,21 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
     )
     if any(bridge_unit.count(item) != 1 for item in unit_required):
         raise ReleaseBlocked("owner route v2 guest bridge unit differs")
+    ssh_tunnel_unit = _read_regular(_safe_release_path(
+        repo, V2_SOURCE_PATHS["ssh_tunnel_unit"]), 1024 * 1024).decode("utf-8")
+    expected_tunnel = (
+        "ExecStart=/usr/bin/ssh -F /srv/abit-dev-linux/.orch21-laldin-route/ssh_config "
+        "-o ClearAllForwardings=no -o ExitOnForwardFailure=yes -o BatchMode=yes "
+        "-o StrictHostKeyChecking=yes -o ServerAliveInterval=15 "
+        "-o ServerAliveCountMax=2 -N -T "
+        "-R 127.0.0.1:18444:127.0.0.1:8892 orch21-laldin-erp-guest"
+    )
+    if (ssh_tunnel_unit.splitlines().count(expected_tunnel) != 1
+            or ssh_tunnel_unit.splitlines().count("NoNewPrivileges=yes") != 1
+            or ssh_tunnel_unit.splitlines().count("User=jimran@abitcons.com") != 1
+            or "-L " in ssh_tunnel_unit
+            or "-R 0.0.0.0:" in ssh_tunnel_unit):
+        raise ReleaseBlocked("owner route v2 reverse SSH tunnel differs")
     client = _safe_release_path(repo, V2_SOURCE_PATHS["erp_client"])
     try:
         literal_strings = {node.value for node in ast.walk(ast.parse(_read_regular(client, 1024 * 1024)))

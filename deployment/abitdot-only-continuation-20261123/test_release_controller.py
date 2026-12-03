@@ -1018,6 +1018,19 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseBlocked, "guest bridge pin differs: LISTEN_PORT"):
             release.verify_v2_release_sources(bad_bridge, source)
         bridge_path.write_bytes(bridge_original)
+        tunnel_path = repo / release.V2_SOURCE_PATHS["ssh_tunnel_unit"]
+        tunnel_original = tunnel_path.read_bytes()
+        tunnel_changed = tunnel_original.replace(
+            b"-R 127.0.0.1:18444:127.0.0.1:8892",
+            b"-R 0.0.0.0:18444:127.0.0.1:8892", 1)
+        self.assertNotEqual(tunnel_original, tunnel_changed)
+        tunnel_path.write_bytes(tunnel_changed)
+        bad_tunnel = copy.deepcopy(value)
+        bad_tunnel["owner_route_v2"]["source_sha256"]["ssh_tunnel_unit"] = (
+            hashlib.sha256(tunnel_changed).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked, "reverse SSH tunnel differs"):
+            release.verify_v2_release_sources(bad_tunnel, source)
+        tunnel_path.write_bytes(tunnel_original)
         pin_path = repo / release.V2_SOURCE_PATHS["core_app"]
         original = pin_path.read_bytes()
         altered = original.replace(b"APPROVED_OWNER_UID = 1000", b"APPROVED_OWNER_UID = 1001")

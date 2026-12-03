@@ -13,7 +13,7 @@ APPROVED_ROUTE_EPOCH = None
 APPROVED_CONFIG_PATH = None
 APPROVED_CONTROL_TOKEN_PATH = None
 APPROVED_CLIENT_PATH = None
-V2_WSS = "wss://abit.ai/api/v1/agentic/erp-channel/v2"
+V2_WSS = "wss://127.0.0.1:18444/api/v1/agentic/erp-channel/v2"
 
 
 def main() -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import hmac
 from dataclasses import dataclass
 from email.parser import BytesParser
 from email.policy import default as mime_policy
@@ -18,6 +19,7 @@ from pathlib import Path
 import re
 import stat
 import sqlite3
+import ssl
 from urllib.parse import parse_qs, parse_qsl, unquote, urlsplit
 
 import httpx
@@ -42,8 +44,15 @@ APPROVED_ROUTE_EPOCH = None
 APPROVED_CONFIG_PATH = None
 APPROVED_CONTROL_TOKEN_PATH = None
 APPROVED_POST_JOURNAL_PATH = None  # Reviewed private pre-existing guest SQLite file.
-V2_WSS = 'wss://abit.ai/api/v1/agentic/erp-channel/v2'
+V2_WSS = 'wss://127.0.0.1:18444/api/v1/agentic/erp-channel/v2'
 V2_PATH = '/api/v1/agentic/erp-channel/v2'
+V2_TLS_DIR = Path('/var/lib/abit-erp-agentic-channel-v2')
+V2_SERVER_CA_FILE = Path('/var/lib/abit-erp-agentic-channel-v2/server-ca.pem')
+V2_CLIENT_CERT_FILE = Path('/var/lib/abit-erp-agentic-channel-v2/client-cert.pem')
+V2_CLIENT_KEY_FILE = Path('/var/lib/abit-erp-agentic-channel-v2/client-key.pem')
+V2_SERVER_CA_SHA256 = '5609796520e77e4ffe29979b6a879528d5e9f98c65565f5655199df7fba0ed77'
+V2_CLIENT_CERT_SHA256 = '308258bbe21f9cdb8ecd325d957478757d73feb880b566d515080574c5d65ae1'
+V2_CLIENT_KEY_SHA256 = '544ab64a9d3349e3b5421ec792de6ef33af2abc7ec8a4098438f97e1a7bb705b'
 
 IDENTITY = re.compile(r'[A-Za-z0-9_.:-]{8,160}')
 
@@ -268,6 +277,52 @@ def private_text(path):
         return os.read(fd, 16385).decode('utf-8').strip()
     finally:
         os.close(fd)
+
+
+def _pinned_tls_file(path, expected, limit):
+    if (not isinstance(path, Path) or path.parent != V2_TLS_DIR
+            or re.fullmatch(r'[0-9a-f]{64}', expected or '') is None):
+        raise ValueError('Reviewed guest v2 TLS file pin is unavailable')
+    parent_fd = os.open(V2_TLS_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        parent = os.fstat(parent_fd)
+        if (parent.st_uid != os.geteuid() or parent.st_gid != os.getegid()
+                or stat.S_IMODE(parent.st_mode) != 0o700):
+            raise ValueError('Guest v2 TLS directory custody changed')
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=parent_fd)
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid()
+                    or before.st_gid != os.getegid()
+                    or stat.S_IMODE(before.st_mode) != 0o600
+                    or before.st_nlink != 1 or not 0 < before.st_size <= limit):
+                raise ValueError('Guest v2 TLS file custody changed')
+            raw = os.read(fd, limit + 1)
+            after = os.fstat(fd)
+            if (len(raw) != before.st_size or after.st_dev != before.st_dev
+                    or after.st_ino != before.st_ino
+                    or after.st_mtime_ns != before.st_mtime_ns
+                    or not hmac.compare_digest(hashlib.sha256(raw).hexdigest(), expected)):
+                raise ValueError('Guest v2 TLS file digest changed')
+        finally:
+            os.close(fd)
+    finally:
+        os.close(parent_fd)
+    return path
+
+
+def _v2_tls_context():
+    ca = _pinned_tls_file(V2_SERVER_CA_FILE, V2_SERVER_CA_SHA256, 16384)
+    cert = _pinned_tls_file(V2_CLIENT_CERT_FILE, V2_CLIENT_CERT_SHA256, 16384)
+    key = _pinned_tls_file(V2_CLIENT_KEY_FILE, V2_CLIENT_KEY_SHA256, 8192)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_verify_locations(cafile=str(ca))
+    context.load_cert_chain(certfile=str(cert), keyfile=str(key))
+    for path, digest, limit in ((ca, V2_SERVER_CA_SHA256, 16384),
+                                (cert, V2_CLIENT_CERT_SHA256, 16384),
+                                (key, V2_CLIENT_KEY_SHA256, 8192)):
+        _pinned_tls_file(path, digest, limit)
+    return context
 
 
 @dataclass(frozen=True)
@@ -611,8 +666,10 @@ class NativeERPChannelClient:
                 if identity.status_code != 200 or json.loads(data) != {'message': self.config.service_user}:
                     raise ValueError('Native API user did not match the configured service identity')
             try:
+                tls_context = _v2_tls_context() if self.channel_url == V2_WSS else None
                 async with websockets.connect(
                     self.channel_url,
+                    ssl=tls_context,
                     additional_headers={'X-ABIT-ERP-Control': control},
                     proxy=None,
                     max_size=MAX_FRAME,

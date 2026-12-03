@@ -44,6 +44,7 @@ EXPECTED_JOURNAL_SCHEMA_SHA256 = "4aa320ef038837fe8c60fe1172d6a6a3fef845f9cbcf52
 MTLS_FILES = {
     "cert": ("/root/orch21-erp-v2-client-cert.pem", "/run/secrets/orch21-erp-v2-client-cert.pem"),
     "key": ("/root/orch21-erp-v2-client-key.pem", "/run/secrets/orch21-erp-v2-client-key.pem"),
+    "server_ca": ("/root/orch21-erp-v2-server-ca.pem", "/run/secrets/orch21-erp-v2-server-ca.pem"),
 }
 SCHEMA = "abit.orch21.erp-eight-service-operator.v1"
 ID = re.compile(r"[A-Za-z0-9_.-]{8,80}\Z")

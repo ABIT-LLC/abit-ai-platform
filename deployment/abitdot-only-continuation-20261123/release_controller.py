@@ -1125,6 +1125,14 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             "APPROVED_CONFIG_PATH": plan["guest"]["config_path"],
             "APPROVED_CONTROL_TOKEN_PATH": plan["guest"]["control_token_path"],
             "APPROVED_POST_JOURNAL_PATH": plan["guest"]["post_journal_path"],
+            "V2_WSS": "wss://127.0.0.1:18444/api/v1/agentic/erp-channel/v2",
+            "V2_TLS_DIR": "/var/lib/abit-erp-agentic-channel-v2",
+            "V2_SERVER_CA_FILE": "/var/lib/abit-erp-agentic-channel-v2/server-ca.pem",
+            "V2_CLIENT_CERT_FILE": "/var/lib/abit-erp-agentic-channel-v2/client-cert.pem",
+            "V2_CLIENT_KEY_FILE": "/var/lib/abit-erp-agentic-channel-v2/client-key.pem",
+            "V2_SERVER_CA_SHA256": V2_EVENT_CLIENT_CA_SHA256,
+            "V2_CLIENT_CERT_SHA256": V2_EVENT_CLIENT_CERT_SHA256,
+            "V2_CLIENT_KEY_SHA256": V2_EVENT_CLIENT_KEY_SHA256,
         },
         "erp_launcher": {
             "APPROVED_OWNER_ID": core["owner_id"],
@@ -1133,6 +1141,7 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             "APPROVED_CONFIG_PATH": plan["guest"]["config_path"],
             "APPROVED_CONTROL_TOKEN_PATH": plan["guest"]["control_token_path"],
             "APPROVED_CLIENT_PATH": plan["guest"]["module_path"],
+            "V2_WSS": "wss://127.0.0.1:18444/api/v1/agentic/erp-channel/v2",
         },
         "erp_stop": {
             "APPROVED_OWNER_ID": core["owner_id"],
@@ -1261,7 +1270,7 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
                            if isinstance(node, ast.Constant) and type(node.value) is str}
     except (OSError, SyntaxError, ValueError) as error:
         raise ReleaseBlocked("owner route v2 guest client protocol source is unavailable") from error
-    if ("wss://abit.ai/api/v1/agentic/erp-channel/v2" not in literal_strings
+    if ("wss://127.0.0.1:18444/api/v1/agentic/erp-channel/v2" not in literal_strings
             or "/api/v1/agentic/erp-channel/v2" not in literal_strings):
         raise ReleaseBlocked("owner route v2 guest client lacks its fixed WSS identity")
     core_app = _safe_release_path(repo, V2_SOURCE_PATHS["core_app"])

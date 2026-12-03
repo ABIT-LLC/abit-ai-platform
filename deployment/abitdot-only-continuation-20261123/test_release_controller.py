@@ -26,7 +26,7 @@ spec.loader.exec_module(release)
 CHANNEL_SOURCE = SOURCE.parents[2] / release.CHANNEL_CLIENT_SOURCE
 CHANNEL_BYTES = CHANNEL_SOURCE.read_bytes()
 CHANNEL_RPC_DIGESTS = release.channel_rpc_digests(CHANNEL_SOURCE)
-V2_WSS = 'wss://abit.ai/api/v1/agentic/erp-channel/v2'
+V2_WSS = 'wss://127.0.0.1:18444/api/v1/agentic/erp-channel/v2'
 V2_PATH = '/api/v1/agentic/erp-channel/v2'
 V2_RAW_PUBLIC_HEX = '01' * 32
 V2_SIGNING_PUBLIC_SHA256 = hashlib.sha256(bytes.fromhex(V2_RAW_PUBLIC_HEX)).hexdigest()
@@ -905,7 +905,9 @@ class ReleaseControllerTests(unittest.TestCase):
         journal_file = journal_dir / "post.sqlite"
         journal_file.touch(mode=0o600)
         journal_file.chmod(0o600)
-        with patch.object(client, "APPROVED_OWNER_ID", "owner-fixture"), \
+        tls_context = object()
+        with patch.object(client, "_v2_tls_context", return_value=tls_context), \
+             patch.object(client, "APPROVED_OWNER_ID", "owner-fixture"), \
              patch.object(client, "APPROVED_TARGET_ID", "target-fixture"), \
              patch.object(client, "APPROVED_ROUTE_EPOCH", 2), \
              patch.object(client, "APPROVED_CONTROL_TOKEN_PATH", "/tmp/control"), \
@@ -921,6 +923,7 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(http.identity_request,
                          ("GET", "/api/method/frappe.auth.get_logged_user"))
         self.assertEqual(observed["url"], V2_WSS)
+        self.assertIs(observed["kwargs"]["ssl"], tls_context)
         self.assertEqual(channel.sent, [{
             "type": "hello", "protocol_version": 2, "bridge_id": "bridge-fixture",
             "site": client.SITE, "service_user": client.SERVICE_USER,
@@ -3292,6 +3295,55 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseBlocked, "unknown rollback"):
             applier.rollback()
         self.assertEqual(len(applier.applied), 1)
+
+
+class GuestChannelTLSTests(unittest.TestCase):
+    def test_private_wss_requires_exact_ca_client_and_key_custody(self):
+        client_path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_client"]
+        spec = importlib.util.spec_from_file_location("orch21_guest_tls_fixture", client_path)
+        client = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = client
+        self.addCleanup(sys.modules.pop, spec.name, None)
+        with patch.dict(sys.modules, {'httpx': types.ModuleType('httpx'),
+                                      'websockets': types.ModuleType('websockets')}):
+            spec.loader.exec_module(client)
+        with tempfile.TemporaryDirectory() as temp:
+            directory = Path(temp)
+            directory.chmod(0o700)
+            ca = directory / 'server-ca.pem'
+            cert = directory / 'client-cert.pem'
+            key = directory / 'client-key.pem'
+            contents = ((ca, b'fixture-ca'), (cert, b'fixture-cert'),
+                        (key, b'fixture-key'))
+            for path, data in contents:
+                path.write_bytes(data)
+                path.chmod(0o600)
+            pins = {path: hashlib.sha256(data).hexdigest() for path, data in contents}
+            with patch.multiple(client, V2_TLS_DIR=directory, V2_SERVER_CA_FILE=ca,
+                                V2_CLIENT_CERT_FILE=cert, V2_CLIENT_KEY_FILE=key,
+                                V2_SERVER_CA_SHA256=pins[ca],
+                                V2_CLIENT_CERT_SHA256=pins[cert],
+                                V2_CLIENT_KEY_SHA256=pins[key]):
+                with patch.object(client.ssl, 'SSLContext') as context:
+                    self.assertIs(client._v2_tls_context(), context.return_value)
+                    context.return_value.load_verify_locations.assert_called_once_with(
+                        cafile=str(ca))
+                    context.return_value.load_cert_chain.assert_called_once_with(
+                        certfile=str(cert), keyfile=str(key))
+                ca.chmod(0o644)
+                with patch.object(client.ssl, 'SSLContext'), self.assertRaisesRegex(
+                    ValueError, 'file custody changed'):
+                    client._v2_tls_context()
+                ca.chmod(0o600)
+                ca.write_bytes(b'changed-ca')
+                with patch.object(client.ssl, 'SSLContext'), self.assertRaisesRegex(
+                    ValueError, 'file digest changed'):
+                    client._v2_tls_context()
+                ca.write_bytes(b'fixture-ca')
+                directory.chmod(0o750)
+                with patch.object(client.ssl, 'SSLContext'), self.assertRaisesRegex(
+                    ValueError, 'directory custody changed'):
+                    client._v2_tls_context()
 
 
 class GuestBridgeForwarderTests(unittest.TestCase):

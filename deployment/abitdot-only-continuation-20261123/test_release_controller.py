@@ -991,6 +991,18 @@ class ReleaseControllerTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(v2_source_bytes(label))
         release.verify_v2_release_sources(value, source)
+        listener_path = repo / release.V2_SOURCE_PATHS["private_proxy_listener"]
+        listener_original = listener_path.read_bytes()
+        listener_changed = listener_original.replace(
+            b"listen 127.0.0.1:8892 ssl;", b"listen 0.0.0.0:8892 ssl;", 1)
+        self.assertNotEqual(listener_original, listener_changed)
+        listener_path.write_bytes(listener_changed)
+        bad_listener = copy.deepcopy(value)
+        bad_listener["owner_route_v2"]["source_sha256"]["private_proxy_listener"] = (
+            hashlib.sha256(listener_changed).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked, "private TLS listener differs"):
+            release.verify_v2_release_sources(bad_listener, source)
+        listener_path.write_bytes(listener_original)
         pin_path = repo / release.V2_SOURCE_PATHS["core_app"]
         original = pin_path.read_bytes()
         altered = original.replace(b"APPROVED_OWNER_UID = 1000", b"APPROVED_OWNER_UID = 1001")

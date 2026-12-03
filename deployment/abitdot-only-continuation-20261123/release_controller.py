@@ -78,6 +78,7 @@ V2_SOURCE_PATHS = {
     "erp_launcher": "deployment/linux/abit-ai/agentic-gateway/run_client_v2.py",
     "erp_stop": "deployment/linux/abit-ai/agentic-gateway/stop_client_v2.py",
     "proxy": "deployment/linux/abit-ai/owner-route-v2-proxy-active.conf",
+    "private_proxy_listener": "deployment/linux/abit-ai/owner-route-v2-private-nginx.conf",
     "proxy_held": "deployment/linux/abit-ai/owner-route-v2-proxy.conf",
     "erp_rollback_plan": "deployment/linux/abit-ai/owner-route-v2-erp-rollback.json",
     "activation_contract": "deployment/linux/abit-ai/owner-route-v2-operator-contract.json",
@@ -1211,6 +1212,26 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             or "location ^~ /api/v1/agentic/events/v2/ {\n    return 404;\n}" not in proxy
             or "location ^~ /api/v1/agentic/erp-channel/v2/ {\n    return 404;\n}" not in proxy):
         raise ReleaseBlocked("owner route v2 active proxy lacks exact authenticated routes")
+    listener = _read_regular(
+        _safe_release_path(repo, V2_SOURCE_PATHS["private_proxy_listener"]),
+        1024 * 1024).decode("utf-8")
+    listener_required = (
+        "listen 127.0.0.1:8892 ssl;",
+        "server_name 127.0.0.1 172.19.0.1;",
+        "ssl_certificate /run/secrets/orch21-v2-server-cert.pem;",
+        "ssl_certificate_key /run/secrets/orch21-v2-server-key.pem;",
+        "ssl_client_certificate /run/secrets/orch21-v2-client-ca.pem;",
+        "ssl_verify_client optional;",
+        "include /etc/nginx/owner-route-v2-proxy-active.conf;",
+        "location / { return 404; }",
+        "access_log off;",
+    )
+    if (any(listener.count(item) != 1 for item in listener_required)
+            or "listen 0.0.0.0" in listener
+            or "listen [::]" in listener
+            or "proxy_pass " in listener
+            or "ssl_verify_client off;" in listener):
+        raise ReleaseBlocked("owner route v2 private TLS listener differs")
     client = _safe_release_path(repo, V2_SOURCE_PATHS["erp_client"])
     try:
         literal_strings = {node.value for node in ast.walk(ast.parse(_read_regular(client, 1024 * 1024)))

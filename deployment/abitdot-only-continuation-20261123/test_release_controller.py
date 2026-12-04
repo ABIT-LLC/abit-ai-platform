@@ -123,9 +123,9 @@ def manifest(commit="a" * 40):
             "rollback_artifact_path": "/srv/erp/rollback/channel-client-preimage.py",
             "rollback_artifact_sha256": "6" * 64,
             "launcher_path": "/srv/erp/channel-v2/run_client.py",
-            "launcher_sha256": "1" * 64,
+            "launcher_sha256": "7863b8fd30b20322aae53b0b775bd61eec4708f7a4bd422c400836bb95f742e9",
             "stop_script_path": "/srv/erp/channel-v2/stop_client.py",
-            "stop_script_sha256": "2" * 64,
+            "stop_script_sha256": "2ed0bca4b5064866f7b861a517af889ab89f6d0ec8e2e9ed58faa340ea21937d",
             "unit_path": "/etc/systemd/system/abit-erp-agentic-channel.service",
             "unit_sha256": "3" * 64,
             "backend_container_id": "4" * 64,
@@ -163,6 +163,17 @@ def v2_set_source_pin(staged, name, value):
 
 
 def v2_source_bytes(label):
+    if label == "erp_v1_host_guard":
+        real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
+        staged = real.read_text()
+        staged = staged.replace(
+            'RELEASE_ID = "ABIT-ORCH-21-20261204-v2"',
+            'RELEASE_ID = "ABIT-ORCH-21-fixture-12345678"', 1)
+        staged = staged.replace(
+            'MANIFEST_SHA256 = "e2bc8612dccde87fc7d43f6b316dad468144b3bb1904165f7c78898d497bb631"',
+            'MANIFEST_SHA256 = "' + hashlib.sha256(
+                b"fixed guest operator manifest").hexdigest() + '"', 1)
+        return staged.encode()
     if label in {"erp_client", "erp_launcher", "erp_stop"}:
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
         staged = real.read_text()
@@ -311,6 +322,8 @@ def v2_manifest():
             "rollback_image_sha256": image["rollback_sha256"] if image else ancillary,
             "preserved": image is None,
         }
+    containers["backend"]["preimage_id"] = (
+        "43de12d39ca2c84f41553605752b71afbfc6860abe00a6667978d08d83447a06")
     value["owner_route_v2"] = {
         "source_sha256": source_hashes,
         "core": {
@@ -614,7 +627,23 @@ class ReleaseControllerTests(unittest.TestCase):
                     "v2_original_receipt_observe_probe_sha256":
                         hashlib.sha256(b"original-observe-probe").hexdigest(),
                 }},
-            "erp_channel_client": {"owner_route_v2_readback": {
+            "erp_channel_client": {
+                "legacy_v1_guard_readback": {
+                    "host_guard_path": "/usr/local/libexec/abit-erp-agentic-channel/orch21_v1_candidate_guard.py",
+                    "host_guard_sha256": plan["source_sha256"]["erp_v1_host_guard"],
+                    "native_guard_path": "/home/frappe/frappe-bench/sites/erp.abit.ai/private/agentic-governance/channel-runtime/pm-pickup-1417dc43-20261117-v1/native_guard.py",
+                    "native_guard_sha256": plan["source_sha256"]["erp_v1_native_guard"],
+                    "runtime_manifest_path": "/home/frappe/frappe-bench/sites/erp.abit.ai/private/agentic-governance/channel-runtime/pm-pickup-1417dc43-20261117-v1/runtime-file-manifest.json",
+                    "runtime_manifest_sha256": plan["source_sha256"]["erp_v1_runtime_manifest"],
+                    "runtime_file_count": 206,
+                    "unit_sha256": value["erp_channel_client"]["unit_sha256"],
+                    "backend_container_id": value["erp_channel_client"]["backend_container_id"],
+                    "operator_readback_verified": True,
+                    "full_native_runtime_verified": True,
+                    "no_legacy_fallback_restored": True,
+                    "guard_probe_sha256": hashlib.sha256(b"v1-guard-positive-probe").hexdigest(),
+                },
+                "owner_route_v2_readback": {
                 **guest, "channel_connected": True,
                 "same_session_binding_verified": True,
                 "rollback_readback_verified": True,
@@ -1086,6 +1115,21 @@ class ReleaseControllerTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(v2_source_bytes(label))
         release.verify_v2_release_sources(value, source)
+        # Re-pinning a changed file hash must not hide an inconsistent v1
+        # client or remove the native full-runtime guard from the release.
+        manifest_path = repo / release.V2_SOURCE_PATHS["erp_v1_runtime_manifest"]
+        original_manifest = manifest_path.read_bytes()
+        altered_manifest = original_manifest.replace(
+            value["erp_channel_client"]["source_sha256"].encode(), b"0" * 64, 1)
+        self.assertNotEqual(original_manifest, altered_manifest)
+        manifest_path.write_bytes(altered_manifest)
+        bad_v1 = copy.deepcopy(value)
+        bad_v1["owner_route_v2"]["source_sha256"]["erp_v1_runtime_manifest"] = (
+            hashlib.sha256(altered_manifest).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "legacy v1 candidate full-runtime guard"):
+            release.verify_v2_release_sources(bad_v1, source)
+        manifest_path.write_bytes(original_manifest)
         transport_path = repo / release.V2_SOURCE_PATHS["operator_transport"]
         transport_original = transport_path.read_bytes()
         transport_changed = transport_original.replace(
@@ -1390,6 +1434,26 @@ class ReleaseControllerTests(unittest.TestCase):
         changed.unlink()
         with self.assertRaisesRegex(release.ReleaseBlocked, "missing: core_unit"):
             release.verify_v2_release_sources(value, source)
+
+    def test_v2_legacy_channel_requires_full_runtime_guard_readback(self):
+        value = v2_manifest()
+        receipts = self.v2_receipts(value)
+        release.verify_v2_release_readbacks(receipts, value)
+        for key, wrong in (
+                ("host_guard_sha256", "0" * 64),
+                ("runtime_manifest_sha256", "0" * 64),
+                ("runtime_file_count", 205),
+                ("backend_container_id", "0" * 64),
+                ("unit_sha256", "0" * 64),
+                ("operator_readback_verified", False),
+                ("full_native_runtime_verified", False),
+                ("no_legacy_fallback_restored", False),
+                ("guard_probe_sha256", "invalid")):
+            changed = copy.deepcopy(receipts)
+            changed["erp_channel_client"]["legacy_v1_guard_readback"][key] = wrong
+            with self.subTest(key=key), self.assertRaisesRegex(
+                    release.ReleaseBlocked, "legacy v1 candidate runtime guard"):
+                release.verify_v2_release_readbacks(changed, value)
 
     def test_v2_readbacks_require_exact_route_topology_and_restorable_erp_site(self):
         value = v2_manifest()

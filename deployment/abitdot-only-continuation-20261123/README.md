@@ -67,3 +67,7 @@ The source-pin branch binds the current owner, target, trust hashes, private pat
 ## 2026-12-04 inert canary Project preflight
 
 The release gate accepts the already-created `PROJ-0203` only when signed ERP route evidence contains exact before-install and current readback digests, with governance and task automation disabled at both points, the site scheduler disabled at both points, zero tasks, zero old-Core work and zero v1 outbox rows. The route and secret must be installed and read back before the Project is made eligible. A missing, mixed or extra field fails closed. This preserves the existing ERP record and does not authorize a live job or replay.
+
+## 2026-12-04 isolated guest Python dependency
+
+The guest's system Python has no `httpx` and its Ubuntu `websockets` package lacks the protocol-2 client's `additional_headers` and `proxy` arguments. The separate v2 service therefore uses `/srv/erp/channel-v2-separate/venv/bin/python` with the source-sealed requirements lock. The old ERP channel and all serving containers retain their own runtimes. The v2 service stays off until the pinned environment, signed release and route preflight are complete.

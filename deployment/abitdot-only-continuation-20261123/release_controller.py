@@ -75,6 +75,7 @@ V2_SOURCE_PATHS = {
     "edge_live_patch": "deployment/linux/abit-ai/agentic-gateway/gateway-v2-live.patch",
     "erp_client": "deployment/linux/abit-ai/agentic-gateway/erp_channel_client_v2.py",
     "erp_config_contract": "deployment/linux/abit-ai/agentic-gateway/erp_channel_v2-config.schema.json",
+    "erp_python_lock": "deployment/linux/abit-ai/agentic-gateway/erp_channel_v2_requirements.txt",
     "erp_unit": "deployment/linux/abit-ai/abit-erp-agentic-channel-v2.service",
     "erp_eight_operator": "deployment/linux/abit-ai/erp_eight_service_operator.py",
     "guest_bridge_forwarder": "deployment/linux/abit-ai/guest_bridge_forwarder_v2.py",
@@ -1256,7 +1257,10 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
     for line in ("User=erp-channel-v2", "Group=erp-channel-v2",
                  "ProtectSystem=strict", "StateDirectory=abit-erp-agentic-channel-v2",
                  "StateDirectoryMode=0700",
-                 "ReadWritePaths=/var/lib/abit-erp-agentic-channel-v2"):
+                 "ReadWritePaths=/var/lib/abit-erp-agentic-channel-v2",
+                 "Environment=PYTHONNOUSERSITE=1",
+                 "ExecStart=/srv/erp/channel-v2-separate/venv/bin/python "
+                 "/srv/erp/channel-v2-separate/run_client_v2.py"):
         if guest_unit.splitlines().count(line) != 1:
             raise ReleaseBlocked("guest v2 journal unit lacks private writable state: " + line)
     core = plan["core"]

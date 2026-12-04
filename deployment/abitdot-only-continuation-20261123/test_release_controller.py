@@ -979,6 +979,15 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(config["properties"]["protocol_version"], {"const": 2})
         self.assertEqual(set(config["required"]), set(config["properties"]))
         self.assertFalse(config["additionalProperties"])
+        guest_unit = path("erp_unit").read_text()
+        self.assertIn("Environment=PYTHONNOUSERSITE=1", guest_unit)
+        self.assertIn(
+            "ExecStart=/srv/erp/channel-v2-separate/venv/bin/python "
+            "/srv/erp/channel-v2-separate/run_client_v2.py", guest_unit)
+        lock = path("erp_python_lock").read_text().splitlines()
+        self.assertIn("--require-hashes", lock)
+        self.assertEqual(len([line for line in lock if "--hash=sha256:" in line]), 9)
+        self.assertTrue(lock[-1].startswith("websockets==16.1.1 --hash=sha256:"))
         for label, launcher in (("core_unit", "run-owner-route-v2.py"),
                                 ("core_worker_unit", "run-owner-worker-v2.py"),
                                 ("erp_unit", "run_client_v2.py")):

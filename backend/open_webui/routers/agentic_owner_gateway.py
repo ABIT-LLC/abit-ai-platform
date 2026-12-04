@@ -55,27 +55,27 @@ def _config() -> dict:
 
 # Activation requires a reviewed source change with concrete operator pins.
 # Request bodies and environment variables cannot choose route keys or targets.
-V2_TARGET_ID = None
-V2_SIGNING_KEY_FILE = None
-V2_SIGNING_KEY_SHA256 = None
-V2_EDGE_KEY_FILE = None
-V2_EDGE_KEY_SHA256 = None
-V2_TRUST_OWNER_UID = None
+V2_TARGET_ID = 'E28408DAF224F95B58BB722955E18119'
+V2_SIGNING_KEY_FILE = Path('/srv/abit-dev-linux/abit-ai/data/owner-route-v2/signing-key.raw')
+V2_SIGNING_KEY_SHA256 = '6d65550158b7ed851fc3f52c2a91e27f24816d302ccc3a7a12311e0ab1628dda'
+V2_EDGE_KEY_FILE = Path('/srv/abit-dev-linux/abit-ai/data/owner-route-v2/edge-secret')
+V2_EDGE_KEY_SHA256 = 'f968eef8a1802013504ffce610b2f93f711aa0460f6d46caa8841af0d2aa3748'
+V2_TRUST_OWNER_UID = 999
 
-# A distinct ERP v2 outbox key and one new Project remain source-held until a
-# reviewed event route, private ledger and old-ledger absence are proven.
-V2_EVENT_PROJECT_ID = None
-V2_EVENT_OWNER_ID = None
-V2_EVENT_SECRET_FILE = None
-V2_EVENT_SECRET_SHA256 = None
-V2_EVENT_OLD_LEDGER_PATH = None
+# The distinct ERP event key and canary Project are source-bound. The event
+# route still proves the private ledger and old-ledger absence at runtime.
+V2_EVENT_PROJECT_ID = 'PROJ-0203'
+V2_EVENT_OWNER_ID = '03519eef-e01d-4c45-8e07-266b35d0ac91'
+V2_EVENT_SECRET_FILE = Path('/srv/abit-dev-linux/abit-ai/data/owner-route-v2/event-secret')
+V2_EVENT_SECRET_SHA256 = '17e5eca567e530905672e6455b550bf904bd58f4bd3e467309e0d92183d2e3d2'
+V2_EVENT_OLD_LEDGER_PATH = Path('/srv/abit-dev-linux/abit-ai/data/agentic-governance.sqlite')
 
 # This token permits only a local read of one exact saved original receipt.
-# It cannot admit a session or execute a call. SHA activation stays unset.
+# It cannot admit a session or execute a call. Its hash is source-pinned.
 V2_RECEIPT_READ_TOKEN_FILE = Path(
     '/srv/abit-dev-linux/abit-ai/config/erp-assignment/owner-route-receipt-read-token'
 )
-V2_RECEIPT_READ_TOKEN_SHA256 = None
+V2_RECEIPT_READ_TOKEN_SHA256 = 'c5f725727ee4ea48bc0abfbc5fdb9a43ec6326ce9092f55864b393e35aaa2def'
 V2_RECEIPT_READ_OWNER_UID = 0
 V2_RECEIPT_READ_GROUP_GID = 988
 

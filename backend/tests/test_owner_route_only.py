@@ -37,9 +37,11 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
         from open_webui.routers import agentic_owner_gateway as gateway
 
         with patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}):
-            with self.assertRaises(HTTPException) as absent:
-                gateway._receipt_read_auth('x' * 48)
-            self.assertEqual(absent.exception.status_code, 503)
+            with tempfile.TemporaryDirectory(prefix='receipt-read-missing-', dir=os.environ['TMPDIR']) as missing:
+                with patch.object(gateway, 'V2_RECEIPT_READ_TOKEN_FILE', Path(missing) / 'missing'):
+                    with self.assertRaises(HTTPException) as absent:
+                        gateway._receipt_read_auth('x' * 48)
+                    self.assertEqual(absent.exception.status_code, 503)
             with tempfile.TemporaryDirectory(prefix='receipt-read-', dir=os.environ['TMPDIR']) as tmp:
                 directory = Path(tmp)
                 directory.chmod(0o2750)

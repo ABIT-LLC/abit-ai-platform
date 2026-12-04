@@ -6,8 +6,8 @@ always held; it never stops the serving protocol-1 unit or an ERP container.
 """
 from __future__ import annotations
 
-APPROVED_OWNER_ID = None
-APPROVED_ROUTE_EPOCH = None
+APPROVED_OWNER_ID = '03519eef-e01d-4c45-8e07-266b35d0ac91'
+APPROVED_ROUTE_EPOCH = 2
 V2_UNIT = "abit-erp-agentic-channel-v2.service"
 
 

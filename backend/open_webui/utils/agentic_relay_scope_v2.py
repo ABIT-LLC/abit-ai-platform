@@ -43,9 +43,9 @@ PUBLIC_TRUST_FILE = Path('/srv/abit-dev-linux/abit-ai/config/erp-assignment/owne
 RECEIPT_READ_TOKEN_FILE = Path('/srv/abit-dev-linux/abit-ai/config/erp-assignment/owner-route-receipt-read-token')
 RECEIPT_URL = 'http://127.0.0.1:8891/api/v1/agentic/gateway/v2/original-receipt'
 # Activation must pin these public values and the dedicated read-only token hash.
-PUBLIC_TARGET_ID = None
-PUBLIC_KEY_SHA256 = None
-RECEIPT_READ_TOKEN_SHA256 = None
+PUBLIC_TARGET_ID = 'E28408DAF224F95B58BB722955E18119'
+PUBLIC_KEY_SHA256 = '6d65550158b7ed851fc3f52c2a91e27f24816d302ccc3a7a12311e0ab1628dda'
+RECEIPT_READ_TOKEN_SHA256 = 'c5f725727ee4ea48bc0abfbc5fdb9a43ec6326ce9092f55864b393e35aaa2def'
 MAX_RECEIPT_BYTES = 300_000
 
 

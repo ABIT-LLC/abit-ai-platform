@@ -260,8 +260,17 @@ async def require_relay_scope(row, packet, owner_id):
 def v2_manifest():
     value = manifest()
     value["execution_architecture"]["owner_route_protocol"] = 2
+    value["execution_architecture"]["release_signoff_mode"] = "owner_delegated_single_operator"
+    value["execution_architecture"]["independent_qa"] = None
     source_hashes = {label: hashlib.sha256(v2_source_bytes(label)).hexdigest()
                      for label in release.V2_SOURCE_PATHS}
+    value["release_authorization"]["signoff_policy"] = {
+        "mode": "owner_delegated_single_operator",
+        "operator_id": release.DELEGATED_V2_OPERATOR_ID,
+        "delegation_source_sha256": source_hashes["signoff_delegation"],
+        "independent_human_review_claimed": False,
+        "runtime_guard_waiver_allowed": False,
+    }
     image_roles = release.V2_ERP_IMAGE_ROLES
     images = {}
     for role in image_roles:
@@ -1645,6 +1654,11 @@ class ReleaseControllerTests(unittest.TestCase):
                 "kind": "release_approval", "status": "approved",
                 "manifest_sha256": digest, "commit": value["worktree"]["head"],
                 "release_id": value["release_id"],
+                "approved_by": value["release_authorization"]["signoff_policy"]["operator_id"],
+                "approved_at": "2026-12-04T12:00:00Z",
+                "signoff_mode": "owner_delegated_single_operator",
+                "delegation_source_sha256": value["release_authorization"]["signoff_policy"]["delegation_source_sha256"],
+                "independent_human_review_claimed": False,
                 "attestation_type": "v2_manual_rollback",
                 "activation_journal_sha256": activation_sha,
                 "owner_id": core["owner_id"], "target_id": core["target_id"],
@@ -2029,8 +2043,10 @@ class ReleaseControllerTests(unittest.TestCase):
 
     def test_release_trust_requires_exact_pinned_protected_role_keys(self):
         trust, _, pins = self.pinned_trust()
-        with self.assertRaisesRegex(release.ReleaseBlocked, "not pinned"):
-            release._trusted_key(trust, "release_approval")
+        with patch.object(release, "APPROVED_TRUST_DIR", None), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, {}, clear=True):
+            with self.assertRaisesRegex(release.ReleaseBlocked, "not pinned"):
+                release._trusted_key(trust, "release_approval")
         with (
             patch.object(release, "APPROVED_TRUST_DIR", trust),
             patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()),
@@ -2495,6 +2511,21 @@ class ReleaseControllerTests(unittest.TestCase):
             "erp_channel_client": channel_receipt(value),
             "qa": {"decision": "ACCEPTED", "artifact_sha256": "a" * 64},
         }
+        policy = value["release_authorization"].get("signoff_policy")
+        if policy is not None:
+            disclosure = {
+                "delegation_source_sha256": policy["delegation_source_sha256"],
+                "independent_human_review_claimed": False,
+            }
+            fields_by_kind["independent_review"] = {
+                "reviewer_id": policy["operator_id"],
+                "implementer_id": policy["operator_id"],
+                "review_mode": policy["mode"], **disclosure,
+            }
+            fields_by_kind["qa"].update({
+                "qa_operator_id": policy["operator_id"],
+                "signoff_mode": policy["mode"], **disclosure,
+            })
 
         def sign(kind, fields):
             receipt = {"schema": "abit.dot-only.release-receipt.v1", "kind": kind,
@@ -2513,10 +2544,68 @@ class ReleaseControllerTests(unittest.TestCase):
                 approval_fields = {"approved_by": "release-owner",
                                    "approved_at": "2026-11-30T09:00:00Z",
                                    "evidence_envelope_sha256": dict(envelope_hashes)}
+                if policy is not None:
+                    approval_fields.update({
+                        "approved_by": policy["operator_id"],
+                        "signoff_mode": policy["mode"],
+                        "delegation_source_sha256": policy["delegation_source_sha256"],
+                        "independent_human_review_claimed": False,
+                    })
                 sign(kind, approval_fields)
             else:
                 envelope_hashes[kind] = sign(kind, fields_by_kind[kind])
         return sign, fields_by_kind, envelope_hashes, approval_fields
+
+    def test_v2_delegated_signoff_is_disclosed_and_still_signed(self):
+        value = v2_manifest()
+        digest = "b" * 64
+        receipts = self.root / "delegated-receipts"
+        receipts.mkdir()
+        trust, private, pins = self.pinned_trust()
+        sign, fields, hashes, approval = self.signed_pre_release_receipts(
+            value, digest, receipts, private)
+        with patch.object(release, "APPROVED_TRUST_DIR", trust), \
+             patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, pins, clear=True):
+            def blockers():
+                return release._verify_required_receipts(
+                    value, digest, receipts, trust, value["worktree"]["head"])[1]
+
+            self.assertEqual(blockers(), [])
+            review = fields["independent_review"]
+            sign("independent_review", {**review, "reviewer_id": "other-reviewer"})
+            self.assertTrue(any("delegated single signer" in item
+                                for item in blockers()))
+            self.assertEqual(sign("independent_review", review), hashes["independent_review"])
+            self.assertEqual(blockers(), [])
+            sign("independent_review", {**review, "independent_human_review_claimed": True})
+            self.assertTrue(any("delegated single signer" in item
+                                for item in blockers()))
+            sign("independent_review", review)
+            qa = fields["qa"]
+            sign("qa", {key: item for key, item in qa.items()
+                        if key != "delegation_source_sha256"})
+            self.assertTrue(any("v2 QA" in item for item in blockers()))
+            self.assertEqual(sign("qa", qa), hashes["qa"])
+            self.assertEqual(blockers(), [])
+            sign("release_approval", {**approval, "approved_by": "other-approver"})
+            self.assertTrue(any("v2 approval" in item for item in blockers()))
+            sign("release_approval", approval)
+            self.assertEqual(blockers(), [])
+
+    def test_v2_delegation_cannot_waive_runtime_guards(self):
+        value = v2_manifest()
+        value["release_authorization"]["signoff_policy"]["runtime_guard_waiver_allowed"] = True
+        with self.assertRaisesRegex(release.ReleaseBlocked, "single-operator delegation"):
+            release.verify_v2_release_plan(value)
+        value = v2_manifest()
+        value["release_authorization"]["signoff_policy"]["delegation_source_sha256"] = "f" * 64
+        with self.assertRaisesRegex(release.ReleaseBlocked, "single-operator delegation"):
+            release.verify_v2_release_plan(value)
+        value = v2_manifest()
+        value["execution_architecture"]["independent_qa"] = "ABIT.AI Independent QA"
+        with self.assertRaisesRegex(release.ReleaseBlocked, "cannot claim independent"):
+            release.verify_v2_release_plan(value)
 
     def test_preflight_requires_approval_to_bind_all_exact_signed_envelopes(self):
         value, source, _, _, path, digest = self.files()
@@ -2782,7 +2871,9 @@ class ReleaseControllerTests(unittest.TestCase):
         _, source, _, _, path, digest = self.files()
         receipts = self.root / "receipts"
         receipts.mkdir()
-        with patch.object(release, "verify_source_identity", return_value="a" * 40):
+        with patch.object(release, "verify_source_identity", return_value="a" * 40), \
+             patch.object(release, "APPROVED_TRUST_DIR", None), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, {}, clear=True):
             result = release.preflight(path, digest, receipts, self.root, source,
                                        check_services=False)
         self.assertFalse(result["ready"])
@@ -2988,7 +3079,9 @@ class ReleaseControllerTests(unittest.TestCase):
 
     def test_post_release_acceptance_requires_one_erp_result_and_no_duplicate(self):
         fixture = self.acceptance_fixture()
-        with patch.object(release, "APPROVED_CORE_ACTIVATION", fixture["actions"]):
+        with patch.object(release, "APPROVED_CORE_ACTIVATION", fixture["actions"]), \
+             patch.object(release, "APPROVED_TRUST_DIR", None), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, {}, clear=True):
             with self.assertRaisesRegex(release.ReleaseBlocked, "not pinned"):
                 self.accept_fixture(fixture)
         self.approve_acceptance_fixture(fixture)

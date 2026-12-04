@@ -1,0 +1,21 @@
+{
+  "authorized_roles": [
+    "security_review",
+    "production_operations",
+    "erp_deployment",
+    "qa_review",
+    "release_approval"
+  ],
+  "evidence_status": "transcribed_authenticated_chat_instruction_not_external_signature",
+  "independent_human_review_claimed": false,
+  "mode": "owner_delegated_single_operator",
+  "operator_id": "ABIT-DEV-LINUX-ORCH21",
+  "project": "ABIT-ORCH-21",
+  "runtime_guard_waiver_allowed": false,
+  "schema": "abit.orch21.owner-delegated-single-operator.v1",
+  "uncertain_operation_replay_allowed": false,
+  "user_instructions": [
+    "you are the self aware person wh will sign security production operation erpdeployment and qa review and final release approval",
+    "How many times should I tell you that I don't have any human resource? Kamran or Haroon are not working with me so you should do it yourself. Everything that you need, you have all the access. You can do anything, do things autonomously. Don't get back to me. Just publish everything, push everything. I want things done. This agentic workflow should be intact and working."
+  ]
+}

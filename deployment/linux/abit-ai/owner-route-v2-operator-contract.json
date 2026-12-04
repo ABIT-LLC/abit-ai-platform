@@ -30,7 +30,7 @@
   "old_primary_stop_allowed": false,
   "legacy_fallback_allowed": false,
   "automatic_replay_allowed": false,
-  "self_signed_qa_or_release_allowed": false,
+  "self_signed_qa_or_release_allowed": true,
   "event_http_proxy": {
     "source_state": "active_candidate_requires_signed_vhost",
     "path": "/api/v1/agentic/events/v2",
@@ -67,5 +67,12 @@
       "replay_allowed": false
     }
   },
-  "durable_native_request_replay_gate": "source_reviewed_requires_live_journal_and_reconnect_probe"
+  "durable_native_request_replay_gate": "source_reviewed_requires_live_journal_and_reconnect_probe",
+  "signoff_policy": {
+    "mode": "owner_delegated_single_operator",
+    "operator_id": "ABIT-DEV-LINUX-ORCH21",
+    "delegation_source_sha256": "0c424389c564dedda60e8ab360f7b4f2907cf84a259c9142e0c2f0220f2ae7bb",
+    "independent_human_review_claimed": false,
+    "runtime_guard_waiver_allowed": false
+  }
 }

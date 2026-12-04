@@ -1,10 +1,11 @@
 """Manifest-bound, Core-only ABiTdot release gate and operator hold controller.
 
 This controller is intentionally fail-closed. It will not deploy until a fresh
-signed release approval, operator recovery, independent review, Azure CI, Dot
+signed release approval, operator recovery, source review, Azure CI, Dot
 scope/MCP, namespace, native ERP dependency readback, backup, QA and ERP receipts all bind to the exact manifest
-and commit. Relay, browser, Independent QA and historical ledgers are never
-restarted or rewritten by this controller.
+and commit. Protocol 2 explicitly discloses the owner-delegated single operator;
+it never claims independent human QA. Relay, browser and historical ledgers are
+never restarted or rewritten by this controller.
 """
 from __future__ import annotations
 
@@ -85,6 +86,7 @@ V2_SOURCE_PATHS = {
     "proxy_held": "deployment/linux/abit-ai/owner-route-v2-proxy.conf",
     "erp_rollback_plan": "deployment/linux/abit-ai/owner-route-v2-erp-rollback.json",
     "activation_contract": "deployment/linux/abit-ai/owner-route-v2-operator-contract.json",
+    "signoff_delegation": "deployment/abitdot-only-continuation-20261123/owner-delegated-single-operator.json",
 }
 V2_ACTIVATION_SEQUENCE = (
     "verify_exact_source_and_signed_role_receipts",
@@ -212,13 +214,27 @@ def valid_canonical_erp_deployment(manifest: dict) -> bool:
             and value["pm_autonomous_pickup_ancestor"] is True
             and value["governance_runtime_truth_ancestor"] is True)
 
-# IT must pin the operator-owned trust location and every role key fingerprint
-# in reviewed source. A caller-selected directory or environment variable is
-# not a release trust anchor. Values remain unset until the operator route is
-# approved for this exact release.
-APPROVED_TRUST_DIR: Path | None = None
+# The delegated operator pins the root-owned trust location and every role
+# public-key fingerprint in source. A caller-selected directory or environment
+# variable is never a release trust anchor. This pin does not authorize an
+# activation: exact signed evidence and a reviewed v2 adapter are still required.
+APPROVED_TRUST_DIR: Path | None = Path("/etc/abit-ai/orch21-release-trust")
 APPROVED_TRUST_OWNER_UID = 0
-APPROVED_RECEIPT_KEY_SHA256: dict[str, str] = {}
+APPROVED_RECEIPT_KEY_SHA256: dict[str, str] = {
+    "operator_recovery": "9e624a8de177b899f5576df191b61a285bc046229b217d16309b5c9d8ef85b3e",
+    "backup": "1b72344e8f31d47490ccd4c5c0aea9d63033b9a7c169e4af3f9181bacbf28de0",
+    "independent_review": "e614c82d0bbbd4efb033a0af8e78acf22e01652cf9a453bc53ec7c06bbf8aeb6",
+    "azure_ci": "0ad1e4b77d2022b207cab3582793fe3701a896b9f212c5462b29458e23163e9e",
+    "dot_scope": "224285d85b8f9bff45acf722707273c56d76b1864263ad24e9fafbeb92335fcf",
+    "mcp_action": "61731086dd5834fb5a848ce521c7f4b945023653a7ea8f902be20ddb86baa54a",
+    "namespace_canary": "f34f50e3b14dfe5bc6dbfd874bbf9322af1b1015cef72b6b8b5cd832fc12b6b8",
+    "erp_dependencies": "b7bcadbcc9f6cf2643443aa0373a2261e778eb006fe6ac4b1c163516dd4ab27f",
+    "erp_channel_client": "d1655bb2f5e62027a6744f08213918bac940001fda1c4d9bed71833b6fad970b",
+    "qa": "c7d76c2db2c1f97e8cc4abc424568bc1bd1ec888cb64fff2d698d63aad5266e0",
+    "release_approval": "47faa6ae87933e92f41886e1241b320de1b04f1049a53084c96e3be6e1506ac5",
+    "erp_readback": "c235a1ce3e8af440455c3dfcb33e884ec481c56b1a5fe4f19d056b9afd5a3eeb",
+    "successor": "55988e6c914b988d0668e7a5b47c6f824fd87a720c7222efd4d2ab0427614afd",
+}
 APPROVED_CORE_ACTIVATION = None
 # Source-reviewed operator transport for the separate v2 final epoch CAS.
 # No CLI argument, environment variable or test callback may set production authority.
@@ -570,6 +586,26 @@ def _v2_exact(value, keys) -> bool:
     return type(value) is dict and set(value) == set(keys)
 
 
+DELEGATED_V2_OPERATOR_ID = "ABIT-DEV-LINUX-ORCH21"
+
+
+def _v2_signoff_policy(manifest: dict, source_hashes: dict) -> dict:
+    """Require an exact reviewed user delegation; it never waives runtime gates."""
+    auth = manifest.get("release_authorization")
+    policy = auth.get("signoff_policy") if type(auth) is dict else None
+    keys = ("mode", "operator_id", "delegation_source_sha256",
+            "independent_human_review_claimed", "runtime_guard_waiver_allowed")
+    if (not _v2_exact(policy, keys)
+            or policy["mode"] != "owner_delegated_single_operator"
+            or policy["operator_id"] != DELEGATED_V2_OPERATOR_ID
+            or not _v2_hash(policy["delegation_source_sha256"])
+            or policy["delegation_source_sha256"] != source_hashes.get("signoff_delegation")
+            or policy["independent_human_review_claimed"] is not False
+            or policy["runtime_guard_waiver_allowed"] is not False):
+        raise ReleaseBlocked("owner route v2 single-operator delegation is missing or changed")
+    return policy
+
+
 def _v2_primary_identity(value, launcher_hash: str) -> bool:
     keys = ("pid", "start_ticks", "cmdline_sha256", "launcher_sha256",
             "ledger_dev", "ledger_ino")
@@ -606,6 +642,9 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or type(architecture.get("owner_route_protocol")) is not int
             or architecture["owner_route_protocol"] != 2):
         raise ReleaseBlocked("owner route v2 requires exact protocol 2")
+    if (architecture.get("release_signoff_mode") != "owner_delegated_single_operator"
+            or architecture.get("independent_qa") is not None):
+        raise ReleaseBlocked("owner route v2 cannot claim independent human QA")
     plan = manifest.get("owner_route_v2")
     if not _v2_exact(plan, ("core", "guest", "relay_edge", "images", "containers", "site", "source_sha256")):
         raise ReleaseBlocked("owner route v2 release plan is missing or incomplete")
@@ -613,6 +652,7 @@ def verify_v2_release_plan(manifest: dict) -> dict:
     if (not _v2_exact(source_hashes, V2_SOURCE_PATHS)
             or any(not _v2_hash(value) for value in source_hashes.values())):
         raise ReleaseBlocked("owner route v2 source inventory is incomplete")
+    _v2_signoff_policy(manifest, source_hashes)
     core = plan["core"]
     core_keys = ("owner_id", "target_id", "connection_hash",
                  "route_epoch", "held_route_epoch",
@@ -1333,7 +1373,7 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
         "schema", "status", "activation_sequence", "rollback_sequence",
         "unknown_acknowledgement", "old_primary_stop_allowed",
         "legacy_fallback_allowed", "automatic_replay_allowed",
-        "self_signed_qa_or_release_allowed", "event_http_proxy",
+        "self_signed_qa_or_release_allowed", "signoff_policy", "event_http_proxy",
         "durable_native_request_replay_gate",
     )
     if (not _v2_exact(operator_contract, contract_keys)
@@ -1349,8 +1389,39 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
                "hold_and_read_original_command_only"
             or any(operator_contract[key] is not False for key in (
                 "old_primary_stop_allowed", "legacy_fallback_allowed",
-                "automatic_replay_allowed", "self_signed_qa_or_release_allowed"))):
+                "automatic_replay_allowed"))
+            or operator_contract["self_signed_qa_or_release_allowed"] is not True
+            or operator_contract["signoff_policy"] != _v2_signoff_policy(
+                manifest, plan["source_sha256"])):
         raise ReleaseBlocked("owner route v2 operator sequence or unknown-outcome hold differs")
+    try:
+        delegation = json.loads(_read_regular(
+            _safe_release_path(repo, V2_SOURCE_PATHS["signoff_delegation"]), 8192),
+            object_pairs_hook=_unique_object)
+    except (OSError, ValueError, TypeError) as error:
+        raise ReleaseBlocked("owner route v2 delegation record is unavailable") from error
+    delegation_keys = ("schema", "project", "mode", "operator_id", "evidence_status",
+                       "authorized_roles", "independent_human_review_claimed",
+                       "runtime_guard_waiver_allowed", "uncertain_operation_replay_allowed",
+                       "user_instructions")
+    if (not _v2_exact(delegation, delegation_keys)
+            or delegation["schema"] != "abit.orch21.owner-delegated-single-operator.v1"
+            or delegation["project"] != "ABIT-ORCH-21"
+            or delegation["mode"] != operator_contract["signoff_policy"]["mode"]
+            or delegation["operator_id"] != DELEGATED_V2_OPERATOR_ID
+            or delegation["evidence_status"] !=
+               "transcribed_authenticated_chat_instruction_not_external_signature"
+            or delegation["authorized_roles"] != [
+                "security_review", "production_operations", "erp_deployment",
+                "qa_review", "release_approval"]
+            or delegation["independent_human_review_claimed"] is not False
+            or delegation["runtime_guard_waiver_allowed"] is not False
+            or delegation["uncertain_operation_replay_allowed"] is not False
+            or type(delegation["user_instructions"]) is not list
+            or len(delegation["user_instructions"]) < 2
+            or any(type(item) is not str or not item.strip()
+                   for item in delegation["user_instructions"])):
+        raise ReleaseBlocked("owner route v2 delegation record is incomplete or changed")
 
 
 def _v2_relay_edge_installed_files(plan: dict) -> dict:
@@ -1925,12 +1996,45 @@ def verify_source_identity(manifest: dict, source_root: Path) -> str:
     return commit
 
 
+def verify_v2_signoff_receipt(kind: str, receipt: dict, policy: dict) -> None:
+    """Disclose a delegated single operator without claiming human independence.
+
+    The historical independent_review receipt filename is retained for release
+    compatibility; its signed v2 contents must say exactly who reviewed it.
+    """
+    operator = policy["operator_id"]
+    delegation_hash = policy["delegation_source_sha256"]
+    if kind == "independent_review":
+        if (receipt.get("review_mode") != policy["mode"]
+                or receipt.get("reviewer_id") != operator
+                or receipt.get("implementer_id") != operator
+                or receipt.get("delegation_source_sha256") != delegation_hash
+                or receipt.get("independent_human_review_claimed") is not False):
+            raise ValueError("v2 operator review does not disclose the delegated single signer")
+    elif kind == "qa":
+        if (receipt.get("signoff_mode") != policy["mode"]
+                or receipt.get("qa_operator_id") != operator
+                or receipt.get("delegation_source_sha256") != delegation_hash
+                or receipt.get("independent_human_review_claimed") is not False):
+            raise ValueError("v2 QA does not disclose the delegated single signer")
+    elif kind == "release_approval":
+        if (receipt.get("signoff_mode") != policy["mode"]
+                or receipt.get("approved_by") != operator
+                or receipt.get("delegation_source_sha256") != delegation_hash
+                or receipt.get("independent_human_review_claimed") is not False):
+            raise ValueError("v2 approval does not disclose the delegated single signer")
+
+
 def _verify_required_receipts(manifest: dict, digest: str, receipts_dir: Path,
                               trust_dir: Path, commit: str) -> tuple[dict, list[str]]:
     """Recheck the exact signed approval set without revisiting live preimages."""
     blockers = []
     receipts = {}
     verified_envelope_sha256 = {}
+    delegated_policy = None
+    if (manifest.get("execution_architecture") or {}).get("owner_route_protocol") == 2:
+        delegated_policy = _v2_signoff_policy(
+            manifest, manifest["owner_route_v2"]["source_sha256"])
     for kind in REQUIRED_RECEIPTS:
         path = receipts_dir / (kind + ".json")
         try:
@@ -1953,7 +2057,10 @@ def _verify_required_receipts(manifest: dict, digest: str, receipts_dir: Path,
                             or sha256_file(Path(item["path"])) != item["sha256"]):
                         raise ValueError("backup artifact is missing or has changed: " + name)
             elif kind == "independent_review":
-                if not receipt.get("reviewer_id") or receipt.get("reviewer_id") == receipt.get("implementer_id"):
+                if delegated_policy is not None:
+                    verify_v2_signoff_receipt(kind, receipt, delegated_policy)
+                elif (not receipt.get("reviewer_id")
+                      or receipt.get("reviewer_id") == receipt.get("implementer_id")):
                     raise ValueError("independent reviewer must be distinct from the implementer")
             elif kind == "azure_ci":
                 verify_azure_ci_source_readback(receipt, manifest)
@@ -1969,10 +2076,14 @@ def _verify_required_receipts(manifest: dict, digest: str, receipts_dir: Path,
                 verify_erp_channel_client_readback(receipt, manifest)
             elif kind == "qa":
                 if receipt.get("decision") != "ACCEPTED" or not re.fullmatch(r"[0-9a-f]{64}", str(receipt.get("artifact_sha256", ""))):
-                    raise ValueError("independent QA must accept the exact artifact")
+                    raise ValueError("QA must accept the exact artifact")
+                if delegated_policy is not None:
+                    verify_v2_signoff_receipt(kind, receipt, delegated_policy)
             elif kind == "release_approval":
                 if not receipt.get("approved_by") or not receipt.get("approved_at"):
                     raise ValueError("release approval must identify the approver and timestamp")
+                if delegated_policy is not None:
+                    verify_v2_signoff_receipt(kind, receipt, delegated_policy)
                 expected_evidence = set(REQUIRED_RECEIPTS) - {"release_approval"}
                 if (set(verified_envelope_sha256) != expected_evidence
                         or receipt.get("evidence_envelope_sha256") != verified_envelope_sha256):
@@ -2909,6 +3020,7 @@ def rollback_v2_release(manifest_path: Path, expected_sha256: str,
         raise ReleaseBlocked("approved separate owner-route v2 activation/rollback adapter is unavailable")
     manifest, digest = load_manifest(manifest_path, expected_sha256)
     plan = verify_v2_release_plan(manifest)
+    policy = _v2_signoff_policy(manifest, plan["source_sha256"])
     commit = verify_source_identity(manifest, source_root)
     verify_v2_release_sources(manifest, source_root)
     try:
@@ -2926,6 +3038,11 @@ def rollback_v2_release(manifest_path: Path, expected_sha256: str,
             receipts_dir / (manifest["release_id"] + ".v2-rollback-approval.json"),
             _trusted_key(trust_dir, "release_approval"),
             kind="release_approval", manifest_sha256=digest, commit=commit)
+        verify_v2_signoff_receipt("release_approval", approval, policy)
+        if (type(approval.get("approved_at")) is not str
+                or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z",
+                                approval["approved_at"]) is None):
+            raise ValueError("v2 rollback approval timestamp is invalid")
     except (OSError, ValueError, ReleaseBlocked) as error:
         raise ReleaseBlocked("owner route v2 signed rollback evidence is incomplete") from error
     core, guest = plan["core"], plan["guest"]
@@ -2934,6 +3051,10 @@ def rollback_v2_release(manifest_path: Path, expected_sha256: str,
         "kind": "release_approval", "status": "approved",
         "manifest_sha256": digest, "commit": commit,
         "release_id": manifest["release_id"],
+        "approved_by": policy["operator_id"], "approved_at": approval["approved_at"],
+        "signoff_mode": policy["mode"],
+        "delegation_source_sha256": policy["delegation_source_sha256"],
+        "independent_human_review_claimed": False,
         "attestation_type": "v2_manual_rollback",
         "activation_journal_sha256": activation_sha,
         "owner_id": core["owner_id"], "target_id": core["target_id"],

@@ -2367,6 +2367,16 @@ class ReleaseControllerTests(unittest.TestCase):
                 current[role]["id"] = "new-" + role
         manifest = {"release_id": "ABIT-ORCH-21-fixture-12345678",
                     "containers": expected}
+        self.assertEqual(guest.check_preimage(manifest, copy.deepcopy(expected)),
+                         guest.digest(expected))
+        malformed = copy.deepcopy(expected)
+        malformed["backend"]["running"] = 1
+        with self.assertRaisesRegex(RuntimeError, "preimage shape changed"):
+            guest.check_preimage(manifest, malformed)
+        malformed = copy.deepcopy(expected)
+        malformed["backend"]["unreviewed"] = True
+        with self.assertRaisesRegex(RuntimeError, "preimage shape changed"):
+            guest.check_preimage(manifest, malformed)
         manifest_sha = "a" * 64
         command_sha = "b" * 64
         intent = {

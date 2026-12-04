@@ -226,6 +226,8 @@ def check_preimage(manifest, actual):
         for field in ("id", "image", "running", "config_sha256", "host_sha256", "mounts", "network"):
             require(actual[role][field] == expected[role][field], "Eight-container preimage changed: " + role + ":" + field)
         require(actual[role]["running"], "Preimage container is not running: " + role)
+    require(canonical(expected) == canonical(actual),
+            "Eight-container preimage shape changed")
     return digest(actual)
 
 

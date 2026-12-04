@@ -1589,6 +1589,7 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
     if (not _v2_exact(core, (*plan["core"], "source_sha256",
                              "lease_preservation_verified", "old_primary_running",
                              "route_held_verified", "held_route_row",
+                             "held_prepare_ack_sha256",
                              "private_webui_db_private_verified",
                              "private_webui_db_owner_user_verified",
                              "private_webui_db_distinct_inode_verified",
@@ -1640,6 +1641,7 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                plan["source_sha256"]["core_operator"]
             or not _v2_route_row(core["held_route_row"], plan["core"], "held",
                                   plan["core"]["held_route_epoch"])
+            or not _v2_hash(core["held_prepare_ack_sha256"])
             or core["erp_v2_control_token_readback_sha256"] != plan["guest"]["control_token_sha256"]
             or core["erp_v2_control_parent_path"] != V2_PRIVATE_CORE_DATA_DIR
             or type(core["erp_v2_control_parent_uid"]) is not int
@@ -2220,6 +2222,10 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
     if (manifest.get("execution_architecture") or {}).get("owner_route_protocol") == 2:
         try:
             verify_v2_release_readbacks(receipts, manifest)
+            if "operator_recovery" in receipts:
+                _v2_verify_prepare_ack(receipts_dir, public_key_path,
+                                       manifest, digest, commit,
+                                       receipts["operator_recovery"])
         except Exception as error:
             blockers.append(str(error))
     if "erp_dependencies" in receipts:
@@ -2941,6 +2947,33 @@ def _v2_verify_command_ack(receipts_dir: Path, trust_dir: Path, manifest: dict,
     return ack_sha
 
 
+def _v2_verify_prepare_ack(receipts_dir: Path, trust_dir: Path,
+                           manifest: dict, digest: str, commit: str,
+                           operator: dict) -> str:
+    """Bind the first held-route CAS to its signed source readback."""
+    core = verify_v2_release_plan(manifest)["core"]
+    operator_id, maintenance_epoch = operator_binding(operator)
+    command = _v2_prepare_command(
+        manifest, digest, commit, operator_id, maintenance_epoch)
+    held_row = {
+        "owner": core["owner_id"], "connection_hash": core["connection_hash"],
+        "target_id": core["target_id"],
+        "key_sha256": core["trust"]["signing_public_sha256"],
+        "epoch": core["held_route_epoch"], "state": "held",
+    }
+    try:
+        ack_sha = _v2_verify_command_ack(
+            receipts_dir, trust_dir, manifest, digest, commit, command,
+            held_row, phase="prepare")
+    except Exception as error:
+        raise ReleaseBlocked("owner route v2 held prepare acknowledgement is unavailable") from error
+    signed_core = operator.get("owner_route_v2_readback")
+    if (type(signed_core) is not dict
+            or signed_core.get("held_prepare_ack_sha256") != ack_sha):
+        raise ReleaseBlocked("owner route v2 held prepare acknowledgement differs")
+    return ack_sha
+
+
 def apply_v2_release(manifest_path: Path, expected_sha256: str, receipts_dir: Path,
                      trust_dir: Path, source_root: Path, *, actions,
                      check_services: bool = True) -> dict:
@@ -2969,6 +3002,8 @@ def apply_v2_release(manifest_path: Path, expected_sha256: str, receipts_dir: Pa
         raise ReleaseBlocked("owner route v2 signed evidence changed: " + "; ".join(blockers))
     verify_v2_release_readbacks(required, manifest)
     operator = required["operator_recovery"]
+    _v2_verify_prepare_ack(
+        receipts_dir, trust_dir, manifest, digest, commit, operator)
     if operator.get("release_id") != manifest["release_id"]:
         raise ReleaseBlocked("owner route v2 operator release ID changed")
     operator_id, maintenance_epoch = operator_binding(operator)
@@ -3106,6 +3141,8 @@ def verify_v2_acceptance(manifest_path: Path, expected_sha256: str,
                              + "; ".join(blockers))
     verify_v2_release_readbacks(required, manifest)
     operator = required["operator_recovery"]
+    _v2_verify_prepare_ack(
+        receipts_dir, trust_dir, manifest, digest, commit, operator)
     owner, epoch = operator_binding(operator)
     activation_path = receipts_dir / (
         manifest["release_id"] + ".v2-activation.journal.jsonl")

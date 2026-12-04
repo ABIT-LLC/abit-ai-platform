@@ -541,6 +541,8 @@ class ReleaseControllerTests(unittest.TestCase):
                     core["private_webui_db_backup_sha256"],
                 "operator_helper_installed_sha256":
                     plan["source_sha256"]["core_operator"],
+                "held_prepare_ack_sha256": hashlib.sha256(
+                    b"held prepare fixture acknowledgement").hexdigest(),
                 "held_route_row": {
                     "owner": core["owner_id"],
                     "connection_hash": core["connection_hash"],
@@ -1653,6 +1655,32 @@ class ReleaseControllerTests(unittest.TestCase):
         trust, private, _ = self.pinned_trust()
         core = value["owner_route_v2"]["core"]
         guest = value["owner_route_v2"]["guest"]
+        prepare = release._v2_prepare_command(
+            value, digest, value["worktree"]["head"], "operator-fixture", 7)
+        prepare_ack = {
+            "schema": "abit.dot-only.release-receipt.v1",
+            "kind": "operator_recovery", "status": "accepted",
+            "manifest_sha256": digest, "commit": value["worktree"]["head"],
+            "release_id": value["release_id"],
+            "attestation_type": "v2_owner_route_prepare_ack",
+            "command_sha256": hashlib.sha256(
+                release.canonical_json(prepare)).hexdigest(),
+            "command_id": prepare["route"]["command_id"],
+            "resulting_route": receipts["operator_recovery"][
+                "owner_route_v2_readback"]["held_route_row"],
+            "original_request_replayed": False,
+        }
+        prepare_envelope = {
+            "receipt": prepare_ack,
+            "signature": base64.b64encode(
+                private["operator_recovery"].sign(
+                    release.canonical_json(prepare_ack))).decode(),
+        }
+        prepare_bytes = release.canonical_json(prepare_envelope) + b"\n"
+        (receipts_dir / (value["release_id"] + ".v2-prepare.json")).write_bytes(
+            prepare_bytes)
+        receipts["operator_recovery"]["owner_route_v2_readback"][
+            "held_prepare_ack_sha256"] = hashlib.sha256(prepare_bytes).hexdigest()
         expected_journal = release._v2_guest_journal_baseline(
             guest, receipts["erp_channel_client"]["owner_route_v2_readback"])
 
@@ -1862,6 +1890,15 @@ class ReleaseControllerTests(unittest.TestCase):
                 path, digest, receipts_dir, trust, source, actions=actions)
             self.assertEqual((accepted["accepted"], accepted["result_count"],
                               accepted["duplicate_count"]), (True, 1, 0))
+            prepare_path = receipts_dir / (
+                value["release_id"] + ".v2-prepare.json")
+            prepare_bytes = prepare_path.read_bytes()
+            prepare_path.write_bytes(prepare_bytes + b" ")
+            with self.assertRaisesRegex(
+                    release.ReleaseBlocked, "held prepare acknowledgement"):
+                release.verify_v2_acceptance(
+                    path, digest, receipts_dir, trust, source, actions=actions)
+            prepare_path.write_bytes(prepare_bytes)
             canary_path = receipts_dir / "erp_readback.json"
             signed_canary = json.loads(canary_path.read_text())
             canary_path.write_text(json.dumps({**signed_canary, "signature": "A" * 88}))
@@ -1895,7 +1932,9 @@ class ReleaseControllerTests(unittest.TestCase):
              patch.object(release, "verify_source_identity",
                           return_value=value["worktree"]["head"]), \
              patch.object(release, "_verify_required_receipts",
-                          return_value=(receipts, [])):
+                          return_value=(receipts, [])), \
+             patch.object(release, "_trusted_key",
+                          return_value=trust / "operator_recovery.pem"):
             with self.assertRaisesRegex(
                     release.ReleaseBlocked, "no command or native request was replayed"):
                 release.apply_v2_release(

@@ -140,23 +140,24 @@ def api_client():
     return api
 
 
+def container_identity(item):
+    return {
+        "id": item["Id"],
+        "image": item["Image"],
+        "running": item["State"]["Running"] is True,
+        "config_sha256": digest(item["Config"]),
+        "host_sha256": digest(item["HostConfig"]),
+        "mounts": sorted(
+            [m["Type"], m.get("Name") or m.get("Source"), m["Destination"], m["RW"]]
+            for m in item["Mounts"]
+        ),
+        "network": NETWORK if NETWORK in item["NetworkSettings"]["Networks"] else None,
+    }
+
+
 def inventory(api):
-    result = {}
-    for role, name in NAMES.items():
-        item = api.inspect_container(name)
-        result[role] = {
-            "id": item["Id"],
-            "image": item["Image"],
-            "running": item["State"]["Running"] is True,
-            "config_sha256": digest(item["Config"]),
-            "host_sha256": digest(item["HostConfig"]),
-            "mounts": sorted(
-                [m["Type"], m.get("Name") or m.get("Source"), m["Destination"], m["RW"]]
-                for m in item["Mounts"]
-            ),
-            "network": NETWORK if NETWORK in item["NetworkSettings"]["Networks"] else None,
-        }
-    return result
+    return {role: container_identity(api.inspect_container(name))
+            for role, name in NAMES.items()}
 
 
 def mount_identity(item):
@@ -387,10 +388,46 @@ def install(api, manifest, manifest_sha, command_sha):
 
 
 def readback(api, manifest, manifest_sha, command_sha):
+    """Prove current names are the original one-shot replacements."""
+    release_id = manifest["release_id"]
+    intent_path = Path("/root/orch21-erp-" + release_id + "-install.intent.json")
+    intent, _ = load_install_intent(intent_path)
+    original = manifest["containers"]
+    old_ids = intent.get("old_ids")
+    new_ids = intent.get("new_ids")
+    require(intent.get("schema") == SCHEMA and intent.get("mode") == "install"
+            and intent.get("release_id") == release_id
+            and intent.get("manifest_sha256") == manifest_sha
+            and intent.get("command_sha256") == command_sha
+            and intent.get("preimage_sha256") == digest(original)
+            and intent.get("phase") == "confirmed"
+            and type(old_ids) is dict and set(old_ids) == set(APP_ROLES)
+            and type(new_ids) is dict and set(new_ids) == set(APP_ROLES)
+            and all(type(old_ids[role]) is str
+                    and old_ids[role] == original[role]["id"]
+                    and type(new_ids[role]) is str
+                    and new_ids[role] != old_ids[role]
+                    for role in APP_ROLES)
+            and len(set(new_ids.values())) == len(APP_ROLES),
+            "Original install intent differs")
+    originals = {role: api.inspect_container(old_ids[role])
+                 for role in APP_ROLES}
+    for role, item in originals.items():
+        before = container_identity(item)
+        require(before["running"] is False
+                and {**before, "running": True} == original[role],
+                "Preserved original container differs: " + role)
     current = inventory(api)
+    require(all(current[role]["id"] == new_ids[role] for role in APP_ROLES)
+            and all(current[role] == original[role]
+                    for role in set(NAMES) - set(APP_ROLES))
+            and intent.get("result_sha256") == digest(current),
+            "Installed eight-container result differs")
     images = check_images(api, manifest)
+    mtls = check_mtls_files(manifest)
+    verify_replacements(api, originals, images, current, mtls, release_id)
     return receipt("readback", manifest, manifest_sha, command_sha,
-                   digest(manifest["containers"]), current, images)
+                   digest(original), current, images)
 
 
 def optional_container(api, name):

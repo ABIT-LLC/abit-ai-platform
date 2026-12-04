@@ -2345,6 +2345,63 @@ class ReleaseControllerTests(unittest.TestCase):
                                             "trust file"):
                     transport.FixedV2OperatorCommandRoute._ssh_argv("true")
 
+    def test_v2_guest_post_install_readback_binds_original_intent_and_containers(self):
+        path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_eight_operator"]
+        spec = importlib.util.spec_from_file_location("v2_guest_install_read_fixture", path)
+        guest = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guest)
+        originals = {}
+        expected = {}
+        current = {}
+        for role in guest.NAMES:
+            old = {
+                "Id": "old-" + role, "Image": "image-" + role,
+                "State": {"Running": False}, "Config": {}, "HostConfig": {},
+                "Mounts": [],
+                "NetworkSettings": {"Networks": {guest.NETWORK: {}}},
+            }
+            originals[old["Id"]] = old
+            expected[role] = {**guest.container_identity(old), "running": True}
+            current[role] = expected[role].copy()
+            if role in guest.APP_ROLES:
+                current[role]["id"] = "new-" + role
+        manifest = {"release_id": "ABIT-ORCH-21-fixture-12345678",
+                    "containers": expected}
+        manifest_sha = "a" * 64
+        command_sha = "b" * 64
+        intent = {
+            "schema": guest.SCHEMA, "mode": "install",
+            "release_id": manifest["release_id"],
+            "manifest_sha256": manifest_sha,
+            "command_sha256": command_sha,
+            "preimage_sha256": guest.digest(expected),
+            "phase": "confirmed",
+            "old_ids": {role: expected[role]["id"] for role in guest.APP_ROLES},
+            "new_ids": {role: current[role]["id"] for role in guest.APP_ROLES},
+            "result_sha256": guest.digest(current),
+        }
+        api = types.SimpleNamespace(inspect_container=lambda key: originals[key])
+        with patch.object(guest, "load_install_intent",
+                          return_value=(intent, "c" * 64)), \
+             patch.object(guest, "inventory", return_value=current), \
+             patch.object(guest, "check_images", return_value={}), \
+             patch.object(guest, "check_mtls_files", return_value=[]), \
+             patch.object(guest, "verify_replacements") as replacement:
+            receipt = guest.readback(api, manifest, manifest_sha, command_sha)
+            self.assertEqual(receipt["mode"], "readback")
+            replacement.assert_called_once()
+            intent["result_sha256"] = "0" * 64
+            with self.assertRaisesRegex(RuntimeError, "result differs"):
+                guest.readback(api, manifest, manifest_sha, command_sha)
+            intent["result_sha256"] = guest.digest(current)
+            intent["phase"] = "before:start:frontend"
+            with self.assertRaisesRegex(RuntimeError, "intent differs"):
+                guest.readback(api, manifest, manifest_sha, command_sha)
+            intent["phase"] = "confirmed"
+            originals[expected["backend"]["id"]]["Config"]["drift"] = True
+            with self.assertRaisesRegex(RuntimeError, "original container differs"):
+                guest.readback(api, manifest, manifest_sha, command_sha)
+
     def test_v2_guest_runtime_readback_proves_installed_bytes_without_docker(self):
         path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_eight_operator"]
         spec = importlib.util.spec_from_file_location("v2_guest_runtime_fixture", path)

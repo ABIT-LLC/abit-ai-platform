@@ -730,7 +730,15 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or core["dedicated_worker"] is not True
             or not _v2_exact(core["trust"], trust_keys)
             or any(not _v2_hash(value) for value in core["trust"].values())
-            or len(set(core["trust"].values())) != len(trust_keys)
+            # The primary verifies the route-only Core signer with its public
+            # key. These two pins must identify the same public bytes; the
+            # signing role remains distinct from every secret/token role.
+            or core["trust"]["primary_public_pin_sha256"]
+               != core["trust"]["signing_public_sha256"]
+            or len({core["trust"][name] for name in (
+                "signing_public_sha256", "edge_secret_sha256",
+                "receipt_read_token_sha256", "relay_control_token_sha256",
+            )}) != 4
             or core["event_secret_sha256"] in core["trust"].values()):
         raise ReleaseBlocked("owner route v2 Core owner, lease, worker or trust pin is invalid")
     guest = plan["guest"]

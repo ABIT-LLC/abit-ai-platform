@@ -166,13 +166,17 @@ def v2_source_bytes(label):
     if label == "erp_v1_host_guard":
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
         staged = real.read_text()
-        staged = staged.replace(
-            'RELEASE_ID = "ABIT-ORCH-21-20261204-v2"',
-            'RELEASE_ID = "ABIT-ORCH-21-fixture-12345678"', 1)
-        staged = staged.replace(
-            'MANIFEST_SHA256 = "e2bc8612dccde87fc7d43f6b316dad468144b3bb1904165f7c78898d497bb631"',
-            'MANIFEST_SHA256 = "' + hashlib.sha256(
-                b"fixed guest operator manifest").hexdigest() + '"', 1)
+        for name, candidate in (
+                ("RELEASE_ID", "ABIT-ORCH-21-fixture-12345678"),
+                ("ERP_SOURCE_COMMIT", "4" * 40),
+                ("ERP_SOURCE_TREE", "5" * 40),
+                ("CANDIDATE_BACKEND_IMAGE_SHA256", hashlib.sha256(
+                    b"backend_worker-candidate").hexdigest()),
+                ("OLD_BACKEND_IMAGE_SHA256", hashlib.sha256(
+                    b"backend_worker-base").hexdigest())):
+            pattern = re.compile(r'^' + name + r' = "[^"]+"$', re.M)
+            staged, count = pattern.subn(name + ' = "' + candidate + '"', staged)
+            assert count == 1, name
         return staged.encode()
     if label in {"erp_client", "erp_launcher", "erp_stop"}:
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
@@ -1434,6 +1438,43 @@ class ReleaseControllerTests(unittest.TestCase):
         changed.unlink()
         with self.assertRaisesRegex(release.ReleaseBlocked, "missing: core_unit"):
             release.verify_v2_release_sources(value, source)
+
+    def test_v1_candidate_guard_loads_and_rejects_wrong_live_backend(self):
+        path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_v1_host_guard"]
+        self.assertNotIn("/root/", path.read_text())
+        spec = importlib.util.spec_from_file_location("orch21_v1_candidate_guard", path)
+        guard = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard)
+        current = {
+            "Id": "a" * 64, "Name": "/" + guard.BACKEND_NAME,
+            "Image": "sha256:" + guard.CANDIDATE_BACKEND_IMAGE_SHA256,
+            "State": {"Running": True}, "Config": {"Labels": {
+                "org.abit.orch21.erp.release_id": guard.RELEASE_ID,
+                "org.abit.orch21.erp.source_commit": guard.ERP_SOURCE_COMMIT,
+                "org.abit.orch21.erp.source_tree": guard.ERP_SOURCE_TREE,
+                "org.abit.orch21.erp.role": "backend-worker",
+            }},
+        }
+        original = {
+            "Id": guard.OLD_BACKEND_ID, "Name": "/orch21-retained-backend",
+            "Image": "sha256:" + guard.OLD_BACKEND_IMAGE_SHA256,
+            "State": {"Running": False},
+        }
+        with patch.object(guard.socket, "gethostname", return_value="UBUNTU-CODEX"):
+            with patch.object(guard, "inspect_container", side_effect=[current, original]):
+                self.assertEqual(guard.read_backend(),
+                                 {"id": "a" * 64, "image": current["Image"]})
+            changed = copy.deepcopy(current)
+            changed["Image"] = "sha256:" + "f" * 64
+            with patch.object(guard, "inspect_container", side_effect=[changed, original]):
+                with self.assertRaisesRegex(RuntimeError, "GUEST_BACKEND_IDENTITY_CHANGED"):
+                    guard.read_backend()
+            changed_original = copy.deepcopy(original)
+            changed_original["State"]["Running"] = True
+            with patch.object(guard, "inspect_container",
+                              side_effect=[current, changed_original]):
+                with self.assertRaisesRegex(RuntimeError, "PRESERVED_BACKEND_IDENTITY_CHANGED"):
+                    guard.read_backend()
 
     def test_v2_legacy_channel_requires_full_runtime_guard_readback(self):
         value = v2_manifest()

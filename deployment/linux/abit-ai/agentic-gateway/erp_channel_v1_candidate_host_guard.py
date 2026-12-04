@@ -11,15 +11,17 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import stat
 import subprocess
 
 RELEASE_ID = "ABIT-ORCH-21-20261204-v2"
-OPERATOR = Path("/root/erp_eight_service_operator.py")
-OPERATOR_SHA256 = "4fa609ca9d7f06e528e2c8c033b30b1f62e43886c2d9cad5492e143c3e66c191"
-MANIFEST = Path("/root/orch21-erp-ABIT-ORCH-21-20261204-v2.json")
-MANIFEST_SHA256 = "e2bc8612dccde87fc7d43f6b316dad468144b3bb1904165f7c78898d497bb631"
+BACKEND_NAME = "erpnext-abit-backend-1"
 SITES = Path("/var/lib/docker/volumes/erpnext-abit_sites/_data")
+ERP_SOURCE_COMMIT = "7788b57f59d986e96aaad76b6813cfd5c4458c90"
+ERP_SOURCE_TREE = "75abbeb3f973febe365bbacc50979cde68d86f94"
+CANDIDATE_BACKEND_IMAGE_SHA256 = "d8c8c4f0a0be68ceb3b538dbc97c53382f833a6020d8c71b5fe8e333aaa3f7d5"
+OLD_BACKEND_IMAGE_SHA256 = "6485ce07a88df2d5f7fefe36fd3b0b632c51f4d29e8eb0443eafdd1b8002ceb4"
 RUNTIME = SITES / "erp.abit.ai/private/agentic-governance/channel-runtime/pm-pickup-1417dc43-20261117-v1"
 CONTAINER_RUNTIME = "/home/frappe/frappe-bench/sites/erp.abit.ai/private/agentic-governance/channel-runtime/pm-pickup-1417dc43-20261117-v1"
 UNIT = Path("/etc/systemd/system/abit-erp-agentic-channel.service")
@@ -61,33 +63,40 @@ def sha(path: Path, *, uid: int, mode: int, limit: int) -> str:
         os.close(fd)
 
 
-def read_operator() -> dict:
-    need(sha(OPERATOR, uid=0, mode=0o600, limit=100_000) == OPERATOR_SHA256,
-         "GUEST_OPERATOR_CHANGED")
-    need(sha(MANIFEST, uid=0, mode=0o600, limit=1_000_000) == MANIFEST_SHA256,
-         "GUEST_OPERATOR_MANIFEST_CHANGED")
-    cmd = ["/usr/bin/python3", "-B", str(OPERATOR), "readback",
-           "--manifest", str(MANIFEST), "--manifest-sha256", MANIFEST_SHA256]
-    result = subprocess.run(cmd, capture_output=True, timeout=75, check=False)
+def inspect_container(identity: str) -> dict:
+    result = subprocess.run(["/usr/bin/docker", "inspect", identity],
+                            capture_output=True, text=True, timeout=15, check=False)
     need(result.returncode == 0 and not result.stderr
-         and 0 < len(result.stdout) <= 65536, "GUEST_IMAGE_READBACK_UNAVAILABLE")
-    receipt = json.loads(result.stdout)
-    need(receipt.get("schema") == "abit.orch21.erp-eight-service-operator.v1"
-         and receipt.get("mode") == "readback"
-         and receipt.get("release_id") == RELEASE_ID
-         and receipt.get("manifest_sha256") == MANIFEST_SHA256
-         and receipt.get("command_sha256") == OPERATOR_SHA256
-         and receipt.get("original_request_replayed") is False,
-         "GUEST_IMAGE_READBACK_CHANGED")
-    roles = receipt.get("container_roles")
-    need(isinstance(roles, dict) and len(roles) == 8
-         and isinstance(roles.get("backend"), dict), "GUEST_BACKEND_UNAVAILABLE")
-    backend = roles["backend"]
-    need(backend.get("running") is True
-         and re.fullmatch(r"[0-9a-f]{64}", str(backend.get("id", ""))) is not None
-         and backend["id"] != OLD_BACKEND_ID,
+         and 0 < len(result.stdout) <= 262144, "GUEST_DOCKER_READBACK_UNAVAILABLE")
+    values = json.loads(result.stdout)
+    need(type(values) is list and len(values) == 1 and type(values[0]) is dict,
+         "GUEST_DOCKER_READBACK_CHANGED")
+    return values[0]
+
+
+def read_backend() -> dict:
+    need(socket.gethostname() == "UBUNTU-CODEX", "GUEST_HOST_IDENTITY_CHANGED")
+    current = inspect_container(BACKEND_NAME)
+    original = inspect_container(OLD_BACKEND_ID)
+    labels = current.get("Config", {}).get("Labels") or {}
+    candidate_id = current.get("Id")
+    need(type(candidate_id) is str
+         and re.fullmatch(r"[0-9a-f]{64}", candidate_id) is not None
+         and candidate_id != OLD_BACKEND_ID
+         and current.get("Name") == "/" + BACKEND_NAME
+         and current.get("Image") == "sha256:" + CANDIDATE_BACKEND_IMAGE_SHA256
+         and current.get("State", {}).get("Running") is True
+         and labels.get("org.abit.orch21.erp.release_id") == RELEASE_ID
+         and labels.get("org.abit.orch21.erp.source_commit") == ERP_SOURCE_COMMIT
+         and labels.get("org.abit.orch21.erp.source_tree") == ERP_SOURCE_TREE
+         and labels.get("org.abit.orch21.erp.role") == "backend-worker",
          "GUEST_BACKEND_IDENTITY_CHANGED")
-    return backend
+    need(original.get("Id") == OLD_BACKEND_ID
+         and original.get("Name") != "/" + BACKEND_NAME
+         and original.get("Image") == "sha256:" + OLD_BACKEND_IMAGE_SHA256
+         and original.get("State", {}).get("Running") is False,
+         "PRESERVED_BACKEND_IDENTITY_CHANGED")
+    return {"id": candidate_id, "image": current["Image"]}
 
 
 def verify_unit(backend_id: str) -> None:
@@ -106,7 +115,7 @@ def verify_unit(backend_id: str) -> None:
         "ExecStop=/usr/bin/docker exec --user frappe --workdir /home/frappe/frappe-bench "
         + backend_id + " " + EXPECTED_PYTHON + " -I -S -B "
         + CONTAINER_RUNTIME + "/stop_client.py",
-        "NoNewPrivileges=true", "ProtectSystem=strict", "PrivateTmp=true",
+        "NoNewPrivileges=true", "ProtectSystem=strict", "ProtectHome=true", "PrivateTmp=true",
         "KillMode=control-group", "UMask=0077",
     }
     need(expected <= set(lines)
@@ -154,7 +163,7 @@ def verify_native_runtime(backend_id: str) -> dict:
 
 def main() -> None:
     need(os.geteuid() == 0, "V1_GUARD_ROOT_REQUIRED")
-    backend = read_operator()
+    backend = read_backend()
     verify_unit(backend["id"])
     proof = verify_native_runtime(backend["id"])
     print(json.dumps({"host_verified": True, "release_id": RELEASE_ID,

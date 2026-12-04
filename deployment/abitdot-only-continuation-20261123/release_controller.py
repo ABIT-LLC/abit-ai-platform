@@ -1143,13 +1143,19 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
                plan["source_sha256"]["erp_v1_native_guard"]
             or _v2_source_literal(host_path, "RUNTIME_MANIFEST_SHA256") !=
                plan["source_sha256"]["erp_v1_runtime_manifest"]
-            or _v2_source_literal(host_path, "OPERATOR_SHA256") !=
-               plan["source_sha256"]["erp_eight_operator"]
             or _v2_source_literal(host_path, "RELEASE_ID") != manifest["release_id"]
-            or _v2_source_literal(host_path, "MANIFEST_SHA256") !=
-               plan["guest"]["operator_manifest_sha256"]
+            or _v2_source_literal(host_path, "CANDIDATE_BACKEND_IMAGE_SHA256") !=
+               plan["images"]["backend_worker"]["candidate_sha256"]
+            or _v2_source_literal(host_path, "OLD_BACKEND_IMAGE_SHA256") !=
+               plan["containers"]["backend"]["preimage_image_sha256"]
+            or _v2_source_literal(host_path, "ERP_SOURCE_COMMIT") !=
+               manifest["native_erp_deployment"]["app_commit"]
+            or _v2_source_literal(host_path, "ERP_SOURCE_TREE") !=
+               manifest["native_erp_deployment"]["app_tree"]
             or _v2_source_literal(host_path, "OLD_BACKEND_ID") !=
                plan["containers"]["backend"]["preimage_id"]
+            or "/root/" in host_path.read_text()
+            or host_path.read_text().count('"ProtectHome=true"') != 1
             or _v2_source_literal(host_path, "LAUNCHER_SHA256") !=
                manifest["erp_channel_client"]["launcher_sha256"]
             or _v2_source_literal(host_path, "STOP_SHA256") !=

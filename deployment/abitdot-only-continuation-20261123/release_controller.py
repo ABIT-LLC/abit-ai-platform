@@ -1066,6 +1066,14 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
         if sha256_file(candidate) != plan["source_sha256"][label]:
             raise ReleaseBlocked("owner route v2 staged source hash changed: " + label)
     _v2_relay_scope_preflight(_safe_release_path(repo, V2_SOURCE_PATHS["core_relay_scope"]))
+    transport_source = _safe_release_path(repo, V2_SOURCE_PATHS["operator_transport"])
+    if (_v2_source_literal(transport_source, "OPERATOR_SIGNER_PATH") !=
+            "/etc/abit-ai/orch21-release-signers/operator_recovery.key"
+            or _v2_source_literal(transport_source, "OPERATOR_SIGNER_OWNER_UID") !=
+               APPROVED_TRUST_OWNER_UID
+            or _v2_source_literal(transport_source, "OPERATOR_SIGNER_PUBLIC_SHA256") !=
+               APPROVED_RECEIPT_KEY_SHA256.get("operator_recovery")):
+        raise ReleaseBlocked("owner route v2 Core CAS signer differs from pinned release trust")
     relay_source = _read_regular(
         _safe_release_path(repo, V2_SOURCE_PATHS["relay_module"]),
         1024 * 1024).decode("utf-8")

@@ -16,6 +16,11 @@ import resource
 import stat
 import subprocess
 
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import (
+    Encoding, PublicFormat, load_pem_private_key,
+)
+
 CORE_HELPER = Path("/srv/abit-dev-linux/abit-ai/deployment/linux/abit-ai/owner-route-v2-core-operator.py")
 CORE_PYTHON = "/srv/abit-dev-linux/abit-ai/venv/bin/python"
 CORE_RUNTIME = "/srv/abit-dev-linux/abit-ai/current/runtime"
@@ -24,6 +29,9 @@ SSH_HOST = "orch21-laldin-erp-guest"
 SSH_KNOWN_HOSTS = Path("/srv/abit-dev-linux/abit-ai/deployment/agentic-orchestration-recovery-20261123/PROMPT_22_PRESERVATION_20261128T165901Z/ORCH21_LALDIN_GUEST_DISCOVERY_20261202/known_hosts")
 APPROVED_SSH_KNOWN_HOSTS_SHA256 = "0941f9e7cb2bf4cb4a93fef2a9acd23f23bede29dab21842cfb4d359b141d38b"
 APPROVED_SSH_CONFIG_SHA256 = "fc10802b61a46aca46083b870af43d84f98678dc3bfc4ee1e15bdca5a44e5cb9"
+OPERATOR_SIGNER_PATH = Path("/etc/abit-ai/orch21-release-signers/operator_recovery.key")
+OPERATOR_SIGNER_OWNER_UID = 0
+OPERATOR_SIGNER_PUBLIC_SHA256 = "9e624a8de177b899f5576df191b61a285bc046229b217d16309b5c9d8ef85b3e"
 GUEST_OPERATOR_PATH = "/root/erp_eight_service_operator.py"
 GUEST_OPERATOR_SCHEMA = "abit.orch21.erp-eight-service-operator.v1"
 GUEST_OPERATOR_MODES = frozenset(("preflight", "install", "readback", "rollback", "journal-read"))
@@ -373,3 +381,164 @@ class FixedV2OperatorCommandRoute:
             return {**detail, "artifact_path": str(artifact)}
         finally:
             os.close(fd)
+
+
+class SignedV2RouteCas:
+    """One fenced original CAS with a root-owned role-signed acknowledgement.
+
+    This supplies only the final Core route CAS. It is not a release adapter or
+    permission to install services. The release controller must have already
+    verified its exact manifest and pre-release receipts and written its own
+    private activation intent. A lost acknowledgement leaves this intent in
+    place, so a second call never repeats the original command.
+    """
+
+    def __init__(self, *, route, release_id: str, manifest_sha256: str,
+                 commit: str, receipts_dir: Path):
+        if (type(release_id) is not str or _RELEASE_ID.fullmatch(release_id) is None
+                or type(manifest_sha256) is not str or _SHA256.fullmatch(manifest_sha256) is None
+                or type(commit) is not str or re.fullmatch(r"[0-9a-f]{40}\Z", commit) is None
+                or not isinstance(receipts_dir, Path) or not receipts_dir.is_absolute()
+                or receipts_dir.resolve(strict=True) != receipts_dir):
+            raise OperatorRouteDenied("signed CAS release identity is invalid")
+        info = receipts_dir.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise OperatorRouteDenied("signed CAS receipt directory is not private")
+        self.route = route
+        self.release_id = release_id
+        self.manifest_sha256 = manifest_sha256
+        self.commit = commit
+        self.receipts_dir = receipts_dir
+        self.signer = self._load_signer()
+
+    @staticmethod
+    def _load_signer() -> Ed25519PrivateKey:
+        path = OPERATOR_SIGNER_PATH
+        if path.resolve(strict=True) != path:
+            raise OperatorRouteDenied("operator signer has a symlink component")
+        parent = path.parent.lstat()
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                     | getattr(os, "O_CLOEXEC", 0))
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISDIR(parent.st_mode)
+                    or parent.st_uid != OPERATOR_SIGNER_OWNER_UID
+                    or stat.S_IMODE(parent.st_mode) != 0o700
+                    or not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != OPERATOR_SIGNER_OWNER_UID
+                    or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_size < 1 or info.st_size > 8192):
+                raise OperatorRouteDenied("operator signer custody differs")
+            raw = os.read(fd, info.st_size)
+            if len(raw) != info.st_size or os.fstat(fd).st_mtime_ns != info.st_mtime_ns:
+                raise OperatorRouteDenied("operator signer changed during read")
+        finally:
+            os.close(fd)
+        try:
+            signer = load_pem_private_key(raw, password=None)
+        except (TypeError, ValueError) as error:
+            raise OperatorRouteDenied("operator signer is invalid") from error
+        if not isinstance(signer, Ed25519PrivateKey):
+            raise OperatorRouteDenied("operator signer must be Ed25519")
+        public = signer.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        if hashlib.sha256(public).hexdigest() != OPERATOR_SIGNER_PUBLIC_SHA256:
+            raise OperatorRouteDenied("operator signer public fingerprint differs")
+        return signer
+
+    def _write_once(self, path: Path, data: bytes) -> None:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+        try:
+            if os.write(fd, data) != len(data):
+                raise OperatorRouteDenied("signed CAS artifact write is incomplete")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        directory = os.open(self.receipts_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def _cas(self, command: dict, phase: str) -> bool:
+        if phase not in ("enable", "hold") or type(command) is not dict:
+            raise OperatorRouteDenied("signed CAS operation is unavailable")
+        expected_keys = {"schema", "release_id", "manifest_sha256", "commit",
+                         "operator_id", "maintenance_epoch", "route"}
+        if phase == "hold":
+            expected_keys.add("activation_journal_sha256")
+        route = command.get("route")
+        prefix = "orch21-v2-hold-" if phase == "hold" else "orch21-v2-"
+        if (set(command) != expected_keys
+                or command.get("schema") != "abit.orch21.owner-route-v2.operator-command.v1"
+                or command.get("release_id") != self.release_id
+                or command.get("manifest_sha256") != self.manifest_sha256
+                or command.get("commit") != self.commit
+                or type(command.get("operator_id")) is not str
+                or type(command.get("maintenance_epoch")) is not int
+                or command["maintenance_epoch"] < 1
+                or type(route) is not dict
+                or set(route) != {"owner", "connection_hash", "target_id",
+                                  "key_sha256", "state", "expected_epoch", "command_id"}
+                or route.get("state") != ("enabled" if phase == "enable" else "held")
+                or type(route.get("expected_epoch")) is not int
+                or route["expected_epoch"] < 1
+                or type(route.get("command_id")) is not str
+                or not re.fullmatch(re.escape(prefix) + r"[0-9a-f]{64}\Z", route["command_id"])
+                or any(type(route.get(key)) is not str for key in (
+                    "owner", "connection_hash", "target_id", "key_sha256"))
+                or any(_SHA256.fullmatch(route[key]) is None for key in (
+                    "connection_hash", "key_sha256"))):
+            raise OperatorRouteDenied("signed CAS command identity differs")
+        if phase == "hold" and (type(command["activation_journal_sha256"]) is not str
+                                 or _SHA256.fullmatch(command["activation_journal_sha256"]) is None):
+            raise OperatorRouteDenied("signed CAS rollback journal binding differs")
+        identity = {key: value for key, value in command.items() if key != "schema"}
+        identity["route"] = {key: value for key, value in route.items()
+                             if key != "command_id"}
+        if route["command_id"] != prefix + hashlib.sha256(_canonical(identity)).hexdigest():
+            raise OperatorRouteDenied("signed CAS original command ID differs")
+        raw = _canonical(command)
+        if len(raw) > 4096:
+            raise OperatorRouteDenied("signed CAS command is unbounded")
+        base = {key: route[key] for key in ("owner", "connection_hash",
+                                            "target_id", "key_sha256")}
+        before = {**base, "epoch": route["expected_epoch"],
+                  "state": "held" if phase == "enable" else "enabled"}
+        after = {**base, "epoch": route["expected_epoch"] + 1,
+                 "state": route["state"]}
+        stem = self.release_id + ".v2-" + phase
+        intent_path = self.receipts_dir / (stem + ".intent.json")
+        ack_path = self.receipts_dir / (stem + ".json")
+        if intent_path.exists() or ack_path.exists():
+            raise OperatorRouteDenied("original signed CAS intent already exists; reconcile without replay")
+        if self.route.read_owner_route() != before:
+            raise OperatorRouteDenied("signed CAS route preimage differs")
+        intent = {"schema": "abit.orch21.v2-cas-intent.v1", "phase": phase,
+                  "release_id": self.release_id, "manifest_sha256": self.manifest_sha256,
+                  "commit": self.commit, "command_sha256": hashlib.sha256(raw).hexdigest(),
+                  "command_id": route["command_id"]}
+        self._write_once(intent_path, _canonical(intent) + b"\n")
+        observed = self.route.original_cas(command)
+        if observed != after or self.route.read_owner_route() != after:
+            raise OperatorRouteDenied("original signed CAS result is unknown")
+        receipt = {"schema": "abit.dot-only.release-receipt.v1",
+                   "kind": "operator_recovery", "status": "accepted",
+                   "manifest_sha256": self.manifest_sha256, "commit": self.commit,
+                   "release_id": self.release_id,
+                   "attestation_type": "v2_owner_route_" + phase + "_ack",
+                   "command_sha256": hashlib.sha256(raw).hexdigest(),
+                   "command_id": route["command_id"], "resulting_route": after,
+                   "original_request_replayed": False}
+        signature = self.signer.sign(_canonical(receipt))
+        import base64
+        envelope = {"receipt": receipt, "signature": base64.b64encode(signature).decode("ascii")}
+        self._write_once(ack_path, _canonical(envelope) + b"\n")
+        return True
+
+    def enable_owner_route(self, command: dict) -> bool:
+        return self._cas(command, "enable")
+
+    def hold_owner_route(self, command: dict) -> bool:
+        return self._cas(command, "hold")

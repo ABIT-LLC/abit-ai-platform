@@ -19,7 +19,7 @@ import unittest
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, PrivateFormat, NoEncryption
 
 SOURCE = Path(__file__).with_name("release_controller.py")
 spec = importlib.util.spec_from_file_location("orch21_release_controller", SOURCE)
@@ -1156,6 +1156,19 @@ class ReleaseControllerTests(unittest.TestCase):
                 release.ReleaseBlocked, "operator sequence or unknown-outcome hold"):
             release.verify_v2_release_sources(alternate, source)
         operator_contract.write_bytes(contract_original)
+        transport_path = repo / release.V2_SOURCE_PATHS["operator_transport"]
+        transport_original = transport_path.read_bytes()
+        transport_changed = transport_original.replace(
+            release.APPROVED_RECEIPT_KEY_SHA256["operator_recovery"].encode(),
+            b"f" * 64, 1)
+        self.assertNotEqual(transport_changed, transport_original)
+        transport_path.write_bytes(transport_changed)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["operator_transport"] = (
+            hashlib.sha256(transport_changed).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked, "CAS signer differs"):
+            release.verify_v2_release_sources(alternate, source)
+        transport_path.write_bytes(transport_original)
         for label in ("core_unit", "core_worker_unit",
                       "core_launcher", "core_worker_launcher"):
             staged = repo / release.V2_SOURCE_PATHS[label]
@@ -1904,6 +1917,100 @@ class ReleaseControllerTests(unittest.TestCase):
             "--manifest /root/orch21-erp-" + release_id + ".json "
             "--manifest-sha256 " + manifest_sha)
         self.assertEqual(len(calls), 6)
+
+    def test_v2_signed_route_cas_is_one_shot_and_role_signed(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_signed_cas_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        signer_dir = self.root / "signers"
+        signer_dir.mkdir(mode=0o700)
+        key = Ed25519PrivateKey.generate()
+        signer_path = signer_dir / "operator_recovery.key"
+        signer_path.write_bytes(key.private_bytes(
+            Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+        signer_path.chmod(0o600)
+        public = key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        public_path = self.root / "operator_recovery.pem"
+        public_path.write_bytes(public)
+        release_id = "ABIT-ORCH-21-fixture-12345678"
+        digest, commit = "c" * 64, "a" * 40
+        base = {"owner": "owner-fixture", "connection_hash": "d" * 64,
+                "target_id": "target-fixture", "key_sha256": "e" * 64}
+        def command(phase, epoch):
+            route = {**base, "state": "enabled" if phase == "enable" else "held",
+                     "expected_epoch": epoch}
+            identity = {"release_id": release_id, "manifest_sha256": digest,
+                        "commit": commit, "operator_id": "operator-fixture",
+                        "maintenance_epoch": 7, "route": route}
+            if phase == "hold":
+                identity["activation_journal_sha256"] = "9" * 64
+            prefix = "orch21-v2-hold-" if phase == "hold" else "orch21-v2-"
+            route["command_id"] = prefix + hashlib.sha256(
+                transport._canonical(identity)).hexdigest()
+            return {"schema": "abit.orch21.owner-route-v2.operator-command.v1", **identity}
+        class Route:
+            def __init__(self, *, lose_ack=False):
+                self.row = {**base, "epoch": 1, "state": "held"}
+                self.calls = 0
+                self.lose_ack = lose_ack
+            def read_owner_route(self):
+                return self.row.copy()
+            def original_cas(self, value):
+                self.calls += 1
+                item = value["route"]
+                self.row = {**base, "epoch": item["expected_epoch"] + 1,
+                            "state": item["state"]}
+                if self.lose_ack:
+                    raise TimeoutError("original CAS committed; acknowledgement lost")
+                return self.row.copy()
+        with patch.object(transport, "OPERATOR_SIGNER_PATH", signer_path), \
+             patch.object(transport, "OPERATOR_SIGNER_OWNER_UID", os.getuid()), \
+             patch.object(transport, "OPERATOR_SIGNER_PUBLIC_SHA256",
+                          hashlib.sha256(public).hexdigest()):
+            receipts = self.root / "cas-receipts"
+            receipts.mkdir(mode=0o700)
+            route = Route()
+            actor = transport.SignedV2RouteCas(
+                route=route, release_id=release_id, manifest_sha256=digest,
+                commit=commit, receipts_dir=receipts)
+            enable = command("enable", 1)
+            wrong_id = copy.deepcopy(enable)
+            wrong_id["route"]["command_id"] = "orch21-v2-" + "0" * 64
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "command ID differs"):
+                actor.enable_owner_route(wrong_id)
+            self.assertEqual(route.calls, 0)
+            self.assertTrue(actor.enable_owner_route(enable))
+            self.assertEqual(route.calls, 1)
+            with patch.object(release, "_trusted_key", return_value=public_path):
+                release._v2_verify_command_ack(
+                    receipts, self.root,
+                    {"release_id": release_id}, digest, commit, enable,
+                    {**base, "epoch": 2, "state": "enabled"}, phase="enable")
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "intent already exists"):
+                actor.enable_owner_route(enable)
+            self.assertEqual(route.calls, 1)
+            hold = command("hold", 2)
+            self.assertTrue(actor.hold_owner_route(hold))
+            self.assertEqual(route.calls, 2)
+            with patch.object(release, "_trusted_key", return_value=public_path):
+                release._v2_verify_command_ack(
+                    receipts, self.root,
+                    {"release_id": release_id}, digest, commit, hold,
+                    {**base, "epoch": 3, "state": "held"}, phase="hold")
+            unknown_dir = self.root / "unknown-cas-receipts"
+            unknown_dir.mkdir(mode=0o700)
+            unknown_route = Route(lose_ack=True)
+            unknown = transport.SignedV2RouteCas(
+                route=unknown_route, release_id=release_id,
+                manifest_sha256=digest, commit=commit, receipts_dir=unknown_dir)
+            with self.assertRaisesRegex(TimeoutError, "acknowledgement lost"):
+                unknown.enable_owner_route(enable)
+            self.assertTrue((unknown_dir / (release_id + ".v2-enable.intent.json")).is_file())
+            self.assertFalse((unknown_dir / (release_id + ".v2-enable.json")).exists())
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "intent already exists"):
+                unknown.enable_owner_route(enable)
+            self.assertEqual(unknown_route.calls, 1)
 
     def test_v2_guest_snapshot_transport_preserves_binary_and_fails_closed(self):
         path = SOURCE.with_name("v2_operator_transport.py")

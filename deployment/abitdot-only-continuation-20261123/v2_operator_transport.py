@@ -137,8 +137,8 @@ class FixedV2OperatorCommandRoute:
         return argv
 
     def _core(self, operation: str, payload: bytes = b"") -> dict:
-        if operation not in ("route-read", "route-cas", "primary-read",
-                             "private-db-read"):
+        if operation not in ("route-read", "route-absent", "route-cas",
+                             "primary-read", "private-db-read"):
             raise OperatorRouteDenied("unreviewed Core operator operation")
         if _sha(CORE_HELPER) != self.core_helper_sha256:
             raise OperatorRouteDenied("installed Core operator helper changed")
@@ -154,9 +154,11 @@ class FixedV2OperatorCommandRoute:
             row = json.loads(result.stdout)
         except (UnicodeDecodeError, ValueError) as error:
             raise OperatorRouteDenied("fixed Core operator readback is invalid") from error
+        if row is None and operation == "route-absent":
+            return None
         if type(row) is not dict:
             raise OperatorRouteDenied("fixed Core operator readback shape differs")
-        if operation in ("route-read", "route-cas"):
+        if operation in ("route-read", "route-absent", "route-cas"):
             if set(row) != {"owner", "connection_hash", "target_id",
                             "key_sha256", "epoch", "state"}:
                 raise OperatorRouteDenied("fixed Core route readback shape differs")
@@ -191,6 +193,9 @@ class FixedV2OperatorCommandRoute:
 
     def read_owner_route(self) -> dict:
         return self._core("route-read")
+
+    def read_owner_route_optional(self) -> dict | None:
+        return self._core("route-absent")
 
     def read_old_primary_identity(self) -> dict:
         return self._core("primary-read")
@@ -575,14 +580,15 @@ class SignedV2RouteCas:
             os.close(directory)
 
     def _cas(self, command: dict, phase: str) -> bool:
-        if phase not in ("enable", "hold") or type(command) is not dict:
+        if phase not in ("prepare", "enable", "hold") or type(command) is not dict:
             raise OperatorRouteDenied("signed CAS operation is unavailable")
         expected_keys = {"schema", "release_id", "manifest_sha256", "commit",
                          "operator_id", "maintenance_epoch", "route"}
         if phase == "hold":
             expected_keys.add("activation_journal_sha256")
         route = command.get("route")
-        prefix = "orch21-v2-hold-" if phase == "hold" else "orch21-v2-"
+        prefix = ("orch21-v2-prepare-" if phase == "prepare"
+                  else "orch21-v2-hold-" if phase == "hold" else "orch21-v2-")
         if (set(command) != expected_keys
                 or command.get("schema") != "abit.orch21.owner-route-v2.operator-command.v1"
                 or command.get("release_id") != self.release_id
@@ -596,7 +602,8 @@ class SignedV2RouteCas:
                                   "key_sha256", "state", "expected_epoch", "command_id"}
                 or route.get("state") != ("enabled" if phase == "enable" else "held")
                 or type(route.get("expected_epoch")) is not int
-                or route["expected_epoch"] < 1
+                or route["expected_epoch"] < (0 if phase == "prepare" else 1)
+                or (phase == "prepare" and route["expected_epoch"] != 0)
                 or type(route.get("command_id")) is not str
                 or not re.fullmatch(re.escape(prefix) + r"[0-9a-f]{64}\Z", route["command_id"])
                 or any(type(route.get(key)) is not str for key in (
@@ -617,8 +624,10 @@ class SignedV2RouteCas:
             raise OperatorRouteDenied("signed CAS command is unbounded")
         base = {key: route[key] for key in ("owner", "connection_hash",
                                             "target_id", "key_sha256")}
-        before = {**base, "epoch": route["expected_epoch"],
-                  "state": "held" if phase == "enable" else "enabled"}
+        before = (None if phase == "prepare" else {
+            **base, "epoch": route["expected_epoch"],
+            "state": "held" if phase == "enable" else "enabled",
+        })
         after = {**base, "epoch": route["expected_epoch"] + 1,
                  "state": route["state"]}
         stem = self.release_id + ".v2-" + phase
@@ -626,7 +635,9 @@ class SignedV2RouteCas:
         ack_path = self.receipts_dir / (stem + ".json")
         if intent_path.exists() or ack_path.exists():
             raise OperatorRouteDenied("original signed CAS intent already exists; reconcile without replay")
-        if self.route.read_owner_route() != before:
+        observed_before = (self.route.read_owner_route_optional()
+                           if phase == "prepare" else self.route.read_owner_route())
+        if observed_before != before:
             raise OperatorRouteDenied("signed CAS route preimage differs")
         intent = {"schema": "abit.orch21.v2-cas-intent.v1", "phase": phase,
                   "release_id": self.release_id, "manifest_sha256": self.manifest_sha256,
@@ -649,6 +660,9 @@ class SignedV2RouteCas:
         envelope = {"receipt": receipt, "signature": base64.b64encode(signature).decode("ascii")}
         self._write_once(ack_path, _canonical(envelope) + b"\n")
         return True
+
+    def prepare_owner_route(self, command: dict) -> bool:
+        return self._cas(command, "prepare")
 
     def enable_owner_route(self, command: dict) -> bool:
         return self._cas(command, "enable")

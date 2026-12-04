@@ -32,7 +32,7 @@ OLD_PRIMARY_LAUNCHER = Path("/srv/abit-dev-linux/abit-ai/deployment/run-producti
 OLD_PRIMARY_PYTHON = Path("/srv/abit-dev-linux/abit-ai/venv/bin/python")
 PROC_ROOT = Path("/proc")
 
-_COMMAND = re.compile(r"orch21-v2-(?:hold-)?[0-9a-f]{64}\Z")
+_COMMAND = re.compile(r"orch21-v2-(?:(?:hold|prepare)-)?[0-9a-f]{64}\Z")
 _HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 _HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 _ID = re.compile(r"[A-Za-z0-9_.@:-]{1,160}\Z")
@@ -100,8 +100,10 @@ def _route(command: dict) -> dict:
             or command["maintenance_epoch"] < 1):
         raise ValueError("operator command release identity differs")
     route = command["route"]
-    if (("activation_journal_sha256" in command) !=
-            (type(route) is dict and route.get("state") == "held")):
+    rollback = (type(route) is dict
+                and (route.get("state"), route.get("expected_epoch"))
+                    == ("held", APPROVED_FINAL_EPOCH))
+    if ("activation_journal_sha256" in command) != rollback:
         raise ValueError("operator rollback journal binding differs")
     if "activation_journal_sha256" in command and (
             type(command["activation_journal_sha256"]) is not str or
@@ -115,14 +117,19 @@ def _route(command: dict) -> dict:
             or route["connection_hash"] != APPROVED_CONNECTION_HASH
             or route["target_id"] != APPROVED_TARGET_ID
             or route["key_sha256"] != APPROVED_KEY_SHA256
-            or (route["state"], route["expected_epoch"]) not in (
-                ("enabled", APPROVED_HELD_EPOCH),
-                ("held", APPROVED_FINAL_EPOCH))):
+            or not (
+                (route["state"], route["expected_epoch"]) in (
+                    ("enabled", APPROVED_HELD_EPOCH),
+                    ("held", APPROVED_FINAL_EPOCH))
+                or (APPROVED_HELD_EPOCH == 1
+                    and (route["state"], route["expected_epoch"]) == ("held", 0)))):
         raise ValueError("operator route identity or epoch differs")
     command_id = route["command_id"]
     if type(command_id) is not str or not _COMMAND.fullmatch(command_id):
         raise ValueError("operator route command ID differs")
-    prefix = "orch21-v2-hold-" if route["state"] == "held" else "orch21-v2-"
+    prefix = ("orch21-v2-prepare-" if route["expected_epoch"] == 0
+              else "orch21-v2-hold-" if route["state"] == "held"
+              else "orch21-v2-")
     unsigned = {key: value for key, value in command.items() if key != "schema"}
     unsigned["route"] = {key: value for key, value in route.items()
                          if key != "command_id"}
@@ -159,24 +166,29 @@ def execute(command: dict, *, registry_factory=None) -> dict:
         registry_factory = OwnerRouteRegistry
     registry = registry_factory(ledger)
     before = registry.get(APPROVED_OWNER_ID)
-    expected_before = {"owner": APPROVED_OWNER_ID,
-                       "connection_hash": APPROVED_CONNECTION_HASH,
-                       "target_id": APPROVED_TARGET_ID,
-                       "key_sha256": APPROVED_KEY_SHA256,
-                       "epoch": route["expected_epoch"],
-                       "state": "held" if route["state"] == "enabled" else "enabled"}
-    if type(before) is not dict or before != expected_before:
+    expected_before = None if route["expected_epoch"] == 0 else {
+        "owner": APPROVED_OWNER_ID,
+        "connection_hash": APPROVED_CONNECTION_HASH,
+        "target_id": APPROVED_TARGET_ID,
+        "key_sha256": APPROVED_KEY_SHA256,
+        "epoch": route["expected_epoch"],
+        "state": "held" if route["state"] == "enabled" else "enabled",
+    }
+    if before != expected_before:
         raise ValueError("operator route preimage differs")
     _fence(ledger, route["command_id"], hashlib.sha256(_canonical(command)).hexdigest())
     after = registry.operator_cas(**route)
-    expected_after = {**expected_before, "epoch": route["expected_epoch"] + 1,
-                      "state": route["state"]}
+    expected_after = {
+        "owner": APPROVED_OWNER_ID, "connection_hash": APPROVED_CONNECTION_HASH,
+        "target_id": APPROVED_TARGET_ID, "key_sha256": APPROVED_KEY_SHA256,
+        "epoch": route["expected_epoch"] + 1, "state": route["state"],
+    }
     if type(after) is not dict or after != expected_after:
         raise ValueError("operator route CAS result differs")
     return after
 
 
-def read_route(*, registry_factory=None) -> dict:
+def read_route(*, registry_factory=None, allow_absent=False) -> dict | None:
     ledger = _private_ledger()
     os.environ["DATA_DIR"] = str(ledger.parent)
     os.environ["ABIT_ORCH21_OWNER_ROUTE_PROTOCOL"] = "2"
@@ -184,6 +196,8 @@ def read_route(*, registry_factory=None) -> dict:
         from open_webui.utils.agentic_owner_route_protocol import OwnerRouteRegistry
         registry_factory = OwnerRouteRegistry
     row = registry_factory(ledger).get(APPROVED_OWNER_ID)
+    if row is None and allow_absent:
+        return None
     if type(row) is not dict or set(row) != {
             "owner", "connection_hash", "target_id", "key_sha256", "epoch", "state"}:
         raise ValueError("operator route readback differs")
@@ -323,10 +337,12 @@ def read_private_webui_db() -> dict:
 
 def main() -> None:
     if len(sys.argv) != 2 or sys.argv[1] not in (
-            "route-read", "route-cas", "primary-read", "private-db-read"):
+            "route-read", "route-absent", "route-cas", "primary-read", "private-db-read"):
         raise SystemExit("fixed operator action required")
     if sys.argv[1] == "route-read":
         result = read_route()
+    elif sys.argv[1] == "route-absent":
+        result = read_route(allow_absent=True)
     elif sys.argv[1] == "primary-read":
         result = read_old_primary_identity()
     elif sys.argv[1] == "private-db-read":

@@ -2000,6 +2000,8 @@ class ReleaseControllerTests(unittest.TestCase):
         core = value["owner_route_v2"]["core"]
         command = release._v2_enable_command(
             value, "b" * 64, value["worktree"]["head"], "operator-fixture", 1)
+        prepare = release._v2_prepare_command(
+            value, "b" * 64, value["worktree"]["head"], "operator-fixture", 1)
         pins = {
             "APPROVED_LEDGER_PATH": str(ledger), "APPROVED_OWNER_UID": os.geteuid(),
             "APPROVED_OWNER_ID": core["owner_id"],
@@ -2024,7 +2026,29 @@ class ReleaseControllerTests(unittest.TestCase):
             def operator_cas(self, **_route):
                 FailingRegistry.calls += 1
                 raise TimeoutError("unknown CAS outcome")
+        class PreparingRegistry:
+            calls = 0
+            def __init__(self, _ledger):
+                self.ledger = _ledger
+            def get(self, _owner):
+                return None
+            def operator_cas(self, **route):
+                PreparingRegistry.calls += 1
+                return {key: route[key] for key in
+                        ("owner", "connection_hash", "target_id", "key_sha256")} | {
+                            "epoch": 1, "state": "held"}
         with patch.multiple(helper, **pins):
+            self.assertIsNone(helper.read_route(
+                registry_factory=PreparingRegistry, allow_absent=True))
+            with self.assertRaisesRegex(ValueError, "route readback differs"):
+                helper.read_route(registry_factory=PreparingRegistry)
+            self.assertEqual(helper.execute(
+                prepare, registry_factory=PreparingRegistry), {
+                    **{key: prepare["route"][key] for key in
+                       ("owner", "connection_hash", "target_id", "key_sha256")},
+                    "epoch": 1, "state": "held"})
+            with self.assertRaises(FileExistsError):
+                helper.execute(prepare, registry_factory=PreparingRegistry)
             wrong = copy.deepcopy(command)
             wrong["route"]["target_id"] = "other"
             with self.assertRaisesRegex(ValueError, "identity or epoch differs"):
@@ -2034,6 +2058,11 @@ class ReleaseControllerTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 helper.execute(command, registry_factory=FailingRegistry)
         self.assertEqual(FailingRegistry.calls, 1)
+        self.assertEqual(PreparingRegistry.calls, 1)
+        prepare_intent = private_dir / (
+            "operator-" + prepare["route"]["command_id"] + ".intent")
+        self.assertEqual(prepare_intent.read_text().strip(),
+                         hashlib.sha256(release.canonical_json(prepare)).hexdigest())
         intent = private_dir / ("operator-" + command["route"]["command_id"] + ".intent")
         self.assertEqual(intent.read_text().strip(),
                          hashlib.sha256(release.canonical_json(command)).hexdigest())
@@ -2622,7 +2651,8 @@ class ReleaseControllerTests(unittest.TestCase):
                         "maintenance_epoch": 7, "route": route}
             if phase == "hold":
                 identity["activation_journal_sha256"] = "9" * 64
-            prefix = "orch21-v2-hold-" if phase == "hold" else "orch21-v2-"
+            prefix = ("orch21-v2-prepare-" if phase == "prepare"
+                      else "orch21-v2-hold-" if phase == "hold" else "orch21-v2-")
             route["command_id"] = prefix + hashlib.sha256(
                 transport._canonical(identity)).hexdigest()
             return {"schema": "abit.orch21.owner-route-v2.operator-command.v1", **identity}
@@ -2633,6 +2663,8 @@ class ReleaseControllerTests(unittest.TestCase):
                 self.lose_ack = lose_ack
             def read_owner_route(self):
                 return self.row.copy()
+            def read_owner_route_optional(self):
+                return None if self.row is None else self.row.copy()
             def original_cas(self, value):
                 self.calls += 1
                 item = value["route"]
@@ -2651,6 +2683,47 @@ class ReleaseControllerTests(unittest.TestCase):
             actor = transport.SignedV2RouteCas(
                 route=route, release_id=release_id, manifest_sha256=digest,
                 commit=commit, receipts_dir=receipts)
+            prepare_dir = self.root / "prepare-cas-receipts"
+            prepare_dir.mkdir(mode=0o700)
+            fresh_route = Route()
+            fresh_route.row = None
+            prepare_actor = transport.SignedV2RouteCas(
+                route=fresh_route, release_id=release_id, manifest_sha256=digest,
+                commit=commit, receipts_dir=prepare_dir)
+            prepare = command("prepare", 0)
+            wrong_prepare = copy.deepcopy(prepare)
+            wrong_prepare["route"]["expected_epoch"] = 1
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "command identity differs"):
+                prepare_actor.prepare_owner_route(wrong_prepare)
+            self.assertEqual(fresh_route.calls, 0)
+            self.assertTrue(prepare_actor.prepare_owner_route(prepare))
+            self.assertEqual(fresh_route.row, {**base, "epoch": 1, "state": "held"})
+            self.assertEqual(fresh_route.calls, 1)
+            with patch.object(release, "_trusted_key", return_value=public_path):
+                release._v2_verify_command_ack(
+                    prepare_dir, self.root, {"release_id": release_id},
+                    digest, commit, prepare,
+                    {**base, "epoch": 1, "state": "held"}, phase="prepare")
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "intent already exists"):
+                prepare_actor.prepare_owner_route(prepare)
+            self.assertEqual(fresh_route.calls, 1)
+            unknown_prepare_dir = self.root / "unknown-prepare-cas-receipts"
+            unknown_prepare_dir.mkdir(mode=0o700)
+            unknown_prepare_route = Route(lose_ack=True)
+            unknown_prepare_route.row = None
+            unknown_prepare_actor = transport.SignedV2RouteCas(
+                route=unknown_prepare_route, release_id=release_id,
+                manifest_sha256=digest, commit=commit,
+                receipts_dir=unknown_prepare_dir)
+            with self.assertRaisesRegex(TimeoutError, "acknowledgement lost"):
+                unknown_prepare_actor.prepare_owner_route(prepare)
+            self.assertTrue((unknown_prepare_dir / (
+                release_id + ".v2-prepare.intent.json")).is_file())
+            self.assertFalse((unknown_prepare_dir / (
+                release_id + ".v2-prepare.json")).exists())
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "intent already exists"):
+                unknown_prepare_actor.prepare_owner_route(prepare)
+            self.assertEqual(unknown_prepare_route.calls, 1)
             enable = command("enable", 1)
             wrong_id = copy.deepcopy(enable)
             wrong_id["route"]["command_id"] = "orch21-v2-" + "0" * 64

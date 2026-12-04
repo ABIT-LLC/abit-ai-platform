@@ -2823,6 +2823,26 @@ def _v2_equal(actual, expected) -> bool:
         return False
 
 
+def _v2_prepare_command(manifest: dict, digest: str, commit: str,
+                        operator_id: str, maintenance_epoch: int) -> dict:
+    """One original CAS creates the held route in the empty private ledger."""
+    core = verify_v2_release_plan(manifest)["core"]
+    if core["held_route_epoch"] != 1:
+        raise ReleaseBlocked("new owner route must be prepared at epoch zero")
+    route = {
+        "owner": core["owner_id"],
+        "connection_hash": core["connection_hash"],
+        "target_id": core["target_id"],
+        "key_sha256": core["trust"]["signing_public_sha256"],
+        "state": "held", "expected_epoch": 0,
+    }
+    identity = {"release_id": manifest["release_id"], "manifest_sha256": digest,
+                "commit": commit, "operator_id": operator_id,
+                "maintenance_epoch": maintenance_epoch, "route": route}
+    route["command_id"] = "orch21-v2-prepare-" + sha256_bytes(canonical_json(identity))
+    return {"schema": "abit.orch21.owner-route-v2.operator-command.v1", **identity}
+
+
 def _v2_enable_command(manifest: dict, digest: str, commit: str,
                        operator_id: str, maintenance_epoch: int) -> dict:
     plan = verify_v2_release_plan(manifest)

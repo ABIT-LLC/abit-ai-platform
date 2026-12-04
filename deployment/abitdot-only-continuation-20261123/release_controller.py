@@ -1086,6 +1086,35 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             or _v2_source_literal(transport_source, "CORE_OWNER_UID") !=
                plan["core"]["owner_uid"]):
         raise ReleaseBlocked("owner route v2 Core operator transport points outside staged runtime")
+    core_installed_files = {
+        "core_app": (v2_runtime + "/open_webui/owner_route_only.py",
+                     plan["core"]["owner_uid"]),
+        "core_gateway": (v2_runtime + "/open_webui/routers/agentic_owner_gateway.py",
+                         plan["core"]["owner_uid"]),
+        "core_primary": (v2_runtime + "/open_webui/utils/agentic_relay_scope_v2.py",
+                         plan["core"]["owner_uid"]),
+        "core_relay_scope": (v2_runtime + "/open_webui/utils/agentic_relay_scope.py",
+                            plan["core"]["owner_uid"]),
+        "core_erp_runtime": (v2_runtime + "/open_webui/utils/agentic_erp_runtime.py",
+                             plan["core"]["owner_uid"]),
+        "core_worker_runtime": (v2_runtime + "/open_webui/utils/agentic_owner_worker.py",
+                                plan["core"]["owner_uid"]),
+        "core_recovery": (v2_runtime + "/open_webui/utils/agentic_recovery.py",
+                          plan["core"]["owner_uid"]),
+        "core_dot_execution": (v2_runtime + "/open_webui/utils/erp_dot_execution.py",
+                               plan["core"]["owner_uid"]),
+        "core_launcher": ("/srv/abit-dev-linux/abit-ai/deployment/run-owner-route-v2.py",
+                          plan["core"]["owner_uid"]),
+        "core_worker_launcher": (
+            "/srv/abit-dev-linux/abit-ai/deployment/run-owner-worker-v2.py",
+            plan["core"]["owner_uid"]),
+        "core_operator": (plan["core"]["operator_helper_path"],
+                          plan["core"]["owner_uid"]),
+        "core_unit": ("/etc/systemd/system/" + plan["core"]["service"], 0),
+        "core_worker_unit": ("/etc/systemd/system/" + plan["core"]["worker_service"], 0),
+    }
+    if _v2_source_literal(transport_source, "CORE_INSTALLED_FILES") != core_installed_files:
+        raise ReleaseBlocked("owner route v2 fixed Core installed inventory differs")
     guest_runtime_files = {
         "module": plan["guest"]["module_path"],
         "launcher": plan["guest"]["launcher_path"],

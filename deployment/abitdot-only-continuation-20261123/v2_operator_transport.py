@@ -28,6 +28,21 @@ CORE_PYTHON = "/srv/abit-dev-linux/abit-ai/venv/bin/python"
 CORE_RUNTIME = "/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime"
 CORE_PRIVATE_DATA_DIR = "/srv/abit-dev-linux/abit-ai/data/owner-route-v2"
 CORE_OWNER_UID = 999
+CORE_INSTALLED_FILES = {
+    "core_app": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/owner_route_only.py", 999),
+    "core_gateway": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/routers/agentic_owner_gateway.py", 999),
+    "core_primary": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_relay_scope_v2.py", 999),
+    "core_relay_scope": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_relay_scope.py", 999),
+    "core_erp_runtime": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_erp_runtime.py", 999),
+    "core_worker_runtime": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_owner_worker.py", 999),
+    "core_recovery": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_recovery.py", 999),
+    "core_dot_execution": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/erp_dot_execution.py", 999),
+    "core_launcher": ("/srv/abit-dev-linux/abit-ai/deployment/run-owner-route-v2.py", 999),
+    "core_worker_launcher": ("/srv/abit-dev-linux/abit-ai/deployment/run-owner-worker-v2.py", 999),
+    "core_operator": ("/srv/abit-dev-linux/abit-ai/deployment/owner-route-v2-core-operator.py", 999),
+    "core_unit": ("/etc/systemd/system/abit-ai-owner-route-v2.service", 0),
+    "core_worker_unit": ("/etc/systemd/system/abit-ai-owner-worker-v2.service", 0),
+}
 SSH_CONFIG = Path("/srv/abit-dev-linux/.orch21-laldin-route/ssh_config")
 SSH_HOST = "orch21-laldin-erp-guest"
 SSH_OPERATOR_UID = 722237112
@@ -791,7 +806,8 @@ class FixedV2GuestContainerReadback:
 
     def __init__(self, *, route: FixedV2OperatorCommandRoute,
                  release_id: str, manifest_sha256: str, operator_sha256: str,
-                 preimage: dict, candidate_images: dict):
+                 preimage: dict, candidate_images: dict,
+                 release_images: dict, release_containers: dict):
         if (not isinstance(route, FixedV2OperatorCommandRoute)
                 or type(release_id) is not str
                 or _RELEASE_ID.fullmatch(release_id) is None
@@ -800,7 +816,11 @@ class FixedV2GuestContainerReadback:
                 or type(preimage) is not dict
                 or set(preimage) != GUEST_CONTAINER_ROLES
                 or type(candidate_images) is not dict
-                or set(candidate_images) != GUEST_IMAGE_ROLES):
+                or set(candidate_images) != GUEST_IMAGE_ROLES
+                or type(release_images) is not dict
+                or set(release_images) != GUEST_IMAGE_ROLES
+                or type(release_containers) is not dict
+                or set(release_containers) != GUEST_CONTAINER_ROLES):
             raise OperatorRouteDenied("fixed guest image release identity differs")
         for role, value in preimage.items():
             if (type(value) is not dict
@@ -826,6 +846,38 @@ class FixedV2GuestContainerReadback:
                     or any(_SHA256.fullmatch(value[key]) is None
                            for key in ("config_sha256", "rootfs_sha256"))):
                 raise OperatorRouteDenied("fixed guest image pin differs: " + role)
+        for role, item in release_images.items():
+            if (type(item) is not dict
+                    or any(type(item.get(key)) is not str
+                           or _SHA256.fullmatch(item[key]) is None
+                           for key in ("base_sha256", "candidate_sha256",
+                                       "rollback_sha256"))
+                    or item["candidate_sha256"] !=
+                       candidate_images[role]["guest_image_id"][7:]):
+                raise OperatorRouteDenied("fixed guest release image differs: " + role)
+        for role, item in release_containers.items():
+            if (type(item) is not dict
+                    or type(item.get("preimage_id")) is not str
+                    or item["preimage_id"] != preimage[role]["id"]
+                    or type(item.get("preimage_image_sha256")) is not str
+                    or item["preimage_image_sha256"] != preimage[role]["image"][7:]):
+                raise OperatorRouteDenied("fixed guest release container differs: " + role)
+            app_image_role = self._APP_IMAGE_ROLE.get(role)
+            if app_image_role is None:
+                expected_candidate = item["preimage_image_sha256"]
+                expected_rollback = item["preimage_image_sha256"]
+                if item.get("preserved") is not True:
+                    raise OperatorRouteDenied("fixed guest infrastructure preservation differs")
+            else:
+                expected_candidate = release_images[app_image_role]["candidate_sha256"]
+                expected_rollback = release_images[app_image_role]["rollback_sha256"]
+                if (item.get("preserved") is not False
+                        or item["preimage_image_sha256"] !=
+                           release_images[app_image_role]["base_sha256"]):
+                    raise OperatorRouteDenied("fixed guest app preimage differs")
+            if (item.get("candidate_image_sha256") != expected_candidate
+                    or item.get("rollback_image_sha256") != expected_rollback):
+                raise OperatorRouteDenied("fixed guest release candidate differs: " + role)
         self.route = route
         self.release_id = release_id
         self.manifest_sha256 = manifest_sha256
@@ -914,3 +966,63 @@ class FixedV2GuestRuntimeReadback:
             if observed[name]["sha256"] != self.source_sha256[label]:
                 raise OperatorRouteDenied("fixed guest runtime source differs: " + name)
         return observed
+
+
+class FixedV2CoreRuntimeReadback:
+    """Read only exact installed Core route/worker source with fixed paths."""
+
+    def __init__(self, *, source_sha256: dict):
+        if (type(source_sha256) is not dict
+                or any(type(source_sha256.get(label)) is not str
+                       or _SHA256.fullmatch(source_sha256[label]) is None
+                       for label in CORE_INSTALLED_FILES)):
+            raise OperatorRouteDenied("fixed Core runtime source pins are incomplete")
+        self.source_sha256 = {label: source_sha256[label]
+                              for label in CORE_INSTALLED_FILES}
+
+    def read_installed_files(self) -> dict:
+        result = {}
+        for label, (name, expected_uid) in CORE_INSTALLED_FILES.items():
+            path = Path(name)
+            try:
+                if (not path.is_absolute() or path.resolve(strict=True) != path):
+                    raise OperatorRouteDenied("fixed Core runtime path has a symlink: " + label)
+                fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_CLOEXEC", 0))
+                try:
+                    before = os.fstat(fd)
+                    mode = stat.S_IMODE(before.st_mode)
+                    if (not stat.S_ISREG(before.st_mode)
+                            or before.st_uid != expected_uid
+                            or before.st_nlink != 1
+                            or mode & 0o022
+                            or not 0 < mode <= 0o777
+                            or not 0 < before.st_size <= 1024 * 1024):
+                        raise OperatorRouteDenied("fixed Core runtime file custody differs: " + label)
+                    digest = hashlib.sha256()
+                    remaining = before.st_size
+                    while remaining:
+                        block = os.read(fd, min(65536, remaining))
+                        if not block:
+                            raise OperatorRouteDenied("fixed Core runtime file read changed: " + label)
+                        digest.update(block)
+                        remaining -= len(block)
+                    after = os.fstat(fd)
+                    if ((before.st_dev, before.st_ino, before.st_size,
+                         before.st_mtime_ns, before.st_mode, before.st_uid)
+                            != (after.st_dev, after.st_ino, after.st_size,
+                                after.st_mtime_ns, after.st_mode, after.st_uid)
+                            or digest.hexdigest() != self.source_sha256[label]):
+                        raise OperatorRouteDenied("fixed Core runtime source differs: " + label)
+                    result[label] = {
+                        "path": name, "sha256": digest.hexdigest(),
+                        "owner_uid": before.st_uid, "mode": mode,
+                    }
+                finally:
+                    os.close(fd)
+            except (OSError, RuntimeError) as error:
+                if isinstance(error, OperatorRouteDenied):
+                    raise
+                raise OperatorRouteDenied(
+                    "fixed Core runtime file is unavailable: " + label) from error
+        return result

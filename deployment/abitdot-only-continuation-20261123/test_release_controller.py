@@ -184,8 +184,10 @@ def v2_source_bytes(label):
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
         staged = real.read_text()
         assert staged.count("CORE_OWNER_UID = 999") == 1
-        return staged.replace("CORE_OWNER_UID = 999",
-                              "CORE_OWNER_UID = 1000", 1).encode()
+        staged = staged.replace("CORE_OWNER_UID = 999",
+                                "CORE_OWNER_UID = 1000", 1)
+        assert staged.count(", 999)") == 11
+        return staged.replace(", 999)", ", 1000)").encode()
     if label == "core_operator":
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
         staged = real.read_text()
@@ -1069,6 +1071,20 @@ class ReleaseControllerTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(v2_source_bytes(label))
         release.verify_v2_release_sources(value, source)
+        transport_path = repo / release.V2_SOURCE_PATHS["operator_transport"]
+        transport_original = transport_path.read_bytes()
+        transport_changed = transport_original.replace(
+            b"runtime/open_webui/owner_route_only.py",
+            b"runtime/open_webui/unreviewed.py", 1)
+        self.assertNotEqual(transport_original, transport_changed)
+        transport_path.write_bytes(transport_changed)
+        bad_transport = copy.deepcopy(value)
+        bad_transport["owner_route_v2"]["source_sha256"]["operator_transport"] = (
+            hashlib.sha256(transport_changed).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "fixed Core installed inventory differs"):
+            release.verify_v2_release_sources(bad_transport, source)
+        transport_path.write_bytes(transport_original)
         listener_path = repo / release.V2_SOURCE_PATHS["private_proxy_listener"]
         listener_original = listener_path.read_bytes()
         listener_changed = listener_original.replace(
@@ -2415,6 +2431,7 @@ class ReleaseControllerTests(unittest.TestCase):
             }
             for index, role in enumerate(names)
         }
+        preimage["agentic_governance_worker"]["image"] = preimage["backend"]["image"]
         images = {
             role: {
                 "tag": "orch21-" + role,
@@ -2424,8 +2441,34 @@ class ReleaseControllerTests(unittest.TestCase):
             }
             for index, role in enumerate(sorted(transport.GUEST_IMAGE_ROLES))
         }
-        current = copy.deepcopy(preimage)
         app_roles = transport.FixedV2GuestContainerReadback._APP_IMAGE_ROLE
+        release_images = {
+            role: {
+                "base_sha256": preimage[next(
+                    name for name, image_role in app_roles.items()
+                    if image_role == role)]["image"][7:],
+                "candidate_sha256": images[role]["guest_image_id"][7:],
+                "rollback_sha256": preimage[next(
+                    name for name, image_role in app_roles.items()
+                    if image_role == role)]["image"][7:],
+            }
+            for role in transport.GUEST_IMAGE_ROLES
+        }
+        release_containers = {
+            role: {
+                "preimage_id": item["id"],
+                "preimage_image_sha256": item["image"][7:],
+                "candidate_image_sha256": (
+                    release_images[app_roles[role]]["candidate_sha256"]
+                    if role in app_roles else item["image"][7:]),
+                "rollback_image_sha256": (
+                    release_images[app_roles[role]]["rollback_sha256"]
+                    if role in app_roles else item["image"][7:]),
+                "preserved": role not in app_roles,
+            }
+            for role, item in preimage.items()
+        }
+        current = copy.deepcopy(preimage)
         for index, (role, image_role) in enumerate(app_roles.items()):
             current[role]["id"] = f"{index + 200:064x}"
             current[role]["image"] = images[image_role]["guest_image_id"]
@@ -2446,7 +2489,22 @@ class ReleaseControllerTests(unittest.TestCase):
                 operator_sha256="b" * 64,
                 preimage=preimage,
                 candidate_images=images,
+                release_images=release_images,
+                release_containers=release_containers,
             )
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "release candidate differs"):
+                wrong = copy.deepcopy(release_containers)
+                wrong["backend"]["candidate_image_sha256"] = "f" * 64
+                transport.FixedV2GuestContainerReadback(
+                    route=route,
+                    release_id="ABIT-ORCH-21-fixture-12345678",
+                    manifest_sha256="a" * 64,
+                    operator_sha256="b" * 64,
+                    preimage=preimage,
+                    candidate_images=images,
+                    release_images=release_images,
+                    release_containers=wrong)
             self.assertEqual(reader.read_installed()["result_sha256"],
                              receipt["result_sha256"])
             call.assert_called_once_with(
@@ -2469,6 +2527,39 @@ class ReleaseControllerTests(unittest.TestCase):
                 with self.assertRaisesRegex(transport.OperatorRouteDenied,
                                             "replacement differs"):
                     reader.read_installed()
+
+    def test_v2_core_installed_runtime_readback_requires_exact_bytes_and_custody(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_core_runtime_boundary", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        installed = self.root / "installed-core.py"
+        installed.write_bytes(b"approved core bytes\n")
+        installed.chmod(0o600)
+        digest = hashlib.sha256(installed.read_bytes()).hexdigest()
+        with patch.object(transport, "CORE_INSTALLED_FILES",
+                          {"core_app": (str(installed), os.geteuid())}):
+            reader = transport.FixedV2CoreRuntimeReadback(
+                source_sha256={"core_app": digest})
+            self.assertEqual(reader.read_installed_files()["core_app"]["sha256"],
+                             digest)
+            installed.write_bytes(b"changed core bytes\n")
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "source differs"):
+                reader.read_installed_files()
+            installed.write_bytes(b"approved core bytes\n")
+            installed.chmod(0o622)
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "custody differs"):
+                reader.read_installed_files()
+            installed.chmod(0o600)
+            link = self.root / "linked-core.py"
+            link.symlink_to(installed)
+            with patch.object(transport, "CORE_INSTALLED_FILES",
+                              {"core_app": (str(link), os.geteuid())}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "symlink"):
+                    reader.read_installed_files()
 
     def test_v2_root_signed_operator_uses_pinned_unprivileged_guest_ssh(self):
         path = SOURCE.with_name("v2_operator_transport.py")

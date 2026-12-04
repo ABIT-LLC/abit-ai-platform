@@ -247,7 +247,7 @@ V2_RECEIPT_READ_TOKEN_SHA256 = '{sha("receipt_read_token_sha256")}'
         return (f"""from pathlib import Path
 PUBLIC_TRUST_FILE = Path('/srv/abit/config/owner-public.json')
 PUBLIC_TARGET_ID = 'target-fixture'
-PUBLIC_KEY_SHA256 = '{sha("primary_public_pin_sha256")}'
+PUBLIC_KEY_SHA256 = '{V2_SIGNING_PUBLIC_SHA256}'
 RECEIPT_READ_TOKEN_FILE = Path('/srv/abit/config/receipt-token')
 RECEIPT_READ_TOKEN_SHA256 = '{sha("receipt_read_token_sha256")}'
 """).encode()
@@ -406,6 +406,7 @@ def v2_manifest():
     }
     core = value["owner_route_v2"]["core"]
     core["trust"]["signing_public_sha256"] = V2_SIGNING_PUBLIC_SHA256
+    core["trust"]["primary_public_pin_sha256"] = V2_SIGNING_PUBLIC_SHA256
     relay_pin = {"owner": core["owner_id"],
                  "connectionHash": core["connection_hash"],
                  "targetId": core["target_id"],
@@ -781,6 +782,8 @@ class ReleaseControllerTests(unittest.TestCase):
             ("large epoch", lambda m: m["owner_route_v2"]["core"].update(route_epoch=2**63)),
             ("trust reuse", lambda m: m["owner_route_v2"]["core"]["trust"].update(
                 edge_secret_sha256=m["owner_route_v2"]["core"]["trust"]["signing_public_sha256"])),
+            ("public verifier mismatch", lambda m: m["owner_route_v2"]["core"]["trust"].update(
+                primary_public_pin_sha256="f" * 64)),
             ("images", lambda m: m["owner_route_v2"]["images"].pop("frontend")),
             ("image rollback", lambda m: m["owner_route_v2"]["images"]["scheduler"].update(
                 rollback_sha256="0" * 64)),

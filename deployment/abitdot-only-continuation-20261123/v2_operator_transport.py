@@ -2,8 +2,9 @@
 
 Source-only operator transport. The release controller remains held until a
 reviewed action object supplies all signed receipt and readback methods. This
-module cannot sign acknowledgements, switch images, or replay an uncertain
-command. It accepts no caller-selected host, binary, helper or shell command.
+module signs only the one-shot Core CAS acknowledgement after exact route
+readback. It cannot switch images or replay an uncertain command. It accepts
+no caller-selected host, binary, helper or shell command.
 """
 from __future__ import annotations
 
@@ -21,9 +22,9 @@ from cryptography.hazmat.primitives.serialization import (
     Encoding, PublicFormat, load_pem_private_key,
 )
 
-CORE_HELPER = Path("/srv/abit-dev-linux/abit-ai/deployment/linux/abit-ai/owner-route-v2-core-operator.py")
+CORE_HELPER = Path("/srv/abit-dev-linux/abit-ai/deployment/owner-route-v2-core-operator.py")
 CORE_PYTHON = "/srv/abit-dev-linux/abit-ai/venv/bin/python"
-CORE_RUNTIME = "/srv/abit-dev-linux/abit-ai/current/runtime"
+CORE_RUNTIME = "/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime"
 SSH_CONFIG = Path("/srv/abit-dev-linux/.orch21-laldin-route/ssh_config")
 SSH_HOST = "orch21-laldin-erp-guest"
 SSH_KNOWN_HOSTS = Path("/srv/abit-dev-linux/abit-ai/deployment/agentic-orchestration-recovery-20261123/PROMPT_22_PRESERVATION_20261128T165901Z/ORCH21_LALDIN_GUEST_DISCOVERY_20261202/known_hosts")

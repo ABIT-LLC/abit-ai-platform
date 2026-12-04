@@ -683,7 +683,7 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or core["service"] != "abit-ai-owner-route-v2.service"
             or core["worker_service"] != "abit-ai-owner-worker-v2.service"
             or core["operator_helper_path"] !=
-               "/srv/abit-dev-linux/abit-ai/deployment/linux/abit-ai/owner-route-v2-core-operator.py"
+               "/srv/abit-dev-linux/abit-ai/deployment/owner-route-v2-core-operator.py"
             or core["primary_service"] != CORE_SERVICE
             or core["primary_preserved"] is not True
             or not _v2_hash(core["primary_lease_snapshot_sha256"])
@@ -1074,6 +1074,18 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             or _v2_source_literal(transport_source, "OPERATOR_SIGNER_PUBLIC_SHA256") !=
                APPROVED_RECEIPT_KEY_SHA256.get("operator_recovery")):
         raise ReleaseBlocked("owner route v2 Core CAS signer differs from pinned release trust")
+    v2_runtime = "/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime"
+    if (_v2_source_literal(transport_source, "CORE_RUNTIME") != v2_runtime
+            or _v2_source_literal(transport_source, "CORE_HELPER") !=
+               plan["core"]["operator_helper_path"]):
+        raise ReleaseBlocked("owner route v2 Core operator transport points outside staged runtime")
+    worker_launcher = _safe_release_path(repo, V2_SOURCE_PATHS["core_worker_launcher"])
+    if (_v2_source_literal(worker_launcher, "APPROVED_RUNTIME_ROOT") != v2_runtime
+            or _v2_source_literal(worker_launcher, "APPROVED_WORKER_MODULE") !=
+               "open_webui.utils.agentic_owner_worker"
+            or _v2_source_literal(worker_launcher, "APPROVED_WORKER_SOURCE_SHA256") !=
+               plan["source_sha256"]["core_worker_runtime"]):
+        raise ReleaseBlocked("owner route v2 dedicated worker runtime or source pin differs")
     relay_source = _read_regular(
         _safe_release_path(repo, V2_SOURCE_PATHS["relay_module"]),
         1024 * 1024).decode("utf-8")
@@ -1096,19 +1108,24 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
         raise ReleaseBlocked("owner route v2 Relay/Edge source lacks fixed owner route or token")
     # Both separate Core units and launchers must select protocol 2 before
     # importing route-only code. The serving v1 unit is deliberately excluded.
-    for label in ("core_unit", "core_worker_unit"):
+    for label, runner in (("core_unit", "run-owner-route-v2.py"),
+                          ("core_worker_unit", "run-owner-worker-v2.py")):
         unit = _read_regular(_safe_release_path(repo, V2_SOURCE_PATHS[label]),
                              1024 * 1024).decode("utf-8")
-        if unit.splitlines().count("Environment=ABIT_ORCH21_OWNER_ROUTE_PROTOCOL=2") != 1:
-            raise ReleaseBlocked("owner route v2 unit lacks its source-fixed protocol: " + label)
+        for line in ("Environment=ABIT_ORCH21_OWNER_ROUTE_PROTOCOL=2",
+                     "Environment=PYTHONPATH=" + v2_runtime,
+                     "ExecStart=/srv/abit-dev-linux/abit-ai/venv/bin/python "
+                     "/srv/abit-dev-linux/abit-ai/deployment/" + runner):
+            if unit.splitlines().count(line) != 1:
+                raise ReleaseBlocked("owner route v2 unit lacks staged runtime or launcher: " + label)
     launchers = {
         "core_launcher": '"ABIT_ORCH21_OWNER_ROUTE_PROTOCOL": "2",',
-        "core_worker_launcher": 'os.environ["ABIT_ORCH21_OWNER_ROUTE_PROTOCOL"] = "2"',
+        "core_worker_launcher": '"ABIT_ORCH21_OWNER_ROUTE_PROTOCOL": "2",',
     }
     for label, line in launchers.items():
         launcher = _read_regular(_safe_release_path(repo, V2_SOURCE_PATHS[label]),
                                  1024 * 1024).decode("utf-8")
-        if launcher.splitlines().count(("        " if label == "core_launcher" else "    ") + line) != 1:
+        if launcher.splitlines().count("        " + line) != 1:
             raise ReleaseBlocked("owner route v2 launcher lacks its source-fixed protocol: " + label)
     guest_unit = _read_regular(_safe_release_path(repo, V2_SOURCE_PATHS["erp_unit"]),
                                1024 * 1024).decode("utf-8")
@@ -1130,6 +1147,7 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             "APPROVED_OLD_PRIMARY_IDENTITY": core["old_primary_identity"],
             "PRIVATE_WORKER_SCHEMA_ENABLED": True,
             "OWNER_WORKER_ENABLED": True,
+            "EMBEDDED_WORKER_ENABLED": False,
         },
         "core_operator": {
             "APPROVED_LEDGER_PATH": core["ledger_path"],

@@ -218,8 +218,8 @@ application images from exact artifacts, and preserve old Core/v1 channel,
 data containers and historical records.
 
 The release provenance pins the merged `ABIT-LLC/AI_ERPNEXT` main commit
-`56701d2bb128e5f71153908ab88c1f9d7213c91b` and tree
-`21c74856a965645d4b3112e2ddb0cc9852ec0c9e`, plus the exact deployed
+`7788b57f59d986e96aaad76b6813cfd5c4458c90` and tree
+`75abbeb3f973febe365bbacc50979cde68d86f94`, plus the exact deployed
 app commit/tree and signed build ancestry. The existing stop/start `apply_release` and acceptance path reject protocol
 2. The separate controller has a source-held final activation path: it checks
 the already staged private route, Core/WebUI DB and guest journal, writes one
@@ -228,8 +228,10 @@ reads the exact enabled route and deployed identity. Unknown outcomes hold
 without retry. Manual rollback requires a distinct signed release approval,
 holds the new route at the next epoch, stops only new units, preserves the
 latest native POST journal, restores only three ERP application images, and
-checks all eight container roles and old services. The production action
-transport, source pins, completed worker and proxy, signed backup/QA/approval
+checks all eight container roles and old services. The reviewed source now pins a versioned v2 runtime and gives the separate
+worker unit one fail-closed launcher; the route process does not run a second
+worker. These files are still uninstalled on the live host. The production
+action adapter, remaining Core/guest source pins, proxy, signed backup/QA/approval
 receipts, and exact deployed one-result canary remain required before GO.
 
 The route-only unit may be active while the owner route is held, but the
@@ -240,6 +242,7 @@ CAS, writes a durable private intent fence before calling Core's
 `OwnerRouteRegistry.operator_cas`, and refuses a repeated command ID after an
 unknown outcome. `v2_operator_transport.py` uses a fixed `sudo -n -u mcpdev`
 argv and the SHA-pinned Laldin SSH config/host for read-only guest legacy
-channel status. It does not sign operator/QA/release receipts or switch ERP
-images; production `APPROVED_V2_ACTIVATION` remains unset until a reviewed
-full action adapter and exact signed evidence exist.
+channel status. The separate `SignedV2RouteCas` signs only the exact one-shot Core route
+enable/hold acknowledgement after its readback. It does not sign QA/release
+receipts or switch ERP images; production `APPROVED_V2_ACTIVATION` remains
+unset until a reviewed full action adapter and exact signed evidence exist.

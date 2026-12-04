@@ -213,6 +213,7 @@ APPROVED_OWNER_UID = 1000
 APPROVED_OLD_PRIMARY_IDENTITY = {v2_primary_identity()!r}
 PRIVATE_WORKER_SCHEMA_ENABLED = True
 OWNER_WORKER_ENABLED = True
+EMBEDDED_WORKER_ENABLED = False
 EVENT_PATH = '/events/v2'
 EVENT_RECEIPT_PATH = '/events/v2/receipt'
 """).encode()
@@ -306,7 +307,7 @@ def v2_manifest():
             "route_epoch": 2, "held_route_epoch": 1,
             "startup_profile": "owner_route_only",
             "service": "abit-ai-owner-route-v2.service",
-            "operator_helper_path": "/srv/abit-dev-linux/abit-ai/deployment/linux/abit-ai/owner-route-v2-core-operator.py",
+            "operator_helper_path": "/srv/abit-dev-linux/abit-ai/deployment/owner-route-v2-core-operator.py",
             "worker_service": "abit-ai-owner-worker-v2.service",
             "primary_service": release.CORE_SERVICE, "primary_preserved": True,
             "primary_lease_snapshot_sha256": hashlib.sha256(b"leases").hexdigest(),
@@ -993,9 +994,42 @@ class ReleaseControllerTests(unittest.TestCase):
         for label in ("erp_client", "erp_launcher", "erp_stop"):
             self.assertIsNone(release._v2_source_literal(path(label), "APPROVED_OWNER_ID"))
         worker = path("core_worker_launcher").read_text()
-        self.assertIn("raise SystemExit", worker)
+        self.assertIn("route.require_private_worker_boundary()", worker)
+        self.assertIn("asyncio.run(module.OwnerWorker(FastAPI()).run())", worker)
         self.assertNotIn("subprocess", worker)
+        self.assertFalse(release._v2_source_literal(path("core_app"),
+                                                    "EMBEDDED_WORKER_ENABLED"))
         self.assertIsNone(release.APPROVED_CORE_ACTIVATION)
+
+    def test_v2_dedicated_worker_refuses_changed_or_linked_runtime(self):
+        launcher_path = SOURCE.parents[2] / release.V2_SOURCE_PATHS[
+            "core_worker_launcher"]
+        spec = importlib.util.spec_from_file_location("v2_worker_launcher_fixture",
+                                                       launcher_path)
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        runtime = self.root / "worker-runtime"
+        worker_path = runtime / "open_webui/utils/agentic_owner_worker.py"
+        worker_path.parent.mkdir(parents=True)
+        runtime.chmod(0o700)
+        worker_path.write_bytes((SOURCE.parents[2] /
+                                 release.V2_SOURCE_PATHS["core_worker_runtime"]).read_bytes())
+        worker_path.chmod(0o600)
+        with patch.object(launcher, "APPROVED_RUNTIME_ROOT", runtime):
+            self.assertEqual(launcher._pinned_worker_source(), worker_path)
+            worker_path.chmod(0o660)
+            with self.assertRaisesRegex(RuntimeError, "custody changed"):
+                launcher._pinned_worker_source()
+            worker_path.chmod(0o600)
+            worker_path.write_bytes(worker_path.read_bytes() + b"\n")
+            with self.assertRaisesRegex(RuntimeError, "digest changed"):
+                launcher._pinned_worker_source()
+            worker_path.unlink()
+            other = self.root / "other-worker.py"
+            other.write_bytes(b"fixture")
+            worker_path.symlink_to(other)
+            with self.assertRaisesRegex(RuntimeError, "runtime path changed"):
+                launcher._pinned_worker_source()
 
     def test_v2_source_inventory_requires_exact_reviewed_files(self):
         _, source, _, _, _, _ = self.files()
@@ -1073,6 +1107,32 @@ class ReleaseControllerTests(unittest.TestCase):
                     release.ReleaseBlocked, "source pin differs: core_app." + flag):
                 release.verify_v2_release_sources(alternate, source)
             pin_path.write_bytes(original)
+        altered = original.replace(b"EMBEDDED_WORKER_ENABLED = False",
+                                   b"EMBEDDED_WORKER_ENABLED = True", 1)
+        self.assertNotEqual(altered, original)
+        pin_path.write_bytes(altered)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["core_app"] = (
+            hashlib.sha256(altered).hexdigest())
+        with self.assertRaisesRegex(
+                release.ReleaseBlocked,
+                "source pin differs: core_app.EMBEDDED_WORKER_ENABLED"):
+            release.verify_v2_release_sources(alternate, source)
+        pin_path.write_bytes(original)
+        worker_launcher = repo / release.V2_SOURCE_PATHS["core_worker_launcher"]
+        worker_original = worker_launcher.read_bytes()
+        worker_pin = hashlib.sha256((SOURCE.parents[2] /
+                                     release.V2_SOURCE_PATHS["core_worker_runtime"]).read_bytes()).hexdigest()
+        altered = worker_original.replace(worker_pin.encode(), b"0" * 64, 1)
+        self.assertNotEqual(altered, worker_original)
+        worker_launcher.write_bytes(altered)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["core_worker_launcher"] = (
+            hashlib.sha256(altered).hexdigest())
+        with self.assertRaisesRegex(
+                release.ReleaseBlocked, "dedicated worker runtime or source pin differs"):
+            release.verify_v2_release_sources(alternate, source)
+        worker_launcher.write_bytes(worker_original)
         journal_client = repo / release.V2_SOURCE_PATHS["erp_client"]
         journal_original = journal_client.read_bytes()
         altered = journal_original.replace(
@@ -1190,8 +1250,10 @@ class ReleaseControllerTests(unittest.TestCase):
             alternate = copy.deepcopy(value)
             alternate["owner_route_v2"]["source_sha256"][label] = (
                 hashlib.sha256(altered).hexdigest())
+            expected_error = ("staged runtime or launcher" if label in
+                              ("core_unit", "core_worker_unit") else "source-fixed protocol")
             with self.subTest(label=label), self.assertRaisesRegex(
-                    release.ReleaseBlocked, "source-fixed protocol"):
+                    release.ReleaseBlocked, expected_error):
                 release.verify_v2_release_sources(alternate, source)
             staged.write_bytes(original)
         changed = repo / release.V2_SOURCE_PATHS["core_unit"]

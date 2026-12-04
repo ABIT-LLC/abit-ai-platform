@@ -1113,6 +1113,7 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
         unit = _read_regular(_safe_release_path(repo, V2_SOURCE_PATHS[label]),
                              1024 * 1024).decode("utf-8")
         for line in ("Environment=ABIT_ORCH21_OWNER_ROUTE_PROTOCOL=2",
+                     "EnvironmentFile=/etc/abit-ai/orch21-owner-route-v2.env",
                      "Environment=PYTHONPATH=" + v2_runtime,
                      "ExecStart=/srv/abit-dev-linux/abit-ai/venv/bin/python "
                      "/srv/abit-dev-linux/abit-ai/deployment/" + runner):

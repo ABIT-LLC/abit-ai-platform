@@ -24,6 +24,8 @@ def main() -> None:
         "ENABLE_OTEL": "False",
         "ENABLE_VERSION_UPDATE_CHECK": "False",
     })
+    if len(os.getenv("WEBUI_SECRET_KEY", "")) < 32:
+        raise SystemExit("Reviewed private Core secret is unavailable")
     for key in ("REDIS_URL", "WEBSOCKET_REDIS_URL", "WEBSOCKET_MANAGER"):
         os.environ.pop(key, None)
 

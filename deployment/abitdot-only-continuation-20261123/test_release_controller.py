@@ -1001,6 +1001,19 @@ class ReleaseControllerTests(unittest.TestCase):
                                                     "EMBEDDED_WORKER_ENABLED"))
         self.assertIsNone(release.APPROVED_CORE_ACTIVATION)
 
+    def test_v2_core_launchers_require_private_secret_before_import(self):
+        for label in ("core_launcher", "core_worker_launcher"):
+            launcher_path = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
+            spec = importlib.util.spec_from_file_location(
+                "v2_secret_fixture_" + label, launcher_path)
+            launcher = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(launcher)
+            with self.subTest(label=label), patch.dict(
+                    os.environ, {"WEBUI_SECRET_KEY": ""}):
+                with self.assertRaisesRegex(SystemExit,
+                                            "private Core secret is unavailable"):
+                    launcher.main()
+
     def test_v2_dedicated_worker_refuses_changed_or_linked_runtime(self):
         launcher_path = SOURCE.parents[2] / release.V2_SOURCE_PATHS[
             "core_worker_launcher"]
@@ -1254,6 +1267,21 @@ class ReleaseControllerTests(unittest.TestCase):
                               ("core_unit", "core_worker_unit") else "source-fixed protocol")
             with self.subTest(label=label), self.assertRaisesRegex(
                     release.ReleaseBlocked, expected_error):
+                release.verify_v2_release_sources(alternate, source)
+            staged.write_bytes(original)
+        for label in ("core_unit", "core_worker_unit"):
+            staged = repo / release.V2_SOURCE_PATHS[label]
+            original = staged.read_bytes()
+            altered = original.replace(
+                b"EnvironmentFile=/etc/abit-ai/orch21-owner-route-v2.env\n",
+                b"", 1)
+            self.assertNotEqual(altered, original)
+            staged.write_bytes(altered)
+            alternate = copy.deepcopy(value)
+            alternate["owner_route_v2"]["source_sha256"][label] = (
+                hashlib.sha256(altered).hexdigest())
+            with self.subTest(label=label), self.assertRaisesRegex(
+                    release.ReleaseBlocked, "staged runtime or launcher"):
                 release.verify_v2_release_sources(alternate, source)
             staged.write_bytes(original)
         changed = repo / release.V2_SOURCE_PATHS["core_unit"]

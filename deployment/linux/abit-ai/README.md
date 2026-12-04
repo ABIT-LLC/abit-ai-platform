@@ -230,7 +230,9 @@ holds the new route at the next epoch, stops only new units, preserves the
 latest native POST journal, restores only three ERP application images, and
 checks all eight container roles and old services. The reviewed source now pins a versioned v2 runtime and gives the separate
 worker unit one fail-closed launcher; the route process does not run a second
-worker. These files are still uninstalled on the live host. The production
+worker. Both separate Core units require the same root-owned private
+`/etc/abit-ai/orch21-owner-route-v2.env` with a strong `WEBUI_SECRET_KEY`;
+the launchers fail before Core imports when it is missing. These files are still uninstalled on the live host. The production
 action adapter, remaining Core/guest source pins, proxy, signed backup/QA/approval
 receipts, and exact deployed one-result canary remain required before GO.
 

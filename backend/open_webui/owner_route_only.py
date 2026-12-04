@@ -48,6 +48,9 @@ APPROVED_OLD_PRIMARY_IDENTITY = None
 # trust key and path pin below remains unset until signed release activation.
 PRIVATE_WORKER_SCHEMA_ENABLED = True
 OWNER_WORKER_ENABLED = True
+# The dedicated v2 worker unit is the sole polling worker. The route process
+# serves authenticated HTTP/WSS only and never claims an original.
+EMBEDDED_WORKER_ENABLED = False
 PROC_ROOT = Path('/proc')
 
 _REQUIRED_ENV = {
@@ -329,7 +332,7 @@ class OwnerRouteOnlyApp:
                     # Construction may open Core modules; recheck the immutable
                     # ledger snapshot immediately before exposing any route.
                     require_route_only_startup()
-                    if OWNER_WORKER_ENABLED:
+                    if EMBEDDED_WORKER_ENABLED:
                         require_private_worker_boundary()
                         from open_webui.utils.agentic_owner_worker import OwnerWorker
 

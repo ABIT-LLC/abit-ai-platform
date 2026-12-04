@@ -46,6 +46,15 @@ MTLS_FILES = {
     "key": ("/root/orch21-erp-v2-client-key.pem", "/run/secrets/orch21-erp-v2-client-key.pem"),
     "server_ca": ("/root/orch21-erp-v2-server-ca.pem", "/run/secrets/orch21-erp-v2-server-ca.pem"),
 }
+RUNTIME_FILES = {
+    "module": "/srv/erp/channel-v2-separate/erp_channel_client_v2.py",
+    "launcher": "/srv/erp/channel-v2-separate/run_client_v2.py",
+    "stop": "/srv/erp/channel-v2-separate/stop_client_v2.py",
+    "unit": "/etc/systemd/system/abit-erp-agentic-channel-v2.service",
+    "bridge": "/opt/abit-erp-agentic-channel-v2/guest_bridge_forwarder_v2.py",
+    "bridge_unit": "/etc/systemd/system/abit-erp-owner-route-v2-forwarder.service",
+}
+RUNTIME_OWNER_UID = 0
 SCHEMA = "abit.orch21.erp-eight-service-operator.v1"
 ID = re.compile(r"[A-Za-z0-9_.-]{8,80}\Z")
 
@@ -104,6 +113,16 @@ def atomic_intent(path, data, *, first=False):
         os.close(dfd)
 
 
+def require_runtime_pins(manifest):
+    pins = manifest.get("runtime_files")
+    require(type(pins) is dict and set(pins) == set(RUNTIME_FILES)
+            and all(type(value) is str
+                    and re.fullmatch(r"[0-9a-f]{64}", value)
+                    for value in pins.values()),
+            "Guest runtime source inventory incomplete")
+    return pins
+
+
 def load_manifest(args):
     path = Path(args.manifest)
     require(path.is_absolute() and path.parent == Path("/root"), "Manifest path must be private /root")
@@ -119,6 +138,7 @@ def load_manifest(args):
     require(set(manifest.get("images", {})) == {"backend_worker", "scheduler", "frontend"}, "Three image pins incomplete")
     require(manifest.get("journal_path") == str(JOURNAL), "Guest journal path pin changed")
     require(set(manifest.get("mtls", {})) == set(MTLS_FILES), "mTLS file pins incomplete")
+    require_runtime_pins(manifest)
     command_sha = file_sha(Path(__file__))
     require(command_sha == manifest.get("command_sha256"), "Operator source SHA changed")
     return manifest, sha, command_sha
@@ -131,23 +151,24 @@ def api_client():
     return api
 
 
+def container_identity(item):
+    return {
+        "id": item["Id"],
+        "image": item["Image"],
+        "running": item["State"]["Running"] is True,
+        "config_sha256": digest(item["Config"]),
+        "host_sha256": digest(item["HostConfig"]),
+        "mounts": sorted(
+            [m["Type"], m.get("Name") or m.get("Source"), m["Destination"], m["RW"]]
+            for m in item["Mounts"]
+        ),
+        "network": NETWORK if NETWORK in item["NetworkSettings"]["Networks"] else None,
+    }
+
+
 def inventory(api):
-    result = {}
-    for role, name in NAMES.items():
-        item = api.inspect_container(name)
-        result[role] = {
-            "id": item["Id"],
-            "image": item["Image"],
-            "running": item["State"]["Running"] is True,
-            "config_sha256": digest(item["Config"]),
-            "host_sha256": digest(item["HostConfig"]),
-            "mounts": sorted(
-                [m["Type"], m.get("Name") or m.get("Source"), m["Destination"], m["RW"]]
-                for m in item["Mounts"]
-            ),
-            "network": NETWORK if NETWORK in item["NetworkSettings"]["Networks"] else None,
-        }
-    return result
+    return {role: container_identity(api.inspect_container(name))
+            for role, name in NAMES.items()}
 
 
 def mount_identity(item):
@@ -205,6 +226,8 @@ def check_preimage(manifest, actual):
         for field in ("id", "image", "running", "config_sha256", "host_sha256", "mounts", "network"):
             require(actual[role][field] == expected[role][field], "Eight-container preimage changed: " + role + ":" + field)
         require(actual[role]["running"], "Preimage container is not running: " + role)
+    require(canonical(expected) == canonical(actual),
+            "Eight-container preimage shape changed")
     return digest(actual)
 
 
@@ -378,10 +401,46 @@ def install(api, manifest, manifest_sha, command_sha):
 
 
 def readback(api, manifest, manifest_sha, command_sha):
+    """Prove current names are the original one-shot replacements."""
+    release_id = manifest["release_id"]
+    intent_path = Path("/root/orch21-erp-" + release_id + "-install.intent.json")
+    intent, _ = load_install_intent(intent_path)
+    original = manifest["containers"]
+    old_ids = intent.get("old_ids")
+    new_ids = intent.get("new_ids")
+    require(intent.get("schema") == SCHEMA and intent.get("mode") == "install"
+            and intent.get("release_id") == release_id
+            and intent.get("manifest_sha256") == manifest_sha
+            and intent.get("command_sha256") == command_sha
+            and intent.get("preimage_sha256") == digest(original)
+            and intent.get("phase") == "confirmed"
+            and type(old_ids) is dict and set(old_ids) == set(APP_ROLES)
+            and type(new_ids) is dict and set(new_ids) == set(APP_ROLES)
+            and all(type(old_ids[role]) is str
+                    and old_ids[role] == original[role]["id"]
+                    and type(new_ids[role]) is str
+                    and new_ids[role] != old_ids[role]
+                    for role in APP_ROLES)
+            and len(set(new_ids.values())) == len(APP_ROLES),
+            "Original install intent differs")
+    originals = {role: api.inspect_container(old_ids[role])
+                 for role in APP_ROLES}
+    for role, item in originals.items():
+        before = container_identity(item)
+        require(before["running"] is False
+                and {**before, "running": True} == original[role],
+                "Preserved original container differs: " + role)
     current = inventory(api)
+    require(all(current[role]["id"] == new_ids[role] for role in APP_ROLES)
+            and all(current[role] == original[role]
+                    for role in set(NAMES) - set(APP_ROLES))
+            and intent.get("result_sha256") == digest(current),
+            "Installed eight-container result differs")
     images = check_images(api, manifest)
+    mtls = check_mtls_files(manifest)
+    verify_replacements(api, originals, images, current, mtls, release_id)
     return receipt("readback", manifest, manifest_sha, command_sha,
-                   digest(manifest["containers"]), current, images)
+                   digest(original), current, images)
 
 
 def optional_container(api, name):
@@ -642,9 +701,52 @@ def snapshot_journal(manifest, manifest_sha, command_sha):
         tmp.unlink(missing_ok=True)
 
 
+def runtime_read(manifest, manifest_sha, command_sha):
+    """Prove the installed v2 client/bridge bytes directly on the guest."""
+    pins = require_runtime_pins(manifest)
+    observed = {}
+    for name, absolute in RUNTIME_FILES.items():
+        path = Path(absolute)
+        expected = pins[name]
+        require(type(expected) is str and re.fullmatch(r"[0-9a-f]{64}", expected),
+                "Guest runtime source hash pin missing: " + name)
+        require(path.resolve(strict=True) == path, "Guest runtime source path changed: " + name)
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == RUNTIME_OWNER_UID
+                and info.st_nlink == 1 and not (stat.S_IMODE(info.st_mode) & 0o022)
+                and 0 < info.st_size <= 1024 * 1024,
+                "Guest runtime source custody changed: " + name)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            before = os.fstat(fd)
+            require((before.st_dev, before.st_ino, before.st_size) ==
+                    (info.st_dev, info.st_ino, info.st_size),
+                    "Guest runtime source changed before read: " + name)
+            raw = b""
+            while len(raw) < before.st_size:
+                block = os.read(fd, min(65536, before.st_size - len(raw)))
+                require(bool(block), "Guest runtime source read was incomplete: " + name)
+                raw += block
+            after = os.fstat(fd)
+            require((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) ==
+                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns),
+                    "Guest runtime source changed during read: " + name)
+        finally:
+            os.close(fd)
+        actual = hashlib.sha256(raw).hexdigest()
+        require(actual == expected, "Guest runtime source digest changed: " + name)
+        observed[name] = {
+            "path": str(path), "sha256": actual,
+            "owner_uid": info.st_uid, "mode": stat.S_IMODE(info.st_mode),
+        }
+    return receipt("runtime-read", manifest, manifest_sha, command_sha,
+                   digest(manifest["containers"]), {}, {},
+                   journal={"runtime_files": observed})
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("preflight", "install", "rollback", "readback", "snapshot-journal", "journal-read"))
+    parser.add_argument("mode", choices=("preflight", "install", "rollback", "readback", "snapshot-journal", "journal-read", "runtime-read"))
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--manifest-sha256", required=True)
     args = parser.parse_args()
@@ -655,6 +757,9 @@ def main():
         return
     if args.mode == "journal-read":
         print(json.dumps(journal_read(manifest, manifest_sha, command_sha), sort_keys=True))
+        return
+    if args.mode == "runtime-read":
+        print(json.dumps(runtime_read(manifest, manifest_sha, command_sha), sort_keys=True))
         return
     api = api_client()
     if args.mode == "preflight":

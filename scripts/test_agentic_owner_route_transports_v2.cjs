@@ -36,7 +36,7 @@ function inner(body){const v=body.governance_scope;return {protocol_version:1,sc
 function receipt(body){
   const v=inner(body), unsigned=expectedReceipt(v);
   const receipt_hmac_sha256=crypto.createHmac('sha256',EDGE).update('agov-admission-receipt-v2\n'+w.canonical(unsigned)).digest('hex');
-  const binding=sign('binding',{protocol_version:2,owner:OWNER,connection_hash:HASH,target_id:TARGET,route_epoch:EPOCH,session_id:v.submission_proof.gateway_session_id,scope_digest:w.digest(v.scope),admission_digest:w.digest(v),issued_at:Math.floor(Date.now()/1000),key_sha256:keySha});
+  const binding=sign('binding',{protocol_version:2,owner:OWNER,connection_hash:HASH,target_id:TARGET,route_epoch:EPOCH,session_id:v.submission_proof.gateway_session_id,scope_digest:w.digest(v.scope),admission_digest:w.digest(v),issued_at:v.submission_proof.issued_at,key_sha256:keySha});
   return {...unsigned,receipt_hmac_sha256,route_binding:binding};
 }
 const files=fs.mkdtempSync(path.join(os.tmpdir(),'orch21-route-v2-'));
@@ -101,6 +101,7 @@ test('Relay recovers the one original v2 admission after acknowledgement loss wi
     if(routePath==='v2/admit')throw Error('Synthetic lost admission acknowledgement');
     return value;
   });
+  assert.equal(receipt(body).route_binding.binding.issued_at,body.governance_scope.submission_proof.issued_at);
   await assert.rejects(f.adapter.admit(body));
   const recovered=await f.adapter.observe(body);
   assert.deepEqual(recovered.receipt,receipt(body));

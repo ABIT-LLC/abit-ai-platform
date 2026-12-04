@@ -347,6 +347,29 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
                                  'message': 'Approved owner route startup unavailable'}])
         self.assertIsNone(app.inner)
 
+    async def test_route_process_does_not_start_a_second_worker(self):
+        app = route.OwnerRouteOnlyApp()
+        messages = iter(({'type': 'lifespan.startup'},
+                         {'type': 'lifespan.shutdown'}))
+        sent = []
+        async def receive():
+            return next(messages)
+        async def send(value):
+            sent.append(value)
+        inner = SimpleNamespace(state=SimpleNamespace(agentic_execution_tasks=()))
+        with patch.object(route, 'require_route_only_startup',
+                          return_value=Path('/tmp/fixture-ledger')) as guard, \
+             patch.object(route, 'require_private_worker_boundary',
+                          side_effect=AssertionError('route tried to start worker')), \
+             patch.object(route, 'OWNER_WORKER_ENABLED', True), \
+             patch.object(route, 'EMBEDDED_WORKER_ENABLED', False), \
+             patch.object(app, '_build_inner', return_value=inner):
+            await app._lifespan(receive, send)
+        self.assertEqual(guard.call_count, 2)
+        self.assertEqual(sent, [{'type': 'lifespan.startup.complete'},
+                                {'type': 'lifespan.shutdown.complete'}])
+        self.assertIsNone(app.worker_task)
+
     async def test_unstarted_app_denies_every_http_and_websocket(self):
         app = route.OwnerRouteOnlyApp()
         sent = []

@@ -19,7 +19,7 @@ import unittest
 from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat, PrivateFormat, NoEncryption
 
 SOURCE = Path(__file__).with_name("release_controller.py")
 spec = importlib.util.spec_from_file_location("orch21_release_controller", SOURCE)
@@ -180,6 +180,14 @@ def v2_source_bytes(label):
             assert staged.count(old) == 1, (label, name)
             staged = staged.replace(old, name + " = " + repr(value), 1)
         return staged.encode()
+    if label == "operator_transport":
+        real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
+        staged = real.read_text()
+        assert staged.count("CORE_OWNER_UID = 999") == 1
+        staged = staged.replace("CORE_OWNER_UID = 999",
+                                "CORE_OWNER_UID = 1000", 1)
+        assert staged.count(", 999)") == 11
+        return staged.replace(", 999)", ", 1000)").encode()
     if label == "core_operator":
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
         staged = real.read_text()
@@ -193,6 +201,7 @@ def v2_source_bytes(label):
             "APPROVED_HELD_EPOCH": 1,
             "APPROVED_FINAL_EPOCH": 2,
             "APPROVED_RELEASE_ID": "ABIT-ORCH-21-fixture-12345678",
+            "APPROVED_OLD_LEDGER_PATH": "/srv/abit/old-data/agentic-governance.sqlite",
         }
         for name, value in pins.items():
             old = name + " = None"
@@ -213,6 +222,7 @@ APPROVED_OWNER_UID = 1000
 APPROVED_OLD_PRIMARY_IDENTITY = {v2_primary_identity()!r}
 PRIVATE_WORKER_SCHEMA_ENABLED = True
 OWNER_WORKER_ENABLED = True
+EMBEDDED_WORKER_ENABLED = False
 EVENT_PATH = '/events/v2'
 EVENT_RECEIPT_PATH = '/events/v2/receipt'
 """).encode()
@@ -259,9 +269,20 @@ async def require_relay_scope(row, packet, owner_id):
 
 def v2_manifest():
     value = manifest()
+    for legacy_key in ("files", "runtime_root", "preserved_runtime_lineage"):
+        value.pop(legacy_key, None)
     value["execution_architecture"]["owner_route_protocol"] = 2
+    value["execution_architecture"]["release_signoff_mode"] = "owner_delegated_single_operator"
+    value["execution_architecture"]["independent_qa"] = None
     source_hashes = {label: hashlib.sha256(v2_source_bytes(label)).hexdigest()
                      for label in release.V2_SOURCE_PATHS}
+    value["release_authorization"]["signoff_policy"] = {
+        "mode": "owner_delegated_single_operator",
+        "operator_id": release.DELEGATED_V2_OPERATOR_ID,
+        "delegation_source_sha256": source_hashes["signoff_delegation"],
+        "independent_human_review_claimed": False,
+        "runtime_guard_waiver_allowed": False,
+    }
     image_roles = release.V2_ERP_IMAGE_ROLES
     images = {}
     for role in image_roles:
@@ -297,7 +318,7 @@ def v2_manifest():
             "route_epoch": 2, "held_route_epoch": 1,
             "startup_profile": "owner_route_only",
             "service": "abit-ai-owner-route-v2.service",
-            "operator_helper_path": "/srv/abit-dev-linux/abit-ai/deployment/linux/abit-ai/owner-route-v2-core-operator.py",
+            "operator_helper_path": "/srv/abit-dev-linux/abit-ai/deployment/owner-route-v2-core-operator.py",
             "worker_service": "abit-ai-owner-worker-v2.service",
             "primary_service": release.CORE_SERVICE, "primary_preserved": True,
             "primary_lease_snapshot_sha256": hashlib.sha256(b"leases").hexdigest(),
@@ -522,6 +543,8 @@ class ReleaseControllerTests(unittest.TestCase):
                     core["private_webui_db_backup_sha256"],
                 "operator_helper_installed_sha256":
                     plan["source_sha256"]["core_operator"],
+                "held_prepare_ack_sha256": hashlib.sha256(
+                    b"held prepare fixture acknowledgement").hexdigest(),
                 "held_route_row": {
                     "owner": core["owner_id"],
                     "connection_hash": core["connection_hash"],
@@ -625,6 +648,11 @@ class ReleaseControllerTests(unittest.TestCase):
                 "ssh_known_hosts_readback_sha256": guest["ssh_known_hosts_sha256"],
                 "post_journal_private_verified": True,
                 "service_user_exists_verified": True,
+                "runtime_source_readback": {
+                    name: {"path": path, "sha256": source_sha,
+                           "owner_uid": 0, "mode": 0o644}
+                    for name, (path, source_sha) in
+                    release._v2_guest_runtime_files(plan).items()},
                 "operator_installed_sha256": guest["operator_sha256"],
                 "operator_file_uid": 0,
                 "operator_file_mode": 0o600,
@@ -984,9 +1012,55 @@ class ReleaseControllerTests(unittest.TestCase):
         for label in ("erp_client", "erp_launcher", "erp_stop"):
             self.assertIsNone(release._v2_source_literal(path(label), "APPROVED_OWNER_ID"))
         worker = path("core_worker_launcher").read_text()
-        self.assertIn("raise SystemExit", worker)
+        self.assertIn("route.require_private_worker_boundary()", worker)
+        self.assertIn("asyncio.run(module.OwnerWorker(FastAPI()).run())", worker)
         self.assertNotIn("subprocess", worker)
+        self.assertFalse(release._v2_source_literal(path("core_app"),
+                                                    "EMBEDDED_WORKER_ENABLED"))
         self.assertIsNone(release.APPROVED_CORE_ACTIVATION)
+
+    def test_v2_core_launchers_require_private_secret_before_import(self):
+        for label in ("core_launcher", "core_worker_launcher"):
+            launcher_path = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
+            spec = importlib.util.spec_from_file_location(
+                "v2_secret_fixture_" + label, launcher_path)
+            launcher = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(launcher)
+            with self.subTest(label=label), patch.dict(
+                    os.environ, {"WEBUI_SECRET_KEY": ""}):
+                with self.assertRaisesRegex(SystemExit,
+                                            "private Core secret is unavailable"):
+                    launcher.main()
+
+    def test_v2_dedicated_worker_refuses_changed_or_linked_runtime(self):
+        launcher_path = SOURCE.parents[2] / release.V2_SOURCE_PATHS[
+            "core_worker_launcher"]
+        spec = importlib.util.spec_from_file_location("v2_worker_launcher_fixture",
+                                                       launcher_path)
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        runtime = self.root / "worker-runtime"
+        worker_path = runtime / "open_webui/utils/agentic_owner_worker.py"
+        worker_path.parent.mkdir(parents=True)
+        runtime.chmod(0o700)
+        worker_path.write_bytes((SOURCE.parents[2] /
+                                 release.V2_SOURCE_PATHS["core_worker_runtime"]).read_bytes())
+        worker_path.chmod(0o600)
+        with patch.object(launcher, "APPROVED_RUNTIME_ROOT", runtime):
+            self.assertEqual(launcher._pinned_worker_source(), worker_path)
+            worker_path.chmod(0o660)
+            with self.assertRaisesRegex(RuntimeError, "custody changed"):
+                launcher._pinned_worker_source()
+            worker_path.chmod(0o600)
+            worker_path.write_bytes(worker_path.read_bytes() + b"\n")
+            with self.assertRaisesRegex(RuntimeError, "digest changed"):
+                launcher._pinned_worker_source()
+            worker_path.unlink()
+            other = self.root / "other-worker.py"
+            other.write_bytes(b"fixture")
+            worker_path.symlink_to(other)
+            with self.assertRaisesRegex(RuntimeError, "runtime path changed"):
+                launcher._pinned_worker_source()
 
     def test_v2_source_inventory_requires_exact_reviewed_files(self):
         _, source, _, _, _, _ = self.files()
@@ -997,6 +1071,32 @@ class ReleaseControllerTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(v2_source_bytes(label))
         release.verify_v2_release_sources(value, source)
+        transport_path = repo / release.V2_SOURCE_PATHS["operator_transport"]
+        transport_original = transport_path.read_bytes()
+        transport_changed = transport_original.replace(
+            b"runtime/open_webui/owner_route_only.py",
+            b"runtime/open_webui/unreviewed.py", 1)
+        self.assertNotEqual(transport_original, transport_changed)
+        transport_path.write_bytes(transport_changed)
+        bad_transport = copy.deepcopy(value)
+        bad_transport["owner_route_v2"]["source_sha256"]["operator_transport"] = (
+            hashlib.sha256(transport_changed).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "fixed Core installed inventory differs"):
+            release.verify_v2_release_sources(bad_transport, source)
+        transport_path.write_bytes(transport_original)
+        transport_changed = transport_original.replace(
+            b'/opt/abit-dev-linux-mcp/src/gateway.js',
+            b'/opt/abit-dev-linux-mcp/src/unreviewed.js', 1)
+        self.assertNotEqual(transport_original, transport_changed)
+        transport_path.write_bytes(transport_changed)
+        bad_transport = copy.deepcopy(value)
+        bad_transport["owner_route_v2"]["source_sha256"]["operator_transport"] = (
+            hashlib.sha256(transport_changed).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "fixed Relay/Edge installed inventory differs"):
+            release.verify_v2_release_sources(bad_transport, source)
+        transport_path.write_bytes(transport_original)
         listener_path = repo / release.V2_SOURCE_PATHS["private_proxy_listener"]
         listener_original = listener_path.read_bytes()
         listener_changed = listener_original.replace(
@@ -1020,6 +1120,19 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseBlocked, "guest bridge pin differs: LISTEN_PORT"):
             release.verify_v2_release_sources(bad_bridge, source)
         bridge_path.write_bytes(bridge_original)
+        bridge_unit_path = repo / release.V2_SOURCE_PATHS["guest_bridge_forwarder_unit"]
+        bridge_unit_original = bridge_unit_path.read_bytes()
+        bridge_unit_changed = bridge_unit_original.replace(
+            b"User=erp-channel-v2\nGroup=erp-channel-v2\n",
+            b"User=codex\nGroup=codex\n", 1)
+        self.assertNotEqual(bridge_unit_original, bridge_unit_changed)
+        bridge_unit_path.write_bytes(bridge_unit_changed)
+        bad_bridge_unit = copy.deepcopy(value)
+        bad_bridge_unit["owner_route_v2"]["source_sha256"]["guest_bridge_forwarder_unit"] = (
+            hashlib.sha256(bridge_unit_changed).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked, "guest bridge unit differs"):
+            release.verify_v2_release_sources(bad_bridge_unit, source)
+        bridge_unit_path.write_bytes(bridge_unit_original)
         tunnel_path = repo / release.V2_SOURCE_PATHS["ssh_tunnel_unit"]
         tunnel_original = tunnel_path.read_bytes()
         tunnel_changed = tunnel_original.replace(
@@ -1064,6 +1177,32 @@ class ReleaseControllerTests(unittest.TestCase):
                     release.ReleaseBlocked, "source pin differs: core_app." + flag):
                 release.verify_v2_release_sources(alternate, source)
             pin_path.write_bytes(original)
+        altered = original.replace(b"EMBEDDED_WORKER_ENABLED = False",
+                                   b"EMBEDDED_WORKER_ENABLED = True", 1)
+        self.assertNotEqual(altered, original)
+        pin_path.write_bytes(altered)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["core_app"] = (
+            hashlib.sha256(altered).hexdigest())
+        with self.assertRaisesRegex(
+                release.ReleaseBlocked,
+                "source pin differs: core_app.EMBEDDED_WORKER_ENABLED"):
+            release.verify_v2_release_sources(alternate, source)
+        pin_path.write_bytes(original)
+        worker_launcher = repo / release.V2_SOURCE_PATHS["core_worker_launcher"]
+        worker_original = worker_launcher.read_bytes()
+        worker_pin = hashlib.sha256((SOURCE.parents[2] /
+                                     release.V2_SOURCE_PATHS["core_worker_runtime"]).read_bytes()).hexdigest()
+        altered = worker_original.replace(worker_pin.encode(), b"0" * 64, 1)
+        self.assertNotEqual(altered, worker_original)
+        worker_launcher.write_bytes(altered)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["core_worker_launcher"] = (
+            hashlib.sha256(altered).hexdigest())
+        with self.assertRaisesRegex(
+                release.ReleaseBlocked, "dedicated worker runtime or source pin differs"):
+            release.verify_v2_release_sources(alternate, source)
+        worker_launcher.write_bytes(worker_original)
         journal_client = repo / release.V2_SOURCE_PATHS["erp_client"]
         journal_original = journal_client.read_bytes()
         altered = journal_original.replace(
@@ -1147,6 +1286,46 @@ class ReleaseControllerTests(unittest.TestCase):
                 release.ReleaseBlocked, "operator sequence or unknown-outcome hold"):
             release.verify_v2_release_sources(alternate, source)
         operator_contract.write_bytes(contract_original)
+        transport_path = repo / release.V2_SOURCE_PATHS["operator_transport"]
+        transport_original = transport_path.read_bytes()
+        transport_changed = transport_original.replace(
+            release.APPROVED_RECEIPT_KEY_SHA256["operator_recovery"].encode(),
+            b"f" * 64, 1)
+        self.assertNotEqual(transport_changed, transport_original)
+        transport_path.write_bytes(transport_changed)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["operator_transport"] = (
+            hashlib.sha256(transport_changed).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked, "CAS signer differs"):
+            release.verify_v2_release_sources(alternate, source)
+        transport_path.write_bytes(transport_original)
+        changed_transport = transport_original.replace(
+            release.V2_PRIVATE_CORE_DATA_DIR.encode(),
+            b"/srv/abit-dev-linux/abit-ai/data/other-route-v2", 1)
+        self.assertNotEqual(changed_transport, transport_original)
+        transport_path.write_bytes(changed_transport)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["operator_transport"] = (
+            hashlib.sha256(changed_transport).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "Core operator transport points outside staged runtime"):
+            release.verify_v2_release_sources(alternate, source)
+        transport_path.write_bytes(transport_original)
+        core_operator = repo / release.V2_SOURCE_PATHS["core_operator"]
+        core_operator_original = core_operator.read_bytes()
+        changed_operator = core_operator_original.replace(
+            b"/srv/abit/old-data/agentic-governance.sqlite",
+            b"/srv/abit/other-data/agentic-governance.sqlite", 1)
+        self.assertNotEqual(changed_operator, core_operator_original)
+        core_operator.write_bytes(changed_operator)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["core_operator"] = (
+            hashlib.sha256(changed_operator).hexdigest())
+        with self.assertRaisesRegex(
+                release.ReleaseBlocked,
+                "source pin differs: core_operator.APPROVED_OLD_LEDGER_PATH"):
+            release.verify_v2_release_sources(alternate, source)
+        core_operator.write_bytes(core_operator_original)
         for label in ("core_unit", "core_worker_unit",
                       "core_launcher", "core_worker_launcher"):
             staged = repo / release.V2_SOURCE_PATHS[label]
@@ -1168,8 +1347,25 @@ class ReleaseControllerTests(unittest.TestCase):
             alternate = copy.deepcopy(value)
             alternate["owner_route_v2"]["source_sha256"][label] = (
                 hashlib.sha256(altered).hexdigest())
+            expected_error = ("staged runtime or launcher" if label in
+                              ("core_unit", "core_worker_unit") else "source-fixed protocol")
             with self.subTest(label=label), self.assertRaisesRegex(
-                    release.ReleaseBlocked, "source-fixed protocol"):
+                    release.ReleaseBlocked, expected_error):
+                release.verify_v2_release_sources(alternate, source)
+            staged.write_bytes(original)
+        for label in ("core_unit", "core_worker_unit"):
+            staged = repo / release.V2_SOURCE_PATHS[label]
+            original = staged.read_bytes()
+            altered = original.replace(
+                b"EnvironmentFile=/etc/abit-ai/orch21-owner-route-v2.env\n",
+                b"", 1)
+            self.assertNotEqual(altered, original)
+            staged.write_bytes(altered)
+            alternate = copy.deepcopy(value)
+            alternate["owner_route_v2"]["source_sha256"][label] = (
+                hashlib.sha256(altered).hexdigest())
+            with self.subTest(label=label), self.assertRaisesRegex(
+                    release.ReleaseBlocked, "staged runtime or launcher"):
                 release.verify_v2_release_sources(alternate, source)
             staged.write_bytes(original)
         changed = repo / release.V2_SOURCE_PATHS["core_unit"]
@@ -1312,6 +1508,17 @@ class ReleaseControllerTests(unittest.TestCase):
                 candidate[kind][section][key] = wrong
                 with self.assertRaises(release.ReleaseBlocked):
                     release.verify_v2_release_readbacks(candidate, value)
+        for name, mutation in (
+                ("source bytes", {"sha256": "0" * 64}),
+                ("file owner", {"owner_uid": 1000}),
+                ("writable file", {"mode": 0o666}),
+                ("wrong path", {"path": "/tmp/unreviewed"})):
+            with self.subTest(name="guest runtime " + name):
+                candidate = copy.deepcopy(receipts)
+                candidate["erp_channel_client"]["owner_route_v2_readback"][
+                    "runtime_source_readback"]["module"].update(mutation)
+                with self.assertRaises(release.ReleaseBlocked):
+                    release.verify_v2_release_readbacks(candidate, value)
         for key, wrong in (
             ("route_installed_verified", False),
             ("secret_installed_verified", False),
@@ -1422,10 +1629,8 @@ class ReleaseControllerTests(unittest.TestCase):
                                       if key != "original_receipt_sha256"}, value, required)
 
     def test_v2_preflight_holds_before_receipts_when_source_units_are_absent(self):
-        base, source, _, _, _, _ = self.files()
+        _, source, _, _, _, _ = self.files()
         value = v2_manifest()
-        value["runtime_root"] = base["runtime_root"]
-        value["files"] = base["files"]
         staged_client = source.parents[1] / release.CHANNEL_CLIENT_SOURCE
         self.assertEqual(staged_client.read_bytes(), CHANNEL_BYTES)
         path, digest = self.package(value)
@@ -1437,10 +1642,8 @@ class ReleaseControllerTests(unittest.TestCase):
                             for item in result["blockers"]))
 
     def test_v2_preflight_cannot_use_old_core_adapter_even_with_all_source_staged(self):
-        base, source, _, _, _, _ = self.files()
+        _, source, _, _, _, _ = self.files()
         value = v2_manifest()
-        value["runtime_root"] = base["runtime_root"]
-        value["files"] = base["files"]
         repo = source.parents[1]
         for label, rel in release.V2_SOURCE_PATHS.items():
             path = repo / rel
@@ -1449,18 +1652,19 @@ class ReleaseControllerTests(unittest.TestCase):
         path, digest = self.package(value)
         with patch.object(release, "verify_source_identity",
                           return_value=value["worktree"]["head"]), \
-             patch.object(release, "APPROVED_CORE_ACTIVATION", object()):
+             patch.object(release, "APPROVED_CORE_ACTIVATION", object()), \
+             patch.object(release.ManifestFileApplier, "validate_plan",
+                          side_effect=AssertionError("legacy file plan used")):
             result = release.preflight(path, digest, self.root, self.root, source,
                                        check_services=False)
         self.assertFalse(result["ready"])
+        self.assertNotIn("legacy file plan used", result["blockers"])
         self.assertIn("approved separate owner-route v2 activation/rollback adapter is unavailable",
                       result["blockers"])
 
     def v2_activation_fixture(self):
-        base, source, _, _, _, _ = self.files()
+        _, source, _, _, _, _ = self.files()
         value = v2_manifest()
-        value["runtime_root"] = base["runtime_root"]
-        value["files"] = base["files"]
         repo = source.parents[1]
         for label, rel in release.V2_SOURCE_PATHS.items():
             staged = repo / rel
@@ -1479,6 +1683,32 @@ class ReleaseControllerTests(unittest.TestCase):
         trust, private, _ = self.pinned_trust()
         core = value["owner_route_v2"]["core"]
         guest = value["owner_route_v2"]["guest"]
+        prepare = release._v2_prepare_command(
+            value, digest, value["worktree"]["head"], "operator-fixture", 7)
+        prepare_ack = {
+            "schema": "abit.dot-only.release-receipt.v1",
+            "kind": "operator_recovery", "status": "accepted",
+            "manifest_sha256": digest, "commit": value["worktree"]["head"],
+            "release_id": value["release_id"],
+            "attestation_type": "v2_owner_route_prepare_ack",
+            "command_sha256": hashlib.sha256(
+                release.canonical_json(prepare)).hexdigest(),
+            "command_id": prepare["route"]["command_id"],
+            "resulting_route": receipts["operator_recovery"][
+                "owner_route_v2_readback"]["held_route_row"],
+            "original_request_replayed": False,
+        }
+        prepare_envelope = {
+            "receipt": prepare_ack,
+            "signature": base64.b64encode(
+                private["operator_recovery"].sign(
+                    release.canonical_json(prepare_ack))).decode(),
+        }
+        prepare_bytes = release.canonical_json(prepare_envelope) + b"\n"
+        (receipts_dir / (value["release_id"] + ".v2-prepare.json")).write_bytes(
+            prepare_bytes)
+        receipts["operator_recovery"]["owner_route_v2_readback"][
+            "held_prepare_ack_sha256"] = hashlib.sha256(prepare_bytes).hexdigest()
         expected_journal = release._v2_guest_journal_baseline(
             guest, receipts["erp_channel_client"]["owner_route_v2_readback"])
 
@@ -1489,6 +1719,16 @@ class ReleaseControllerTests(unittest.TestCase):
                 self.enable_count = 0
                 self.lose_ack = lose_ack
                 self.commands = []
+                self.services = {
+                    core["service"]: "active",
+                    core["worker_service"]: "active",
+                    "abit-ai-owner-route-v2-ssh-tunnel.service": "active",
+                    guest["service"]: "active",
+                    "abit-erp-owner-route-v2-forwarder.service": "active",
+                }
+
+            def read_new_v2_services(self):
+                return self.services.copy()
 
             def read_old_primary_identity(self):
                 return copy.deepcopy(core["old_primary_identity"])
@@ -1544,6 +1784,30 @@ class ReleaseControllerTests(unittest.TestCase):
 
         return value, path, digest, source, receipts_dir, trust, private, receipts, Actions
 
+    def test_v2_activation_rejects_inactive_guest_before_any_cas(self):
+        value, path, digest, source, receipts_dir, trust, private, receipts, Actions = (
+            self.v2_activation_fixture())
+        actions = Actions()
+        guest_service = value["owner_route_v2"]["guest"]["service"]
+        actions.services[guest_service] = "inactive"
+        with patch.object(release, "APPROVED_V2_ACTIVATION", actions), \
+             patch.object(release, "preflight", return_value={
+                 "ready": True, "commit": value["worktree"]["head"], "blockers": []}), \
+             patch.object(release, "verify_source_identity",
+                          return_value=value["worktree"]["head"]), \
+             patch.object(release, "_verify_required_receipts",
+                          return_value=(receipts, [])), \
+             patch.object(release, "_trusted_key",
+                          return_value=trust / "operator_recovery.pem"):
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "services are not all active before CAS"):
+                release.apply_v2_release(
+                    path, digest, receipts_dir, trust, source,
+                    actions=actions, check_services=False)
+        self.assertEqual(actions.enable_count, 0)
+        self.assertFalse((receipts_dir / (
+            value["release_id"] + ".v2-activation.journal.jsonl")).exists())
+
     def test_v2_activation_requires_signed_original_cas_and_live_readback(self):
         value, path, digest, source, receipts_dir, trust, private, receipts, Actions = (
             self.v2_activation_fixture())
@@ -1572,6 +1836,150 @@ class ReleaseControllerTests(unittest.TestCase):
             "v2_deployed_pending_canary",
         ])
 
+    def test_v2_acceptance_requires_signed_journal_and_one_original_result(self):
+        value, path, digest, source, receipts_dir, trust, private, receipts, Actions = (
+            self.v2_activation_fixture())
+        actions = Actions()
+        commit = value["worktree"]["head"]
+        core = value["owner_route_v2"]["core"]
+        receipts["dot_scope"] = {
+            "job_id": "job-fixture", "invocation_id": "inv-fixture",
+            "account_id": hashlib.sha256(b"owner-account").hexdigest(),
+        }
+        rows = {"rows_sha256": hashlib.sha256(b"guest-rows").hexdigest(),
+                "row_counts": {"prepared": 0, "sent": 0,
+                               "confirmed": 1, "uncertain": 0}}
+        actions.read_guest_post_journal_rows = lambda: copy.deepcopy(rows)
+
+        def sign(kind, receipt, filename):
+            envelope = {"receipt": receipt, "signature": base64.b64encode(
+                private[kind].sign(release.canonical_json(receipt))).decode()}
+            (receipts_dir / filename).write_text(json.dumps(envelope))
+
+        with patch.object(release, "APPROVED_V2_ACTIVATION", actions), \
+             patch.object(release, "preflight", return_value={
+                 "ready": True, "commit": commit, "blockers": []}), \
+             patch.object(release, "verify_source_identity", return_value=commit), \
+             patch.object(release, "_verify_required_receipts",
+                          return_value=(receipts, [])), \
+             patch.object(release, "_trusted_key",
+                          side_effect=lambda _root, kind: trust / (kind + ".pem")):
+            result = release.apply_v2_release(
+                path, digest, receipts_dir, trust, source,
+                actions=actions, check_services=False)
+            self.assertTrue(result["acceptance_pending"])
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "deployment journal receipt is unavailable"):
+                release.verify_v2_acceptance(
+                    path, digest, receipts_dir, trust, source, actions=actions)
+            activation_sha = release.verify_v2_activation_journal(
+                Path(result["journal"]), receipts_dir, trust,
+                value, digest, commit, receipts["operator_recovery"])
+            operator_id, epoch = release.operator_binding(receipts["operator_recovery"])
+            deployment = {
+                "schema": "abit.dot-only.release-receipt.v1",
+                "kind": "operator_recovery", "status": "accepted",
+                "manifest_sha256": digest, "commit": commit,
+                "release_id": value["release_id"], "owner_id": operator_id,
+                "maintenance_epoch": epoch,
+                "attestation_type": "v2_activation_journal",
+                "deployed_commit": commit,
+                "activation_journal_sha256": activation_sha,
+                "original_request_replayed": False,
+            }
+            sign("operator_recovery", deployment, "operator_deployment.json")
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "post-release evidence is unavailable"):
+                release.verify_v2_acceptance(
+                    path, digest, receipts_dir, trust, source, actions=actions)
+            event_sha = receipts["erp_dependencies"]["owner_route_v2_readback"][
+                "event_install"]["route_install_readback_sha256"]
+            erp = {
+                "schema": "abit.dot-only.release-receipt.v1",
+                "kind": "erp_readback", "status": "accepted",
+                "manifest_sha256": digest, "commit": commit,
+                "release_id": value["release_id"], "deployed_commit": commit,
+                "activation_journal_sha256": activation_sha,
+                "original_request_replayed": False,
+                "owner_id": core["owner_id"], "target_id": core["target_id"],
+                "project_id": core["event_project_id"],
+                "reply_account_id": receipts["dot_scope"]["account_id"],
+                "reply_root_id": "reply-root-fixture",
+                "reply_message_id": "reply-message-fixture",
+                "model_reply_sha256": hashlib.sha256(b"model-reply").hexdigest(),
+                "relay_observation_sha256": hashlib.sha256(b"relay-observation").hexdigest(),
+                "owner_account_authenticated_verified": True,
+                "relay_v2_original_observation_verified": True,
+                "edge_v2_original_call_verified": True,
+                "same_original_reply_root_verified": True,
+                "model_reply_count": 1, "additional_send_count": 0,
+                "event_route_install_readback_sha256": event_sha,
+                "event_id": "erp-" + hashlib.sha256(b"first-event").hexdigest(),
+                "project_route_pin_sha256": hashlib.sha256(b"project-route").hexdigest(),
+                "outbox_route_sha256": hashlib.sha256(b"outbox-route").hexdigest(),
+                "outbox_sha256": hashlib.sha256(b"outbox").hexdigest(),
+                "first_event_project_pin_created": True,
+                "outbox_route_choice_pinned": True,
+                "legacy_v1_event_absent": True,
+                "v2_event_ack_verified": True,
+                "route_epoch": core["route_epoch"],
+                "session_id": "session-fixture", "action_key": "action-fixture",
+                "operation": "record_result", "job_id": "job-fixture",
+                "invocation_id": "inv-fixture", "site_id": value["native_erp_site_id"],
+                "deployed_app_commit": value["native_erp_deployment"]["app_commit"],
+                "session_binding_sha256": hashlib.sha256(b"binding").hexdigest(),
+                "packet_sha256": hashlib.sha256(b"packet").hexdigest(),
+                "handoff_sha256": hashlib.sha256(b"handoff").hexdigest(),
+                "result_sha256": hashlib.sha256(b"result").hexdigest(),
+                "original_receipt_sha256": hashlib.sha256(b"original").hexdigest(),
+                "signed_receipt_verified": True,
+                "original_receipt_verified": True, "readback_verified": True,
+                "result_count": 1, "duplicate_count": 0,
+                "guest_post_journal_rows": copy.deepcopy(rows),
+            }
+            successor = {
+                "schema": "abit.dot-only.release-receipt.v1",
+                "kind": "successor", "status": "idle_verified",
+                "manifest_sha256": digest, "commit": commit,
+                "release_id": value["release_id"], "deployed_commit": commit,
+                "activation_journal_sha256": activation_sha,
+                "original_request_replayed": False,
+                "idle_reason": "no eligible successor at canary readback",
+            }
+            sign("erp_readback", erp, "erp_readback.json")
+            sign("successor", successor, "successor.json")
+            accepted = release.verify_v2_acceptance(
+                path, digest, receipts_dir, trust, source, actions=actions)
+            self.assertEqual((accepted["accepted"], accepted["result_count"],
+                              accepted["duplicate_count"]), (True, 1, 0))
+            prepare_path = receipts_dir / (
+                value["release_id"] + ".v2-prepare.json")
+            prepare_bytes = prepare_path.read_bytes()
+            prepare_path.write_bytes(prepare_bytes + b" ")
+            with self.assertRaisesRegex(
+                    release.ReleaseBlocked, "held prepare acknowledgement"):
+                release.verify_v2_acceptance(
+                    path, digest, receipts_dir, trust, source, actions=actions)
+            prepare_path.write_bytes(prepare_bytes)
+            canary_path = receipts_dir / "erp_readback.json"
+            signed_canary = json.loads(canary_path.read_text())
+            canary_path.write_text(json.dumps({**signed_canary, "signature": "A" * 88}))
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "post-release evidence is unavailable"):
+                release.verify_v2_acceptance(
+                    path, digest, receipts_dir, trust, source, actions=actions)
+            sign("erp_readback", erp, "erp_readback.json")
+            sign("erp_readback", {**erp, "duplicate_count": 1}, "erp_readback.json")
+            with self.assertRaisesRegex(release.ReleaseBlocked, "one result"):
+                release.verify_v2_acceptance(
+                    path, digest, receipts_dir, trust, source, actions=actions)
+            sign("erp_readback", erp, "erp_readback.json")
+            rows["row_counts"]["uncertain"] = 1
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "uncertain or changed rows"):
+                release.verify_v2_acceptance(
+                    path, digest, receipts_dir, trust, source, actions=actions)
+
     def test_v2_unknown_cas_holds_without_replay_or_legacy_action(self):
         value, path, digest, source, receipts_dir, trust, private, receipts, Actions = (
             self.v2_activation_fixture())
@@ -1586,7 +1994,9 @@ class ReleaseControllerTests(unittest.TestCase):
              patch.object(release, "verify_source_identity",
                           return_value=value["worktree"]["head"]), \
              patch.object(release, "_verify_required_receipts",
-                          return_value=(receipts, [])):
+                          return_value=(receipts, [])), \
+             patch.object(release, "_trusted_key",
+                          return_value=trust / "operator_recovery.pem"):
             with self.assertRaisesRegex(
                     release.ReleaseBlocked, "no command or native request was replayed"):
                 release.apply_v2_release(
@@ -1645,6 +2055,11 @@ class ReleaseControllerTests(unittest.TestCase):
                 "kind": "release_approval", "status": "approved",
                 "manifest_sha256": digest, "commit": value["worktree"]["head"],
                 "release_id": value["release_id"],
+                "approved_by": value["release_authorization"]["signoff_policy"]["operator_id"],
+                "approved_at": "2026-12-04T12:00:00Z",
+                "signoff_mode": "owner_delegated_single_operator",
+                "delegation_source_sha256": value["release_authorization"]["signoff_policy"]["delegation_source_sha256"],
+                "independent_human_review_claimed": False,
                 "attestation_type": "v2_manual_rollback",
                 "activation_journal_sha256": activation_sha,
                 "owner_id": core["owner_id"], "target_id": core["target_id"],
@@ -1685,6 +2100,8 @@ class ReleaseControllerTests(unittest.TestCase):
         core = value["owner_route_v2"]["core"]
         command = release._v2_enable_command(
             value, "b" * 64, value["worktree"]["head"], "operator-fixture", 1)
+        prepare = release._v2_prepare_command(
+            value, "b" * 64, value["worktree"]["head"], "operator-fixture", 1)
         pins = {
             "APPROVED_LEDGER_PATH": str(ledger), "APPROVED_OWNER_UID": os.geteuid(),
             "APPROVED_OWNER_ID": core["owner_id"],
@@ -1709,7 +2126,29 @@ class ReleaseControllerTests(unittest.TestCase):
             def operator_cas(self, **_route):
                 FailingRegistry.calls += 1
                 raise TimeoutError("unknown CAS outcome")
+        class PreparingRegistry:
+            calls = 0
+            def __init__(self, _ledger):
+                self.ledger = _ledger
+            def get(self, _owner):
+                return None
+            def operator_cas(self, **route):
+                PreparingRegistry.calls += 1
+                return {key: route[key] for key in
+                        ("owner", "connection_hash", "target_id", "key_sha256")} | {
+                            "epoch": 1, "state": "held"}
         with patch.multiple(helper, **pins):
+            self.assertIsNone(helper.read_route(
+                registry_factory=PreparingRegistry, allow_absent=True))
+            with self.assertRaisesRegex(ValueError, "route readback differs"):
+                helper.read_route(registry_factory=PreparingRegistry)
+            self.assertEqual(helper.execute(
+                prepare, registry_factory=PreparingRegistry), {
+                    **{key: prepare["route"][key] for key in
+                       ("owner", "connection_hash", "target_id", "key_sha256")},
+                    "epoch": 1, "state": "held"})
+            with self.assertRaises(FileExistsError):
+                helper.execute(prepare, registry_factory=PreparingRegistry)
             wrong = copy.deepcopy(command)
             wrong["route"]["target_id"] = "other"
             with self.assertRaisesRegex(ValueError, "identity or epoch differs"):
@@ -1719,6 +2158,11 @@ class ReleaseControllerTests(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 helper.execute(command, registry_factory=FailingRegistry)
         self.assertEqual(FailingRegistry.calls, 1)
+        self.assertEqual(PreparingRegistry.calls, 1)
+        prepare_intent = private_dir / (
+            "operator-" + prepare["route"]["command_id"] + ".intent")
+        self.assertEqual(prepare_intent.read_text().strip(),
+                         hashlib.sha256(release.canonical_json(prepare)).hexdigest())
         intent = private_dir / ("operator-" + command["route"]["command_id"] + ".intent")
         self.assertEqual(intent.read_text().strip(),
                          hashlib.sha256(release.canonical_json(command)).hexdigest())
@@ -1779,6 +2223,86 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(capture(), {"prepared": 0, "sent": 0,
                                      "confirmed": 1, "uncertain": 0})
 
+    def test_v2_core_operator_reads_private_and_old_identity_without_live_state(self):
+        helper_path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["core_operator"]
+        spec = importlib.util.spec_from_file_location("v2_core_read_fixture", helper_path)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        owner = os.geteuid()
+        private = self.root / "private"
+        old = self.root / "old"
+        private.mkdir(mode=0o700)
+        old.mkdir(mode=0o700)
+        private.chmod(0o700)
+        ledger = private / "agentic-governance.sqlite"
+        ledger.write_bytes(b"private-ledger")
+        ledger.chmod(0o600)
+        old_ledger = old / "agentic-governance.sqlite"
+        old_ledger.write_bytes(b"old-ledger")
+        old_ledger.chmod(0o600)
+        private_db = private / "webui.db"
+        private_db.write_bytes(b"private-db")
+        private_db.chmod(0o600)
+        old_db = old / "webui.db"
+        old_db.write_bytes(b"old-db")
+        backup = private / "webui.db.backup"
+        backup.write_bytes(b"private-backup")
+        backup.chmod(0o600)
+        launcher = self.root / "run-production.py"
+        launcher.write_bytes(b"reviewed launcher")
+        launcher.chmod(0o644)
+        proc_root = self.root / "proc"
+        proc = proc_root / "123"
+        proc.mkdir(parents=True)
+        (proc / "status").write_text("Uid:\t" + " ".join([str(owner)] * 4) + "\n")
+        python_path = self.root / "python"
+        cmdline = (str(python_path) + "\0" + str(launcher) + "\0").encode()
+        (proc / "cmdline").write_bytes(cmdline)
+        (proc / "stat").write_text(
+            "123 (python) " + " ".join(["S"] + ["1"] * 18 + ["456"]) + "\n")
+        old_mount = proc / "root" / old.relative_to("/")
+        old_mount.mkdir(parents=True)
+        os.link(old_ledger, old_mount / old_ledger.name)
+        os.link(old_db, old_mount / old_db.name)
+        pins = {
+            "APPROVED_LEDGER_PATH": str(ledger),
+            "APPROVED_OWNER_UID": owner,
+            "APPROVED_OWNER_ID": "owner-fixture",
+            "APPROVED_TARGET_ID": "target-fixture",
+            "APPROVED_CONNECTION_HASH": "a" * 64,
+            "APPROVED_KEY_SHA256": "b" * 64,
+            "APPROVED_HELD_EPOCH": 1,
+            "APPROVED_FINAL_EPOCH": 2,
+            "APPROVED_RELEASE_ID": "ABIT-ORCH-21-fixture-12345678",
+            "APPROVED_OLD_LEDGER_PATH": str(old_ledger),
+            "OLD_PRIMARY_LAUNCHER": launcher,
+            "OLD_PRIMARY_PYTHON": python_path,
+            "PROC_ROOT": proc_root,
+        }
+        stack = []
+        try:
+            for name, value in pins.items():
+                patcher = patch.object(helper, name, value)
+                patcher.start()
+                stack.append(patcher)
+            with patch.object(helper.subprocess, "run", return_value=types.SimpleNamespace(
+                    stdout="MainPID=123\nActiveState=active\n", stderr="")):
+                primary = helper.read_old_primary_identity()
+                self.assertEqual(primary["pid"], 123)
+                self.assertEqual(primary["start_ticks"], 456)
+                self.assertEqual(primary["ledger_ino"], old_ledger.stat().st_ino)
+                observed = helper.read_private_webui_db()
+                self.assertEqual(observed["backup_sha256"],
+                                 hashlib.sha256(b"private-backup").hexdigest())
+                self.assertTrue(observed["distinct_inode_verified"])
+                backup.unlink()
+                os.link(private_db, backup)
+                with self.assertRaisesRegex(ValueError, "identity differs"):
+                    helper.read_private_webui_db()
+        finally:
+            for patcher in reversed(stack):
+                patcher.stop()
+
     def test_v2_fixed_operator_transport_uses_only_pinned_argv(self):
         path = SOURCE.with_name("v2_operator_transport.py")
         spec = importlib.util.spec_from_file_location("v2_transport_fixture", path)
@@ -1803,7 +2327,7 @@ class ReleaseControllerTests(unittest.TestCase):
             "schema": "abit.orch21.erp-eight-service-operator.v1",
             "mode": "preflight", "release_id": release_id,
             "manifest_sha256": manifest_sha, "command_sha256": operator_sha,
-            "preimage_sha256": "e" * 64, "result_sha256": "f" * 64,
+            "preimage_sha256": "e" * 64, "result_sha256": "",
             "original_request_replayed": False,
             "image_roles": {role: {} for role in
                             ("backend_worker", "scheduler", "frontend")},
@@ -1811,6 +2335,22 @@ class ReleaseControllerTests(unittest.TestCase):
                 "backend", "agentic_governance_worker", "scheduler", "frontend",
                 "db", "redis_cache", "redis_queue", "websocket")},
             "journal": {},
+        }
+        guest_receipt["result_sha256"] = hashlib.sha256(
+            transport._canonical(guest_receipt["container_roles"])).hexdigest()
+        primary_identity = {
+            "pid": 123, "start_ticks": 456,
+            "cmdline_sha256": "1" * 64, "launcher_sha256": "2" * 64,
+            "ledger_dev": 7, "ledger_ino": 8,
+        }
+        private_db = {
+            "path": transport.CORE_PRIVATE_DATA_DIR + "/webui.db",
+            "old_primary_path": "/srv/abit/old-data/webui.db",
+            "owner_uid": transport.CORE_OWNER_UID, "mode": 0o600,
+            "private_dev": 9, "private_ino": 10,
+            "old_primary_dev": 7, "old_primary_ino": 11,
+            "owner_user_verified": True, "distinct_inode_verified": True,
+            "backup_sha256": "3" * 64,
         }
         def run(argv, **kwargs):
             calls.append((argv, kwargs))
@@ -1820,6 +2360,12 @@ class ReleaseControllerTests(unittest.TestCase):
                         stdout=json.dumps(guest_receipt).encode())
                 return types.SimpleNamespace(returncode=0, stderr=b"",
                     stdout=b"MainPID=3719241\nActiveState=active\n")
+            if argv[-1] == "primary-read":
+                return types.SimpleNamespace(returncode=0, stderr=b"",
+                    stdout=json.dumps(primary_identity).encode())
+            if argv[-1] == "private-db-read":
+                return types.SimpleNamespace(returncode=0, stderr=b"",
+                    stdout=json.dumps(private_db).encode())
             return types.SimpleNamespace(returncode=0, stderr=b"",
                 stdout=b'{"owner":"owner-fixture","connection_hash":"' +
                        b'a' * 64 + b'","target_id":"target-fixture","key_sha256":"' +
@@ -1838,6 +2384,25 @@ class ReleaseControllerTests(unittest.TestCase):
                 "preflight", release_id=release_id,
                 manifest_sha256=manifest_sha,
                 operator_sha256=operator_sha), guest_receipt)
+            original_result_sha256 = guest_receipt["result_sha256"]
+            guest_receipt["result_sha256"] = "f" * 64
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "result digest differs"):
+                fixed.guest_operator(
+                    "preflight", release_id=release_id,
+                    manifest_sha256=manifest_sha, operator_sha256=operator_sha)
+            guest_receipt["result_sha256"] = original_result_sha256
+            self.assertEqual(fixed.read_old_primary_identity(), primary_identity)
+            self.assertEqual(fixed.read_private_webui_db(), private_db)
+            primary_identity["pid"] = 0
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "old primary identity differs"):
+                fixed.read_old_primary_identity()
+            primary_identity["pid"] = 123
+            private_db["distinct_inode_verified"] = False
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "private WebUI readback differs"):
+                fixed.read_private_webui_db()
+            private_db["distinct_inode_verified"] = True
             with self.assertRaisesRegex(transport.OperatorRouteDenied, "identity"):
                 fixed.guest_operator("install;touch /tmp/x", release_id=release_id,
                                      manifest_sha256=manifest_sha,
@@ -1855,6 +2420,7 @@ class ReleaseControllerTests(unittest.TestCase):
             guest_receipt["mode"] = "journal-read"
             guest_receipt["image_roles"] = {}
             guest_receipt["container_roles"] = {}
+            guest_receipt["result_sha256"] = hashlib.sha256(b"{}").hexdigest()
             guest_receipt["journal"] = {
                 "path": transport.GUEST_JOURNAL_PATH,
                 "rows_sha256": "a" * 64,
@@ -1885,11 +2451,931 @@ class ReleaseControllerTests(unittest.TestCase):
             "--manifest /root/orch21-erp-" + release_id + ".json "
             "--manifest-sha256 " + manifest_sha)
         self.assertEqual(calls[2][1]["timeout"], 90)
-        self.assertEqual(calls[4][0][-1],
+        self.assertEqual(calls[4][0][-2:], [str(helper), "primary-read"])
+        self.assertEqual(calls[5][0][-2:], [str(helper), "private-db-read"])
+        self.assertEqual(calls[-2][0][-1],
             "sudo -n python3 -B /root/erp_eight_service_operator.py journal-read "
             "--manifest /root/orch21-erp-" + release_id + ".json "
             "--manifest-sha256 " + manifest_sha)
-        self.assertEqual(len(calls), 6)
+        self.assertEqual(len(calls), 11)
+
+    def test_v2_guest_installed_receipt_is_bound_to_exact_manifest(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_guest_image_boundary", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        names = sorted(transport.GUEST_CONTAINER_ROLES)
+        preimage = {
+            role: {
+                "id": f"{index + 1:064x}",
+                "image": "sha256:" + f"{index + 20:064x}",
+                "running": True,
+                "config_sha256": f"{index + 40:064x}",
+                "host_sha256": f"{index + 60:064x}",
+                "mounts": [],
+                "network": "erpnext-abit_default",
+            }
+            for index, role in enumerate(names)
+        }
+        preimage["agentic_governance_worker"]["image"] = preimage["backend"]["image"]
+        images = {
+            role: {
+                "tag": "orch21-" + role,
+                "guest_image_id": "sha256:" + f"{index + 100:064x}",
+                "config_sha256": f"{index + 120:064x}",
+                "rootfs_sha256": f"{index + 140:064x}",
+            }
+            for index, role in enumerate(sorted(transport.GUEST_IMAGE_ROLES))
+        }
+        app_roles = transport.FixedV2GuestContainerReadback._APP_IMAGE_ROLE
+        release_images = {
+            role: {
+                "base_sha256": preimage[next(
+                    name for name, image_role in app_roles.items()
+                    if image_role == role)]["image"][7:],
+                "candidate_sha256": images[role]["guest_image_id"][7:],
+                "rollback_sha256": preimage[next(
+                    name for name, image_role in app_roles.items()
+                    if image_role == role)]["image"][7:],
+            }
+            for role in transport.GUEST_IMAGE_ROLES
+        }
+        release_containers = {
+            role: {
+                "preimage_id": item["id"],
+                "preimage_image_sha256": item["image"][7:],
+                "candidate_image_sha256": (
+                    release_images[app_roles[role]]["candidate_sha256"]
+                    if role in app_roles else item["image"][7:]),
+                "rollback_image_sha256": (
+                    release_images[app_roles[role]]["rollback_sha256"]
+                    if role in app_roles else item["image"][7:]),
+                "preserved": role not in app_roles,
+            }
+            for role, item in preimage.items()
+        }
+        current = copy.deepcopy(preimage)
+        for index, (role, image_role) in enumerate(app_roles.items()):
+            current[role]["id"] = f"{index + 200:064x}"
+            current[role]["image"] = images[image_role]["guest_image_id"]
+        receipt = {
+            "preimage_sha256": hashlib.sha256(
+                transport._canonical(preimage)).hexdigest(),
+            "image_roles": images,
+            "container_roles": current,
+            "result_sha256": hashlib.sha256(
+                transport._canonical(current)).hexdigest(),
+        }
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        with patch.object(route, "guest_operator", return_value=receipt) as call:
+            reader = transport.FixedV2GuestContainerReadback(
+                route=route,
+                release_id="ABIT-ORCH-21-fixture-12345678",
+                manifest_sha256="a" * 64,
+                operator_sha256="b" * 64,
+                preimage=preimage,
+                candidate_images=images,
+                release_images=release_images,
+                release_containers=release_containers,
+            )
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "release candidate differs"):
+                wrong = copy.deepcopy(release_containers)
+                wrong["backend"]["candidate_image_sha256"] = "f" * 64
+                transport.FixedV2GuestContainerReadback(
+                    route=route,
+                    release_id="ABIT-ORCH-21-fixture-12345678",
+                    manifest_sha256="a" * 64,
+                    operator_sha256="b" * 64,
+                    preimage=preimage,
+                    candidate_images=images,
+                    release_images=release_images,
+                    release_containers=wrong)
+            self.assertEqual(reader.read_installed()["result_sha256"],
+                             receipt["result_sha256"])
+            call.assert_called_once_with(
+                "readback", release_id="ABIT-ORCH-21-fixture-12345678",
+                manifest_sha256="a" * 64, operator_sha256="b" * 64)
+            for field, mutation in (
+                    ("preimage_sha256", "0" * 64),
+                    ("image_roles", {**images, "frontend": {
+                        **images["frontend"], "guest_image_id": "sha256:" + "f" * 64}}),
+                    ("container_roles", {**current, "db": {
+                        **current["db"], "id": "f" * 64}})):
+                changed = {**receipt, field: mutation}
+                with patch.object(route, "guest_operator", return_value=changed):
+                    with self.assertRaises(transport.OperatorRouteDenied):
+                        reader.read_installed()
+            same_old = copy.deepcopy(current)
+            same_old["backend"]["id"] = preimage["backend"]["id"]
+            with patch.object(route, "guest_operator",
+                              return_value={**receipt, "container_roles": same_old}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "replacement differs"):
+                    reader.read_installed()
+            rollback = transport.FixedV2GuestImageRollback(
+                route=route, installed=reader)
+            original_receipt = {
+                **receipt,
+                "container_roles": preimage,
+                "result_sha256": reader.preimage_sha256,
+            }
+            with patch.object(route, "guest_operator",
+                              return_value=original_receipt) as rollback_call:
+                self.assertTrue(rollback.restore_erp_images(release_images))
+                self.assertEqual(rollback.read_restored()["container_roles"],
+                                 preimage)
+                self.assertEqual(rollback_call.call_args_list[0].args,
+                                 ("rollback",))
+                self.assertEqual(rollback_call.call_args_list[1].args,
+                                 ("preflight",))
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "image plan differs"):
+                    rollback.restore_erp_images({
+                        **release_images, "frontend": {
+                            **release_images["frontend"],
+                            "candidate_sha256": "f" * 64}})
+            with patch.object(route, "guest_operator",
+                              return_value={**original_receipt,
+                                            "result_sha256": "f" * 64}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "result differs"):
+                    rollback.read_restored()
+
+    def test_v2_core_installed_runtime_readback_requires_exact_bytes_and_custody(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_core_runtime_boundary", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        installed = self.root / "installed-core.py"
+        installed.write_bytes(b"approved core bytes\n")
+        installed.chmod(0o600)
+        digest = hashlib.sha256(installed.read_bytes()).hexdigest()
+        with patch.object(transport, "CORE_INSTALLED_FILES",
+                          {"core_app": (str(installed), os.geteuid())}):
+            reader = transport.FixedV2CoreRuntimeReadback(
+                source_sha256={"core_app": digest})
+            self.assertEqual(reader.read_installed_files()["core_app"]["sha256"],
+                             digest)
+            installed.write_bytes(b"changed core bytes\n")
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "source differs"):
+                reader.read_installed_files()
+            installed.write_bytes(b"approved core bytes\n")
+            installed.chmod(0o622)
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "custody differs"):
+                reader.read_installed_files()
+            installed.chmod(0o600)
+            link = self.root / "linked-core.py"
+            link.symlink_to(installed)
+            with patch.object(transport, "CORE_INSTALLED_FILES",
+                              {"core_app": (str(link), os.geteuid())}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "symlink"):
+                    reader.read_installed_files()
+
+    def test_v2_deployed_identity_requires_live_core_guest_and_relay_boundaries(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_deployed_boundary", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        core_reader = object.__new__(transport.FixedV2CoreRuntimeReadback)
+        guest_reader = object.__new__(transport.FixedV2GuestRuntimeReadback)
+        image_reader = object.__new__(transport.FixedV2GuestContainerReadback)
+        journal_reader = object.__new__(transport.FixedV2GuestJournalReadback)
+        owner_route = {"owner": "owner-fixture", "state": "enabled",
+                       "epoch": 2}
+        primary = {"pid": 123, "start_ticks": 456}
+        private_db = {"path": "/srv/private/webui.db", "owner_uid": 999}
+        source_hashes = {label: "a" * 64 for label in
+                         transport.CORE_INSTALLED_FILES}
+        expected = {
+            "owner_route": owner_route,
+            "old_primary_identity": primary,
+            "core_service": transport.CORE_V2_SERVICES[0],
+            "core_worker_service": transport.CORE_V2_SERVICES[1],
+            "guest_service": transport.GUEST_V2_SERVICE,
+            "source_sha256": source_hashes,
+        }
+        pins = {
+            "relay_candidate_sha256": "b" * 64,
+            "edge_gateway_candidate_sha256": "c" * 64,
+            "relay_pin_sha256": "d" * 64,
+            "edge_pin_sha256": "e" * 64,
+            "relay_uid": 999, "edge_uid": 997,
+            "installed_files": {
+                path: "1" * 64 for path in
+                transport.RELAY_EDGE_INSTALLED_FILES.values()},
+        }
+        pins["installed_files"][str(transport.RELAY_RUNTIME_FILE)] = pins[
+            "relay_candidate_sha256"]
+        pins["installed_files"][str(transport.EDGE_RUNTIME_FILE)] = pins[
+            "edge_gateway_candidate_sha256"]
+        statuses = {name: "active" for name in
+                    (*transport.CORE_V2_SERVICES, transport.CORE_TUNNEL_SERVICE,
+                     transport.GUEST_V2_SERVICE, transport.GUEST_BRIDGE_SERVICE)}
+        file_hashes = {Path(path): digest for path, digest in
+                       pins["installed_files"].items()}
+        private_hashes = {
+            transport.RELAY_PIN_FILE: pins["relay_pin_sha256"],
+            transport.EDGE_PIN_FILE: pins["edge_pin_sha256"],
+        }
+        with patch.object(route, "read_owner_route", return_value=owner_route), \
+             patch.object(route, "read_old_primary_identity", return_value=primary), \
+             patch.object(route, "read_private_webui_db", return_value=private_db), \
+             patch.object(route, "guest_legacy_channel_status", return_value="active"), \
+             patch.object(route, "read_new_v2_services", return_value=statuses), \
+             patch.object(route, "_unit_status", return_value="active"), \
+             patch.object(route, "_ssh_argv", side_effect=lambda command: [
+                 "ssh-fixture", command]), \
+             patch.object(core_reader, "read_installed_files", return_value={
+                 label: {"sha256": source_hashes[label]} for label in source_hashes}), \
+             patch.object(guest_reader, "read_installed_files", return_value={
+                 label: {} for label in transport.GUEST_RUNTIME_FILES}), \
+             patch.object(image_reader, "read_installed", return_value={
+                 "image_roles": {}, "container_roles": {}, "result_sha256": "f" * 64}), \
+             patch.object(journal_reader, "read_guest_post_journal_rows",
+                          return_value={"row_counts": {"uncertain": 0}}), \
+             patch.object(transport, "_sha", side_effect=file_hashes.get), \
+             patch.object(transport.FixedV2DeploymentReadback, "_owned_sha",
+                          side_effect=lambda path, uid, mode: private_hashes[path]):
+            reader = transport.FixedV2DeploymentReadback(
+                route=route, core_runtime=core_reader, guest_runtime=guest_reader,
+                guest_containers=image_reader, guest_journal=journal_reader,
+                expected_identity=expected, expected_private_db=private_db,
+                relay_edge=pins)
+            self.assertEqual(reader.read_deployed_v2_identity(), expected)
+            with patch.object(route, "read_new_v2_services", return_value={
+                    **statuses, transport.GUEST_V2_SERVICE: "inactive"}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "services are not all active"):
+                    reader.read_deployed_v2_identity()
+            with patch.object(journal_reader, "read_guest_post_journal_rows",
+                              return_value={"row_counts": {"uncertain": 1}}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "guest inventory differs"):
+                    reader.read_deployed_v2_identity()
+            with patch.object(route, "read_owner_route",
+                              return_value={**owner_route, "epoch": 3}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "Core/legacy identity differs"):
+                    reader.read_deployed_v2_identity()
+
+    def test_v2_root_signed_operator_uses_pinned_unprivileged_guest_ssh(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_root_ssh_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        config = self.root / "root-ssh-config"
+        hosts = self.root / "root-known-hosts"
+        for item in (config, hosts):
+            item.write_bytes(b"pinned")
+            item.chmod(0o600)
+        owner_uid = os.geteuid()
+        with patch.object(transport, "SSH_CONFIG", config), \
+             patch.object(transport, "SSH_KNOWN_HOSTS", hosts), \
+             patch.object(transport, "SSH_OPERATOR_UID", owner_uid), \
+             patch.object(transport.os, "geteuid", return_value=0):
+            argv = transport.FixedV2OperatorCommandRoute._ssh_argv("true")
+            self.assertEqual(argv[:4], ["/usr/bin/sudo", "-n", "-u",
+                                        transport.SSH_OPERATOR_USER])
+            self.assertEqual(argv[4:7], ["/usr/bin/ssh", "-F", str(config)])
+            self.assertEqual(argv[-2:], [transport.SSH_HOST, "true"])
+            with patch.object(transport, "SSH_OPERATOR_UID", owner_uid + 1):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "trust file"):
+                    transport.FixedV2OperatorCommandRoute._ssh_argv("true")
+
+    def test_v2_guest_post_install_readback_binds_original_intent_and_containers(self):
+        path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_eight_operator"]
+        spec = importlib.util.spec_from_file_location("v2_guest_install_read_fixture", path)
+        guest = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guest)
+        originals = {}
+        expected = {}
+        current = {}
+        for role in guest.NAMES:
+            old = {
+                "Id": "old-" + role, "Image": "image-" + role,
+                "State": {"Running": False}, "Config": {}, "HostConfig": {},
+                "Mounts": [],
+                "NetworkSettings": {"Networks": {guest.NETWORK: {}}},
+            }
+            originals[old["Id"]] = old
+            expected[role] = {**guest.container_identity(old), "running": True}
+            current[role] = expected[role].copy()
+            if role in guest.APP_ROLES:
+                current[role]["id"] = "new-" + role
+        manifest = {"release_id": "ABIT-ORCH-21-fixture-12345678",
+                    "containers": expected}
+        self.assertEqual(guest.check_preimage(manifest, copy.deepcopy(expected)),
+                         guest.digest(expected))
+        malformed = copy.deepcopy(expected)
+        malformed["backend"]["running"] = 1
+        with self.assertRaisesRegex(RuntimeError, "preimage shape changed"):
+            guest.check_preimage(manifest, malformed)
+        malformed = copy.deepcopy(expected)
+        malformed["backend"]["unreviewed"] = True
+        with self.assertRaisesRegex(RuntimeError, "preimage shape changed"):
+            guest.check_preimage(manifest, malformed)
+        manifest_sha = "a" * 64
+        command_sha = "b" * 64
+        intent = {
+            "schema": guest.SCHEMA, "mode": "install",
+            "release_id": manifest["release_id"],
+            "manifest_sha256": manifest_sha,
+            "command_sha256": command_sha,
+            "preimage_sha256": guest.digest(expected),
+            "phase": "confirmed",
+            "old_ids": {role: expected[role]["id"] for role in guest.APP_ROLES},
+            "new_ids": {role: current[role]["id"] for role in guest.APP_ROLES},
+            "result_sha256": guest.digest(current),
+        }
+        api = types.SimpleNamespace(inspect_container=lambda key: originals[key])
+        with patch.object(guest, "load_install_intent",
+                          return_value=(intent, "c" * 64)), \
+             patch.object(guest, "inventory", return_value=current), \
+             patch.object(guest, "check_images", return_value={}), \
+             patch.object(guest, "check_mtls_files", return_value=[]), \
+             patch.object(guest, "verify_replacements") as replacement:
+            receipt = guest.readback(api, manifest, manifest_sha, command_sha)
+            self.assertEqual(receipt["mode"], "readback")
+            replacement.assert_called_once()
+            intent["result_sha256"] = "0" * 64
+            with self.assertRaisesRegex(RuntimeError, "result differs"):
+                guest.readback(api, manifest, manifest_sha, command_sha)
+            intent["result_sha256"] = guest.digest(current)
+            intent["phase"] = "before:start:frontend"
+            with self.assertRaisesRegex(RuntimeError, "intent differs"):
+                guest.readback(api, manifest, manifest_sha, command_sha)
+            intent["phase"] = "confirmed"
+            originals[expected["backend"]["id"]]["Config"]["drift"] = True
+            with self.assertRaisesRegex(RuntimeError, "original container differs"):
+                guest.readback(api, manifest, manifest_sha, command_sha)
+
+    def test_v2_guest_runtime_readback_proves_installed_bytes_without_docker(self):
+        path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_eight_operator"]
+        spec = importlib.util.spec_from_file_location("v2_guest_runtime_fixture", path)
+        guest = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guest)
+        files = {}
+        pins = {}
+        for name in guest.RUNTIME_FILES:
+            item = self.root / (name + ".py")
+            item.write_bytes(("reviewed-" + name).encode())
+            item.chmod(0o644)
+            files[name] = str(item)
+            pins[name] = hashlib.sha256(item.read_bytes()).hexdigest()
+        manifest = {"release_id": "ABIT-ORCH-21-fixture-12345678",
+                    "containers": {}, "runtime_files": pins}
+        with patch.object(guest, "RUNTIME_FILES", files), \
+             patch.object(guest, "RUNTIME_OWNER_UID", os.geteuid()):
+            self.assertEqual(guest.require_runtime_pins(manifest), pins)
+            with self.assertRaisesRegex(RuntimeError, "inventory incomplete"):
+                guest.require_runtime_pins({**manifest, "runtime_files": {}})
+            with self.assertRaisesRegex(RuntimeError, "inventory incomplete"):
+                guest.require_runtime_pins({
+                    **manifest, "runtime_files": {**pins, "module": "bad"}})
+            receipt = guest.runtime_read(manifest, "a" * 64, "b" * 64)
+            self.assertEqual(receipt["mode"], "runtime-read")
+            self.assertEqual(set(receipt["journal"]["runtime_files"]), set(files))
+            item = Path(files["module"])
+            item.write_bytes(b"drifted")
+            with self.assertRaisesRegex(RuntimeError, "digest changed"):
+                guest.runtime_read(manifest, "a" * 64, "b" * 64)
+            item.write_bytes(b"reviewed-module")
+            target = self.root / "other-runtime.py"
+            target.write_bytes(b"changed")
+            item.unlink()
+            item.symlink_to(target)
+            with self.assertRaisesRegex(RuntimeError, "path changed"):
+                guest.runtime_read(manifest, "a" * 64, "b" * 64)
+
+    def test_v2_service_readback_uses_fixed_core_and_guest_units(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_unit_read_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        config = self.root / "unit-ssh-config"
+        hosts = self.root / "unit-known-hosts"
+        for item in (config, hosts):
+            item.write_bytes(b"pinned")
+            item.chmod(0o600)
+        config_sha = hashlib.sha256(config.read_bytes()).hexdigest()
+        hosts_sha = hashlib.sha256(hosts.read_bytes()).hexdigest()
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        route.ssh_config_sha256 = config_sha
+        calls = []
+        def run(argv, **kwargs):
+            calls.append(argv)
+            state = b"ActiveState=inactive\nMainPID=0\n" if len(calls) == 4 else (
+                b"ActiveState=active\nMainPID=123\n")
+            return types.SimpleNamespace(returncode=0, stderr=b"", stdout=state)
+        with patch.object(transport, "SSH_CONFIG", config), \
+             patch.object(transport, "SSH_KNOWN_HOSTS", hosts), \
+             patch.object(transport, "APPROVED_SSH_KNOWN_HOSTS_SHA256", hosts_sha), \
+             patch.object(transport.subprocess, "run", side_effect=run):
+            observed = route.read_new_v2_services()
+            self.assertEqual(observed, {
+                transport.CORE_V2_SERVICES[0]: "active",
+                transport.CORE_V2_SERVICES[1]: "active",
+                transport.CORE_TUNNEL_SERVICE: "active",
+                transport.GUEST_V2_SERVICE: "inactive",
+                transport.GUEST_BRIDGE_SERVICE: "active",
+            })
+            self.assertEqual([item[-1] for item in calls[:3]],
+                             [*transport.CORE_V2_SERVICES,
+                              transport.CORE_TUNNEL_SERVICE])
+            self.assertEqual(calls[3][-2], transport.SSH_HOST)
+            self.assertIn(transport.GUEST_V2_SERVICE, calls[3][-1])
+            self.assertIn(transport.GUEST_BRIDGE_SERVICE, calls[4][-1])
+            bad = types.SimpleNamespace(returncode=0, stderr=b"",
+                                        stdout=b"ActiveState=active\nMainPID=0\n")
+            with patch.object(transport.subprocess, "run", return_value=bad):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "status differs"):
+                    route.read_new_v2_services()
+
+    def test_v2_new_service_stop_is_one_shot_and_preserves_old_services(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_stop_boundary", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        cas = object.__new__(transport.SignedV2RouteCas)
+        cas.route = route
+        cas.release_id = "ABIT-ORCH-21-fixture-12345678"
+        cas.manifest_sha256 = "a" * 64
+        cas.commit = "b" * 40
+        cas.receipts_dir = self.root
+        held = {"owner": "owner-fixture", "state": "held", "epoch": 3}
+        primary = {"pid": 123, "start_ticks": 456}
+        stopper = transport.FixedV2NewServiceStopper(
+            cas=cas, held_route=held, old_primary=primary)
+        active = {service: "active" for service in stopper.STOP_ORDER}
+        inactive = {service: "inactive" for service in stopper.STOP_ORDER}
+        commands = []
+        def original_stop(argv, **kwargs):
+            commands.append(argv)
+            return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        with patch.object(transport.os, "geteuid", return_value=0), \
+             patch.object(route, "read_owner_route", return_value=held), \
+             patch.object(route, "read_old_primary_identity", return_value=primary), \
+             patch.object(route, "guest_legacy_channel_status", return_value="active"), \
+             patch.object(route, "read_new_v2_services",
+                          side_effect=[active, inactive]), \
+             patch.object(route, "_ssh_argv",
+                          side_effect=lambda remote: ["ssh-fixture", remote]), \
+             patch.object(transport.subprocess, "run", side_effect=original_stop):
+            self.assertTrue(stopper.stop_new_v2_services(stopper.STOP_ORDER))
+        self.assertEqual(len(commands), 5)
+        self.assertEqual(commands[0][-1], transport.CORE_V2_SERVICES[1])
+        self.assertIn(transport.GUEST_V2_SERVICE, commands[1][-1])
+        self.assertIn(transport.GUEST_BRIDGE_SERVICE, commands[2][-1])
+        self.assertEqual(commands[3][-1], transport.CORE_TUNNEL_SERVICE)
+        self.assertEqual(commands[4][-1], transport.CORE_V2_SERVICES[0])
+        intent = self.root / (cas.release_id + ".v2-service-stop.intent.json")
+        self.assertEqual(json.loads(intent.read_text())["services"],
+                         list(stopper.STOP_ORDER))
+        with patch.object(transport.os, "geteuid", return_value=0), \
+             patch.object(route, "read_owner_route", return_value=held), \
+             patch.object(route, "read_old_primary_identity", return_value=primary), \
+             patch.object(route, "guest_legacy_channel_status", return_value="active"), \
+             patch.object(route, "read_new_v2_services", return_value=active), \
+             patch.object(transport.subprocess, "run") as no_replay:
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "intent already exists"):
+                stopper.stop_new_v2_services(stopper.STOP_ORDER)
+            no_replay.assert_not_called()
+        cas2 = object.__new__(transport.SignedV2RouteCas)
+        cas2.route = route
+        cas2.release_id = "ABIT-ORCH-21-fixture-lost-ack"
+        cas2.manifest_sha256 = cas.manifest_sha256
+        cas2.commit = cas.commit
+        cas2.receipts_dir = self.root
+        unknown = transport.FixedV2NewServiceStopper(
+            cas=cas2, held_route=held, old_primary=primary)
+        with patch.object(transport.os, "geteuid", return_value=0), \
+             patch.object(route, "read_owner_route", return_value=held), \
+             patch.object(route, "read_old_primary_identity", return_value=primary), \
+             patch.object(route, "guest_legacy_channel_status", return_value="active"), \
+             patch.object(route, "read_new_v2_services", return_value=active), \
+             patch.object(transport.subprocess, "run",
+                          side_effect=transport.subprocess.TimeoutExpired(
+                              "systemctl", 60)) as timed_out:
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "outcome is unknown"):
+                unknown.stop_new_v2_services(unknown.STOP_ORDER)
+            self.assertEqual(timed_out.call_count, 1)
+        unknown_intent = self.root / (
+            cas2.release_id + ".v2-service-stop.intent.json")
+        self.assertTrue(unknown_intent.is_file())
+        with patch.object(transport.os, "geteuid", return_value=0), \
+             patch.object(route, "read_owner_route", return_value=held), \
+             patch.object(route, "read_old_primary_identity", return_value=primary), \
+             patch.object(route, "guest_legacy_channel_status", return_value="active"), \
+             patch.object(route, "read_new_v2_services", return_value=active), \
+             patch.object(transport.subprocess, "run") as no_replay:
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "intent already exists"):
+                unknown.stop_new_v2_services(unknown.STOP_ORDER)
+            no_replay.assert_not_called()
+
+    def test_v2_adapter_guest_manifest_cross_binds_full_preimage(self):
+        value = v2_manifest()
+        plan = value["owner_route_v2"]
+        guest = plan["guest"]
+        full = {
+            role: {
+                "id": compact["preimage_id"],
+                "image": "sha256:" + compact["preimage_image_sha256"],
+                "running": True, "config_sha256": "a" * 64,
+                "host_sha256": "b" * 64, "mounts": [],
+                "network": "erpnext-abit_default",
+            }
+            for role, compact in plan["containers"].items()
+        }
+        images = {
+            role: {
+                "tag": "orch21-" + role, "config_sha256": "c" * 64,
+                "rootfs_sha256": "d" * 64,
+                "label_role": ("backend-worker" if role == "backend_worker"
+                               else role),
+            }
+            for role in plan["images"]
+        }
+        operator = {
+            "schema": "abit.orch21.erp-eight-service-operator.v1",
+            "release_id": value["release_id"],
+            "source_commit": value["native_erp_deployment"]["app_commit"],
+            "source_tree": value["native_erp_deployment"]["app_tree"],
+            "command_sha256": guest["operator_sha256"],
+            "journal_path": guest["post_journal_path"],
+            "journal_owner_uid": guest["service_uid"],
+            "containers": full, "images": images,
+            "runtime_files": {
+                name: digest for name, (_, digest) in
+                release._v2_guest_runtime_files(plan).items()},
+        }
+        observed, candidates, digest = release._v2_guest_operator_inputs(
+            value, plan, operator)
+        self.assertEqual(observed, full)
+        self.assertEqual(digest, hashlib.sha256(
+            release.canonical_json(full)).hexdigest())
+        self.assertEqual(candidates["frontend"]["guest_image_id"],
+                         "sha256:" + plan["images"]["frontend"]["candidate_sha256"])
+        wrong = copy.deepcopy(operator)
+        wrong["containers"]["db"]["id"] = "f" * 64
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "full container preimage differs"):
+            release._v2_guest_operator_inputs(value, plan, wrong)
+        wrong = copy.deepcopy(operator)
+        wrong["images"]["frontend"]["label_role"] = "scheduler"
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "candidate image pin differs"):
+            release._v2_guest_operator_inputs(value, plan, wrong)
+        wrong = copy.deepcopy(operator)
+        wrong["runtime_files"]["module"] = "f" * 64
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "manifest differs from signed plan"):
+            release._v2_guest_operator_inputs(value, plan, wrong)
+        with patch.object(release.os, "geteuid", return_value=1000):
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "fresh root custody"):
+                release.bind_v2_release_actions(
+                    Path("/missing"), "f" * 64, Path("/missing"),
+                    Path("/missing"), Path("/missing"),
+                    guest_manifest_copy=Path("/missing"),
+                    guest_journal_backup=Path("/missing"))
+
+    def test_v2_release_actions_preserve_snapshot_and_read_restored_state(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_release_actions_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        cas = object.__new__(transport.SignedV2RouteCas)
+        cas.route = route
+        journal = object.__new__(transport.FixedV2GuestJournalReadback)
+        journal.route = route
+        deployed = object.__new__(transport.FixedV2DeploymentReadback)
+        deployed.route = route
+        installed = object.__new__(transport.FixedV2GuestContainerReadback)
+        installed.route = route
+        installed.release_id = "ABIT-ORCH-21-fixture-12345678"
+        installed.manifest_sha256 = "a" * 64
+        installed.operator_sha256 = "b" * 64
+        installed.preimage_sha256 = "c" * 64
+        installed.release_images = {
+            "backend_worker": {"rollback_sha256": "d" * 64}}
+        installed.release_containers = {
+            "backend": {"rollback_image_sha256": "e" * 64}}
+        deployed.guest_containers = installed
+        rollback = object.__new__(transport.FixedV2GuestImageRollback)
+        rollback.route = route
+        rollback.installed = installed
+        stopper = object.__new__(transport.FixedV2NewServiceStopper)
+        stopper.route = route
+        stopper.cas = cas
+        stopper.held_route = {"owner": "owner-fixture",
+                              "state": "held", "epoch": 3}
+        stopper.old_primary = {"pid": 123, "start_ticks": 456}
+        actions = transport.FixedV2ReleaseActions(
+            cas=cas, journal=journal, deployed=deployed,
+            guest_rollback=rollback, stopper=stopper,
+            snapshot_dir=self.root)
+        snapshot = {
+            "rows_sha256": "f" * 64,
+            "row_counts": {"prepared": 0, "sent": 0,
+                           "confirmed": 1, "uncertain": 0}}
+        with patch.object(route, "snapshot_guest_journal",
+                          return_value=snapshot) as original:
+            self.assertEqual(actions.snapshot_latest_guest_post_journal(),
+                             snapshot)
+            original.assert_called_once_with(
+                release_id=installed.release_id,
+                manifest_sha256=installed.manifest_sha256,
+                operator_sha256=installed.operator_sha256,
+                preimage_sha256=installed.preimage_sha256,
+                artifact_dir=self.root)
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "already attempted"):
+                actions.snapshot_latest_guest_post_journal()
+            original.assert_called_once()
+        statuses = {service: "inactive" for service in
+                    transport.FixedV2NewServiceStopper.STOP_ORDER}
+        with patch.object(route, "read_owner_route",
+                          return_value=stopper.held_route), \
+             patch.object(route, "read_old_primary_identity",
+                          return_value=stopper.old_primary), \
+             patch.object(route, "guest_legacy_channel_status",
+                          return_value="active"), \
+             patch.object(route, "read_new_v2_services", return_value=statuses), \
+             patch.object(journal, "read_guest_post_journal_rows",
+                          return_value={"rows_sha256": "f" * 64,
+                                        "row_counts": snapshot["row_counts"]}), \
+             patch.object(rollback, "read_restored", return_value={
+                 "preimage_sha256": "c" * 64}) as restored, \
+             patch.object(rollback, "restore_erp_images",
+                          return_value=True) as restore:
+            self.assertTrue(actions.restore_erp_images(
+                installed.release_images))
+            restore.assert_called_once_with(installed.release_images)
+            observed = actions.read_v2_rollback_state()
+            self.assertTrue(observed["site_records_preserved"])
+            self.assertEqual(observed["guest_post_journal_rows_sha256"],
+                             "f" * 64)
+            restored.assert_called_once()
+            with patch.object(journal, "read_guest_post_journal_rows",
+                              return_value={"rows_sha256": "0" * 64,
+                                            "row_counts": snapshot["row_counts"]}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "post journal changed"):
+                    actions.read_v2_rollback_state()
+
+    def test_v2_transport_rejects_unpinned_guest_runtime_receipt(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_runtime_transport_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        config = self.root / "runtime-ssh-config"
+        hosts = self.root / "runtime-known-hosts"
+        for item in (config, hosts):
+            item.write_bytes(b"pinned")
+            item.chmod(0o600)
+        config_sha = hashlib.sha256(config.read_bytes()).hexdigest()
+        hosts_sha = hashlib.sha256(hosts.read_bytes()).hexdigest()
+        helper = self.root / "runtime-helper.py"
+        helper.write_bytes(b"helper")
+        release_id = "ABIT-ORCH-21-fixture-12345678"
+        receipt = {
+            "schema": transport.GUEST_OPERATOR_SCHEMA,
+            "mode": "runtime-read", "release_id": release_id,
+            "manifest_sha256": "a" * 64,
+            "command_sha256": "b" * 64,
+            "preimage_sha256": "c" * 64,
+            "result_sha256": hashlib.sha256(b"{}").hexdigest(),
+            "original_request_replayed": False,
+            "image_roles": {}, "container_roles": {},
+            "journal": {"runtime_files": {
+                name: {"path": path, "sha256": "d" * 64,
+                       "owner_uid": 0, "mode": 0o644}
+                for name, path in transport.GUEST_RUNTIME_FILES.items()}},
+        }
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        route.ssh_config_sha256 = config_sha
+        def run(argv, **kwargs):
+            return types.SimpleNamespace(returncode=0, stderr=b"",
+                                         stdout=json.dumps(receipt).encode())
+        with patch.object(transport, "SSH_CONFIG", config), \
+             patch.object(transport, "SSH_KNOWN_HOSTS", hosts), \
+             patch.object(transport, "APPROVED_SSH_KNOWN_HOSTS_SHA256", hosts_sha), \
+             patch.object(transport.subprocess, "run", side_effect=run):
+            self.assertEqual(route.guest_operator(
+                "runtime-read", release_id=release_id,
+                manifest_sha256="a" * 64, operator_sha256="b" * 64), receipt)
+            source_hashes = {label: "d" * 64
+                             for label in transport.FixedV2GuestRuntimeReadback._SOURCE_LABELS.values()}
+            reader = transport.FixedV2GuestRuntimeReadback(
+                route=route, release_id=release_id,
+                manifest_sha256="a" * 64, operator_sha256="b" * 64,
+                preimage_sha256="c" * 64, source_sha256=source_hashes)
+            self.assertEqual(set(reader.read_installed_files()),
+                             set(transport.GUEST_RUNTIME_FILES))
+            receipt["journal"]["runtime_files"]["module"]["sha256"] = "e" * 64
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "runtime source differs: module"):
+                reader.read_installed_files()
+            receipt["journal"]["runtime_files"]["module"]["sha256"] = "d" * 64
+            receipt["journal"]["runtime_files"]["module"]["mode"] = 0o666
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "runtime source readback differs"):
+                route.guest_operator(
+                    "runtime-read", release_id=release_id,
+                    manifest_sha256="a" * 64, operator_sha256="b" * 64)
+
+    def test_v2_guest_journal_readback_checks_rows_and_private_backup_bytes(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_journal_read_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        backup = self.root / "guest-post-backup.sqlite"
+        backup.write_bytes(b"stopped-writer-journal")
+        backup.chmod(0o600)
+        backup_sha = hashlib.sha256(backup.read_bytes()).hexdigest()
+        receipt = {
+            "preimage_sha256": "a" * 64,
+            "result_sha256": hashlib.sha256(b"{}").hexdigest(),
+            "journal": {
+                "path": transport.GUEST_JOURNAL_PATH,
+                "rows_sha256": "b" * 64,
+                "row_counts": {"prepared": 0, "sent": 0,
+                               "confirmed": 0, "uncertain": 0},
+                "private_verified": True,
+                "schema_sha256": transport.GUEST_JOURNAL_SCHEMA_SHA256,
+            },
+        }
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        route.guest_operator = lambda mode, **kwargs: receipt
+        reader = transport.FixedV2GuestJournalReadback(
+            route=route, release_id="ABIT-ORCH-21-fixture-12345678",
+            manifest_sha256="c" * 64, operator_sha256="d" * 64,
+            preimage_sha256="a" * 64, backup_path=backup,
+            backup_sha256=backup_sha)
+        self.assertEqual(reader.read_guest_post_journal()["confirmed_count"], 0)
+        self.assertEqual(reader.read_guest_post_journal_rows()["row_counts"],
+                         receipt["journal"]["row_counts"])
+        receipt["journal"]["row_counts"]["confirmed"] = 1
+        self.assertEqual(reader.read_guest_post_journal_rows()["row_counts"]["confirmed"], 1)
+        with self.assertRaisesRegex(transport.OperatorRouteDenied, "not empty"):
+            reader.read_guest_post_journal()
+        receipt["preimage_sha256"] = "0" * 64
+        with self.assertRaisesRegex(transport.OperatorRouteDenied, "readback differs"):
+            reader.read_guest_post_journal_rows()
+        receipt["preimage_sha256"] = "a" * 64
+        backup.write_bytes(b"changed")
+        with self.assertRaisesRegex(transport.OperatorRouteDenied, "readback differs"):
+            reader.read_guest_post_journal_rows()
+
+    def test_v2_signed_route_cas_is_one_shot_and_role_signed(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_signed_cas_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        signer_dir = self.root / "signers"
+        signer_dir.mkdir(mode=0o700)
+        key = Ed25519PrivateKey.generate()
+        signer_path = signer_dir / "operator_recovery.key"
+        signer_path.write_bytes(key.private_bytes(
+            Encoding.PEM, PrivateFormat.PKCS8, NoEncryption()))
+        signer_path.chmod(0o600)
+        public = key.public_key().public_bytes(Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        public_path = self.root / "operator_recovery.pem"
+        public_path.write_bytes(public)
+        release_id = "ABIT-ORCH-21-fixture-12345678"
+        digest, commit = "c" * 64, "a" * 40
+        base = {"owner": "owner-fixture", "connection_hash": "d" * 64,
+                "target_id": "target-fixture", "key_sha256": "e" * 64}
+        def command(phase, epoch):
+            route = {**base, "state": "enabled" if phase == "enable" else "held",
+                     "expected_epoch": epoch}
+            identity = {"release_id": release_id, "manifest_sha256": digest,
+                        "commit": commit, "operator_id": "operator-fixture",
+                        "maintenance_epoch": 7, "route": route}
+            if phase == "hold":
+                identity["activation_journal_sha256"] = "9" * 64
+            prefix = ("orch21-v2-prepare-" if phase == "prepare"
+                      else "orch21-v2-hold-" if phase == "hold" else "orch21-v2-")
+            route["command_id"] = prefix + hashlib.sha256(
+                transport._canonical(identity)).hexdigest()
+            return {"schema": "abit.orch21.owner-route-v2.operator-command.v1", **identity}
+        class Route:
+            def __init__(self, *, lose_ack=False):
+                self.row = {**base, "epoch": 1, "state": "held"}
+                self.calls = 0
+                self.lose_ack = lose_ack
+            def read_owner_route(self):
+                return self.row.copy()
+            def read_owner_route_optional(self):
+                return None if self.row is None else self.row.copy()
+            def original_cas(self, value):
+                self.calls += 1
+                item = value["route"]
+                self.row = {**base, "epoch": item["expected_epoch"] + 1,
+                            "state": item["state"]}
+                if self.lose_ack:
+                    raise TimeoutError("original CAS committed; acknowledgement lost")
+                return self.row.copy()
+        with patch.object(transport, "OPERATOR_SIGNER_PATH", signer_path), \
+             patch.object(transport, "OPERATOR_SIGNER_OWNER_UID", os.getuid()), \
+             patch.object(transport, "OPERATOR_SIGNER_PUBLIC_SHA256",
+                          hashlib.sha256(public).hexdigest()):
+            receipts = self.root / "cas-receipts"
+            receipts.mkdir(mode=0o700)
+            route = Route()
+            actor = transport.SignedV2RouteCas(
+                route=route, release_id=release_id, manifest_sha256=digest,
+                commit=commit, receipts_dir=receipts)
+            prepare_dir = self.root / "prepare-cas-receipts"
+            prepare_dir.mkdir(mode=0o700)
+            fresh_route = Route()
+            fresh_route.row = None
+            prepare_actor = transport.SignedV2RouteCas(
+                route=fresh_route, release_id=release_id, manifest_sha256=digest,
+                commit=commit, receipts_dir=prepare_dir)
+            prepare = command("prepare", 0)
+            wrong_prepare = copy.deepcopy(prepare)
+            wrong_prepare["route"]["expected_epoch"] = 1
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "command identity differs"):
+                prepare_actor.prepare_owner_route(wrong_prepare)
+            self.assertEqual(fresh_route.calls, 0)
+            self.assertTrue(prepare_actor.prepare_owner_route(prepare))
+            self.assertEqual(fresh_route.row, {**base, "epoch": 1, "state": "held"})
+            self.assertEqual(fresh_route.calls, 1)
+            with patch.object(release, "_trusted_key", return_value=public_path):
+                release._v2_verify_command_ack(
+                    prepare_dir, self.root, {"release_id": release_id},
+                    digest, commit, prepare,
+                    {**base, "epoch": 1, "state": "held"}, phase="prepare")
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "intent already exists"):
+                prepare_actor.prepare_owner_route(prepare)
+            self.assertEqual(fresh_route.calls, 1)
+            unknown_prepare_dir = self.root / "unknown-prepare-cas-receipts"
+            unknown_prepare_dir.mkdir(mode=0o700)
+            unknown_prepare_route = Route(lose_ack=True)
+            unknown_prepare_route.row = None
+            unknown_prepare_actor = transport.SignedV2RouteCas(
+                route=unknown_prepare_route, release_id=release_id,
+                manifest_sha256=digest, commit=commit,
+                receipts_dir=unknown_prepare_dir)
+            with self.assertRaisesRegex(TimeoutError, "acknowledgement lost"):
+                unknown_prepare_actor.prepare_owner_route(prepare)
+            self.assertTrue((unknown_prepare_dir / (
+                release_id + ".v2-prepare.intent.json")).is_file())
+            self.assertFalse((unknown_prepare_dir / (
+                release_id + ".v2-prepare.json")).exists())
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "intent already exists"):
+                unknown_prepare_actor.prepare_owner_route(prepare)
+            self.assertEqual(unknown_prepare_route.calls, 1)
+            enable = command("enable", 1)
+            wrong_id = copy.deepcopy(enable)
+            wrong_id["route"]["command_id"] = "orch21-v2-" + "0" * 64
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "command ID differs"):
+                actor.enable_owner_route(wrong_id)
+            self.assertEqual(route.calls, 0)
+            self.assertTrue(actor.enable_owner_route(enable))
+            self.assertEqual(route.calls, 1)
+            with patch.object(release, "_trusted_key", return_value=public_path):
+                release._v2_verify_command_ack(
+                    receipts, self.root,
+                    {"release_id": release_id}, digest, commit, enable,
+                    {**base, "epoch": 2, "state": "enabled"}, phase="enable")
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "intent already exists"):
+                actor.enable_owner_route(enable)
+            self.assertEqual(route.calls, 1)
+            hold = command("hold", 2)
+            self.assertTrue(actor.hold_owner_route(hold))
+            self.assertEqual(route.calls, 2)
+            with patch.object(release, "_trusted_key", return_value=public_path):
+                release._v2_verify_command_ack(
+                    receipts, self.root,
+                    {"release_id": release_id}, digest, commit, hold,
+                    {**base, "epoch": 3, "state": "held"}, phase="hold")
+            unknown_dir = self.root / "unknown-cas-receipts"
+            unknown_dir.mkdir(mode=0o700)
+            unknown_route = Route(lose_ack=True)
+            unknown = transport.SignedV2RouteCas(
+                route=unknown_route, release_id=release_id,
+                manifest_sha256=digest, commit=commit, receipts_dir=unknown_dir)
+            with self.assertRaisesRegex(TimeoutError, "acknowledgement lost"):
+                unknown.enable_owner_route(enable)
+            self.assertTrue((unknown_dir / (release_id + ".v2-enable.intent.json")).is_file())
+            self.assertFalse((unknown_dir / (release_id + ".v2-enable.json")).exists())
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "intent already exists"):
+                unknown.enable_owner_route(enable)
+            self.assertEqual(unknown_route.calls, 1)
 
     def test_v2_guest_snapshot_transport_preserves_binary_and_fails_closed(self):
         path = SOURCE.with_name("v2_operator_transport.py")
@@ -2029,8 +3515,10 @@ class ReleaseControllerTests(unittest.TestCase):
 
     def test_release_trust_requires_exact_pinned_protected_role_keys(self):
         trust, _, pins = self.pinned_trust()
-        with self.assertRaisesRegex(release.ReleaseBlocked, "not pinned"):
-            release._trusted_key(trust, "release_approval")
+        with patch.object(release, "APPROVED_TRUST_DIR", None), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, {}, clear=True):
+            with self.assertRaisesRegex(release.ReleaseBlocked, "not pinned"):
+                release._trusted_key(trust, "release_approval")
         with (
             patch.object(release, "APPROVED_TRUST_DIR", trust),
             patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()),
@@ -2495,6 +3983,21 @@ class ReleaseControllerTests(unittest.TestCase):
             "erp_channel_client": channel_receipt(value),
             "qa": {"decision": "ACCEPTED", "artifact_sha256": "a" * 64},
         }
+        policy = value["release_authorization"].get("signoff_policy")
+        if policy is not None:
+            disclosure = {
+                "delegation_source_sha256": policy["delegation_source_sha256"],
+                "independent_human_review_claimed": False,
+            }
+            fields_by_kind["independent_review"] = {
+                "reviewer_id": policy["operator_id"],
+                "implementer_id": policy["operator_id"],
+                "review_mode": policy["mode"], **disclosure,
+            }
+            fields_by_kind["qa"].update({
+                "qa_operator_id": policy["operator_id"],
+                "signoff_mode": policy["mode"], **disclosure,
+            })
 
         def sign(kind, fields):
             receipt = {"schema": "abit.dot-only.release-receipt.v1", "kind": kind,
@@ -2513,10 +4016,72 @@ class ReleaseControllerTests(unittest.TestCase):
                 approval_fields = {"approved_by": "release-owner",
                                    "approved_at": "2026-11-30T09:00:00Z",
                                    "evidence_envelope_sha256": dict(envelope_hashes)}
+                if policy is not None:
+                    approval_fields.update({
+                        "approved_by": policy["operator_id"],
+                        "signoff_mode": policy["mode"],
+                        "delegation_source_sha256": policy["delegation_source_sha256"],
+                        "independent_human_review_claimed": False,
+                    })
                 sign(kind, approval_fields)
             else:
                 envelope_hashes[kind] = sign(kind, fields_by_kind[kind])
         return sign, fields_by_kind, envelope_hashes, approval_fields
+
+    def test_v2_delegated_signoff_is_disclosed_and_still_signed(self):
+        value = v2_manifest()
+        digest = "b" * 64
+        receipts = self.root / "delegated-receipts"
+        receipts.mkdir()
+        trust, private, pins = self.pinned_trust()
+        sign, fields, hashes, approval = self.signed_pre_release_receipts(
+            value, digest, receipts, private)
+        with patch.object(release, "APPROVED_TRUST_DIR", trust), \
+             patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, pins, clear=True):
+            def blockers():
+                return release._verify_required_receipts(
+                    value, digest, receipts, trust, value["worktree"]["head"])[1]
+
+            self.assertEqual(blockers(), [])
+            review = fields["independent_review"]
+            sign("independent_review", {**review, "reviewer_id": "other-reviewer"})
+            self.assertTrue(any("delegated single signer" in item
+                                for item in blockers()))
+            self.assertEqual(sign("independent_review", review), hashes["independent_review"])
+            self.assertEqual(blockers(), [])
+            sign("independent_review", {**review, "independent_human_review_claimed": True})
+            self.assertTrue(any("delegated single signer" in item
+                                for item in blockers()))
+            sign("independent_review", review)
+            qa = fields["qa"]
+            sign("qa", {key: item for key, item in qa.items()
+                        if key != "delegation_source_sha256"})
+            self.assertTrue(any("v2 QA" in item for item in blockers()))
+            self.assertEqual(sign("qa", qa), hashes["qa"])
+            self.assertEqual(blockers(), [])
+            sign("release_approval", {**approval, "approved_by": "other-approver"})
+            self.assertTrue(any("v2 approval" in item for item in blockers()))
+            sign("release_approval", approval)
+            self.assertEqual(blockers(), [])
+
+    def test_v2_delegation_cannot_waive_runtime_guards(self):
+        value = v2_manifest()
+        value["files"] = [{"path": "old-core.py", "operation": "replace"}]
+        with self.assertRaisesRegex(release.ReleaseBlocked, "legacy Core file plan"):
+            release.verify_v2_release_plan(value)
+        value = v2_manifest()
+        value["release_authorization"]["signoff_policy"]["runtime_guard_waiver_allowed"] = True
+        with self.assertRaisesRegex(release.ReleaseBlocked, "single-operator delegation"):
+            release.verify_v2_release_plan(value)
+        value = v2_manifest()
+        value["release_authorization"]["signoff_policy"]["delegation_source_sha256"] = "f" * 64
+        with self.assertRaisesRegex(release.ReleaseBlocked, "single-operator delegation"):
+            release.verify_v2_release_plan(value)
+        value = v2_manifest()
+        value["execution_architecture"]["independent_qa"] = "ABIT.AI Independent QA"
+        with self.assertRaisesRegex(release.ReleaseBlocked, "cannot claim independent"):
+            release.verify_v2_release_plan(value)
 
     def test_preflight_requires_approval_to_bind_all_exact_signed_envelopes(self):
         value, source, _, _, path, digest = self.files()
@@ -2782,7 +4347,9 @@ class ReleaseControllerTests(unittest.TestCase):
         _, source, _, _, path, digest = self.files()
         receipts = self.root / "receipts"
         receipts.mkdir()
-        with patch.object(release, "verify_source_identity", return_value="a" * 40):
+        with patch.object(release, "verify_source_identity", return_value="a" * 40), \
+             patch.object(release, "APPROVED_TRUST_DIR", None), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, {}, clear=True):
             result = release.preflight(path, digest, receipts, self.root, source,
                                        check_services=False)
         self.assertFalse(result["ready"])
@@ -2988,7 +4555,9 @@ class ReleaseControllerTests(unittest.TestCase):
 
     def test_post_release_acceptance_requires_one_erp_result_and_no_duplicate(self):
         fixture = self.acceptance_fixture()
-        with patch.object(release, "APPROVED_CORE_ACTIVATION", fixture["actions"]):
+        with patch.object(release, "APPROVED_CORE_ACTIVATION", fixture["actions"]), \
+             patch.object(release, "APPROVED_TRUST_DIR", None), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, {}, clear=True):
             with self.assertRaisesRegex(release.ReleaseBlocked, "not pinned"):
                 self.accept_fixture(fixture)
         self.approve_acceptance_fixture(fixture)

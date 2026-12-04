@@ -63,3 +63,11 @@ The production v2 verifier binds the primary public verification pin to the same
 ## 2026-12-04 reviewed source-pin candidate
 
 The source-pin branch binds the current owner, target, trust hashes, private paths, route epochs, release ID and old-primary identity in Core, Relay and guest client source. These pins are fail-closed runtime inputs, not deployment approval. The proposed canary Project `PROJ-0203` was absent on the ERP site at the latest readback and remains a release prerequisite; series state alone does not reserve it. Any old-primary restart or identity drift requires a new reviewed source change and exact-SHA tests. PR #40 merged at platform main `2e9d8578f73c0e9e197e40572f3298718c28b363`; its Azure run 10971 passed 14/14 tasks at source `7e16078150d1f806297d5cdbec57dae6a9410952` with evidence artifact `DFBDEFD8D2B388D49ADB53E929C9ED516E0510A23883DC90822BD8270817A88601`. The dedicated Azure agent is online in pool 121. This exact-SHA pipeline has `trigger: none` and `pr: none`, so each candidate must be queued with all four exact commits. No production activation is inferred from the runner or CI pass.
+
+## 2026-12-04 inert canary Project preflight
+
+The release gate accepts the already-created `PROJ-0203` only when signed ERP route evidence contains exact before-install and current readback digests, with governance and task automation disabled at both points, the site scheduler disabled at both points, zero tasks, zero old-Core work and zero v1 outbox rows. The route and secret must be installed and read back before the Project is made eligible. A missing, mixed or extra field fails closed. This preserves the existing ERP record and does not authorize a live job or replay.
+
+## 2026-12-04 isolated guest Python dependency
+
+The guest's system Python has no `httpx` and its Ubuntu `websockets` package lacks the protocol-2 client's `additional_headers` and `proxy` arguments. The separate v2 service therefore uses `/srv/erp/channel-v2-separate/venv/bin/python` with the source-sealed requirements lock. The old ERP channel and all serving containers retain their own runtimes. The v2 service stays off until the pinned environment, signed release and route preflight are complete.

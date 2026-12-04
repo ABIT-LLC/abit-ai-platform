@@ -7,14 +7,14 @@
     "prove_old_project_absent_from_primary_roster_inbox_invocations_and_v1_outbox",
     "backup_core_and_erp_site_with_restore_probe",
     "stage_three_erp_application_images_and_eight_container_readback",
-    "install_erp_v2_route_and_independent_secret_before_project",
+    "install_erp_v2_route_and_independent_secret_before_project_eligibility",
     "create_private_v2_core_ledger_roster_and_held_owner_route",
     "install_separate_core_route_worker_guest_and_wss_proxy",
     "prove_same_owner_target_epoch_and_worker_pre_effect_fence",
     "verify_durable_native_request_replay_suppression_across_wss_reconnect",
     "verify_guest_post_journal_private_empty_and_backed_up",
     "enable_held_route_with_original_command_id_and_epoch_cas",
-    "create_distinct_canary_project_and_first_immutable_v2_event_pin",
+    "bind_distinct_inert_canary_project_and_first_immutable_v2_event_pin",
     "verify_original_packet_handoff_receipt_one_erp_result_zero_duplicates"
   ],
   "rollback_sequence": [

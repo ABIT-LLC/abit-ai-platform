@@ -9,7 +9,8 @@ Type=simple
 User=erp-channel-v2
 Group=erp-channel-v2
 WorkingDirectory=/srv/erp/channel-v2-separate
-ExecStart=/usr/bin/python3 /srv/erp/channel-v2-separate/run_client_v2.py
+Environment=PYTHONNOUSERSITE=1
+ExecStart=/srv/erp/channel-v2-separate/venv/bin/python /srv/erp/channel-v2-separate/run_client_v2.py
 Restart=no
 TimeoutStopSec=30
 NoNewPrivileges=yes

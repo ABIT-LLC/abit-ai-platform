@@ -180,6 +180,12 @@ def v2_source_bytes(label):
             assert staged.count(old) == 1, (label, name)
             staged = staged.replace(old, name + " = " + repr(value), 1)
         return staged.encode()
+    if label == "operator_transport":
+        real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
+        staged = real.read_text()
+        assert staged.count("CORE_OWNER_UID = 999") == 1
+        return staged.replace("CORE_OWNER_UID = 999",
+                              "CORE_OWNER_UID = 1000", 1).encode()
     if label == "core_operator":
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
         staged = real.read_text()
@@ -193,6 +199,7 @@ def v2_source_bytes(label):
             "APPROVED_HELD_EPOCH": 1,
             "APPROVED_FINAL_EPOCH": 2,
             "APPROVED_RELEASE_ID": "ABIT-ORCH-21-fixture-12345678",
+            "APPROVED_OLD_LEDGER_PATH": "/srv/abit/old-data/agentic-governance.sqlite",
         }
         for name, value in pins.items():
             old = name + " = None"
@@ -1242,6 +1249,33 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseBlocked, "CAS signer differs"):
             release.verify_v2_release_sources(alternate, source)
         transport_path.write_bytes(transport_original)
+        changed_transport = transport_original.replace(
+            release.V2_PRIVATE_CORE_DATA_DIR.encode(),
+            b"/srv/abit-dev-linux/abit-ai/data/other-route-v2", 1)
+        self.assertNotEqual(changed_transport, transport_original)
+        transport_path.write_bytes(changed_transport)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["operator_transport"] = (
+            hashlib.sha256(changed_transport).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "Core operator transport points outside staged runtime"):
+            release.verify_v2_release_sources(alternate, source)
+        transport_path.write_bytes(transport_original)
+        core_operator = repo / release.V2_SOURCE_PATHS["core_operator"]
+        core_operator_original = core_operator.read_bytes()
+        changed_operator = core_operator_original.replace(
+            b"/srv/abit/old-data/agentic-governance.sqlite",
+            b"/srv/abit/other-data/agentic-governance.sqlite", 1)
+        self.assertNotEqual(changed_operator, core_operator_original)
+        core_operator.write_bytes(changed_operator)
+        alternate = copy.deepcopy(value)
+        alternate["owner_route_v2"]["source_sha256"]["core_operator"] = (
+            hashlib.sha256(changed_operator).hexdigest())
+        with self.assertRaisesRegex(
+                release.ReleaseBlocked,
+                "source pin differs: core_operator.APPROVED_OLD_LEDGER_PATH"):
+            release.verify_v2_release_sources(alternate, source)
+        core_operator.write_bytes(core_operator_original)
         for label in ("core_unit", "core_worker_unit",
                       "core_launcher", "core_worker_launcher"):
             staged = repo / release.V2_SOURCE_PATHS[label]
@@ -2031,6 +2065,86 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(capture(), {"prepared": 0, "sent": 0,
                                      "confirmed": 1, "uncertain": 0})
 
+    def test_v2_core_operator_reads_private_and_old_identity_without_live_state(self):
+        helper_path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["core_operator"]
+        spec = importlib.util.spec_from_file_location("v2_core_read_fixture", helper_path)
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        owner = os.geteuid()
+        private = self.root / "private"
+        old = self.root / "old"
+        private.mkdir(mode=0o700)
+        old.mkdir(mode=0o700)
+        private.chmod(0o700)
+        ledger = private / "agentic-governance.sqlite"
+        ledger.write_bytes(b"private-ledger")
+        ledger.chmod(0o600)
+        old_ledger = old / "agentic-governance.sqlite"
+        old_ledger.write_bytes(b"old-ledger")
+        old_ledger.chmod(0o600)
+        private_db = private / "webui.db"
+        private_db.write_bytes(b"private-db")
+        private_db.chmod(0o600)
+        old_db = old / "webui.db"
+        old_db.write_bytes(b"old-db")
+        backup = private / "webui.db.backup"
+        backup.write_bytes(b"private-backup")
+        backup.chmod(0o600)
+        launcher = self.root / "run-production.py"
+        launcher.write_bytes(b"reviewed launcher")
+        launcher.chmod(0o644)
+        proc_root = self.root / "proc"
+        proc = proc_root / "123"
+        proc.mkdir(parents=True)
+        (proc / "status").write_text("Uid:\t" + " ".join([str(owner)] * 4) + "\n")
+        python_path = self.root / "python"
+        cmdline = (str(python_path) + "\0" + str(launcher) + "\0").encode()
+        (proc / "cmdline").write_bytes(cmdline)
+        (proc / "stat").write_text(
+            "123 (python) " + " ".join(["S"] + ["1"] * 18 + ["456"]) + "\n")
+        old_mount = proc / "root" / old.relative_to("/")
+        old_mount.mkdir(parents=True)
+        os.link(old_ledger, old_mount / old_ledger.name)
+        os.link(old_db, old_mount / old_db.name)
+        pins = {
+            "APPROVED_LEDGER_PATH": str(ledger),
+            "APPROVED_OWNER_UID": owner,
+            "APPROVED_OWNER_ID": "owner-fixture",
+            "APPROVED_TARGET_ID": "target-fixture",
+            "APPROVED_CONNECTION_HASH": "a" * 64,
+            "APPROVED_KEY_SHA256": "b" * 64,
+            "APPROVED_HELD_EPOCH": 1,
+            "APPROVED_FINAL_EPOCH": 2,
+            "APPROVED_RELEASE_ID": "ABIT-ORCH-21-fixture-12345678",
+            "APPROVED_OLD_LEDGER_PATH": str(old_ledger),
+            "OLD_PRIMARY_LAUNCHER": launcher,
+            "OLD_PRIMARY_PYTHON": python_path,
+            "PROC_ROOT": proc_root,
+        }
+        stack = []
+        try:
+            for name, value in pins.items():
+                patcher = patch.object(helper, name, value)
+                patcher.start()
+                stack.append(patcher)
+            with patch.object(helper.subprocess, "run", return_value=types.SimpleNamespace(
+                    stdout="MainPID=123\nActiveState=active\n", stderr="")):
+                primary = helper.read_old_primary_identity()
+                self.assertEqual(primary["pid"], 123)
+                self.assertEqual(primary["start_ticks"], 456)
+                self.assertEqual(primary["ledger_ino"], old_ledger.stat().st_ino)
+                observed = helper.read_private_webui_db()
+                self.assertEqual(observed["backup_sha256"],
+                                 hashlib.sha256(b"private-backup").hexdigest())
+                self.assertTrue(observed["distinct_inode_verified"])
+                backup.unlink()
+                os.link(private_db, backup)
+                with self.assertRaisesRegex(ValueError, "identity differs"):
+                    helper.read_private_webui_db()
+        finally:
+            for patcher in reversed(stack):
+                patcher.stop()
+
     def test_v2_fixed_operator_transport_uses_only_pinned_argv(self):
         path = SOURCE.with_name("v2_operator_transport.py")
         spec = importlib.util.spec_from_file_location("v2_transport_fixture", path)
@@ -2064,6 +2178,20 @@ class ReleaseControllerTests(unittest.TestCase):
                 "db", "redis_cache", "redis_queue", "websocket")},
             "journal": {},
         }
+        primary_identity = {
+            "pid": 123, "start_ticks": 456,
+            "cmdline_sha256": "1" * 64, "launcher_sha256": "2" * 64,
+            "ledger_dev": 7, "ledger_ino": 8,
+        }
+        private_db = {
+            "path": transport.CORE_PRIVATE_DATA_DIR + "/webui.db",
+            "old_primary_path": "/srv/abit/old-data/webui.db",
+            "owner_uid": transport.CORE_OWNER_UID, "mode": 0o600,
+            "private_dev": 9, "private_ino": 10,
+            "old_primary_dev": 7, "old_primary_ino": 11,
+            "owner_user_verified": True, "distinct_inode_verified": True,
+            "backup_sha256": "3" * 64,
+        }
         def run(argv, **kwargs):
             calls.append((argv, kwargs))
             if argv[0] == "/usr/bin/ssh":
@@ -2072,6 +2200,12 @@ class ReleaseControllerTests(unittest.TestCase):
                         stdout=json.dumps(guest_receipt).encode())
                 return types.SimpleNamespace(returncode=0, stderr=b"",
                     stdout=b"MainPID=3719241\nActiveState=active\n")
+            if argv[-1] == "primary-read":
+                return types.SimpleNamespace(returncode=0, stderr=b"",
+                    stdout=json.dumps(primary_identity).encode())
+            if argv[-1] == "private-db-read":
+                return types.SimpleNamespace(returncode=0, stderr=b"",
+                    stdout=json.dumps(private_db).encode())
             return types.SimpleNamespace(returncode=0, stderr=b"",
                 stdout=b'{"owner":"owner-fixture","connection_hash":"' +
                        b'a' * 64 + b'","target_id":"target-fixture","key_sha256":"' +
@@ -2090,6 +2224,18 @@ class ReleaseControllerTests(unittest.TestCase):
                 "preflight", release_id=release_id,
                 manifest_sha256=manifest_sha,
                 operator_sha256=operator_sha), guest_receipt)
+            self.assertEqual(fixed.read_old_primary_identity(), primary_identity)
+            self.assertEqual(fixed.read_private_webui_db(), private_db)
+            primary_identity["pid"] = 0
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "old primary identity differs"):
+                fixed.read_old_primary_identity()
+            primary_identity["pid"] = 123
+            private_db["distinct_inode_verified"] = False
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "private WebUI readback differs"):
+                fixed.read_private_webui_db()
+            private_db["distinct_inode_verified"] = True
             with self.assertRaisesRegex(transport.OperatorRouteDenied, "identity"):
                 fixed.guest_operator("install;touch /tmp/x", release_id=release_id,
                                      manifest_sha256=manifest_sha,
@@ -2137,11 +2283,13 @@ class ReleaseControllerTests(unittest.TestCase):
             "--manifest /root/orch21-erp-" + release_id + ".json "
             "--manifest-sha256 " + manifest_sha)
         self.assertEqual(calls[2][1]["timeout"], 90)
-        self.assertEqual(calls[4][0][-1],
+        self.assertEqual(calls[3][0][-2:], [str(helper), "primary-read"])
+        self.assertEqual(calls[4][0][-2:], [str(helper), "private-db-read"])
+        self.assertEqual(calls[-2][0][-1],
             "sudo -n python3 -B /root/erp_eight_service_operator.py journal-read "
             "--manifest /root/orch21-erp-" + release_id + ".json "
             "--manifest-sha256 " + manifest_sha)
-        self.assertEqual(len(calls), 6)
+        self.assertEqual(len(calls), 10)
 
     def test_v2_signed_route_cas_is_one_shot_and_role_signed(self):
         path = SOURCE.with_name("v2_operator_transport.py")

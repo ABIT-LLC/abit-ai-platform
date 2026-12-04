@@ -242,7 +242,10 @@ The signed Core pre-CAS readback must prove that dormancy. The fixed
 `owner-route-v2-core-operator.py` accepts only one exact source-pinned route
 CAS, writes a durable private intent fence before calling Core's
 `OwnerRouteRegistry.operator_cas`, and refuses a repeated command ID after an
-unknown outcome. `v2_operator_transport.py` uses a fixed `sudo -n -u mcpdev`
+unknown outcome. The helper also exposes fixed read-only primary and private
+WebUI DB checks: exact process command/start time and old ledger inode, separate
+private DB inode, and a hashed private backup. `v2_operator_transport.py` uses
+a fixed `sudo -n -u mcpdev`
 argv and the SHA-pinned Laldin SSH config/host for read-only guest legacy
 channel status. The separate `SignedV2RouteCas` signs only the exact one-shot Core route
 enable/hold acknowledgement after its readback. It does not sign QA/release

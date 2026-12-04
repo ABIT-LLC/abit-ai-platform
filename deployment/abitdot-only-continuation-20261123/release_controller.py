@@ -1077,7 +1077,11 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
     v2_runtime = "/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime"
     if (_v2_source_literal(transport_source, "CORE_RUNTIME") != v2_runtime
             or _v2_source_literal(transport_source, "CORE_HELPER") !=
-               plan["core"]["operator_helper_path"]):
+               plan["core"]["operator_helper_path"]
+            or _v2_source_literal(transport_source, "CORE_PRIVATE_DATA_DIR") !=
+               V2_PRIVATE_CORE_DATA_DIR
+            or _v2_source_literal(transport_source, "CORE_OWNER_UID") !=
+               plan["core"]["owner_uid"]):
         raise ReleaseBlocked("owner route v2 Core operator transport points outside staged runtime")
     worker_launcher = _safe_release_path(repo, V2_SOURCE_PATHS["core_worker_launcher"])
     if (_v2_source_literal(worker_launcher, "APPROVED_RUNTIME_ROOT") != v2_runtime
@@ -1160,6 +1164,11 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             "APPROVED_HELD_EPOCH": core["held_route_epoch"],
             "APPROVED_FINAL_EPOCH": core["route_epoch"],
             "APPROVED_RELEASE_ID": manifest["release_id"],
+            "APPROVED_OLD_LEDGER_PATH": core["old_ledger_path"],
+            "OLD_PRIMARY_UNIT": CORE_SERVICE,
+            "OLD_PRIMARY_LAUNCHER": "/srv/abit-dev-linux/abit-ai/deployment/run-production.py",
+            "OLD_PRIMARY_PYTHON": "/srv/abit-dev-linux/abit-ai/venv/bin/python",
+            "PROC_ROOT": "/proc",
         },
         "core_gateway": {
             "V2_TARGET_ID": core["target_id"],

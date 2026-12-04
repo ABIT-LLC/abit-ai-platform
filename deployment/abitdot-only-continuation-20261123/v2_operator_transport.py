@@ -1,4 +1,4 @@
-"""Fixed ABIT-DEV-LINUX Core CAS and Laldin guest command route.
+"""Fixed ABIT-DEV-LINUX Core readback/CAS and Laldin guest command route.
 
 Source-only operator transport. The release controller remains held until a
 reviewed action object supplies all signed receipt and readback methods. This
@@ -25,6 +25,8 @@ from cryptography.hazmat.primitives.serialization import (
 CORE_HELPER = Path("/srv/abit-dev-linux/abit-ai/deployment/owner-route-v2-core-operator.py")
 CORE_PYTHON = "/srv/abit-dev-linux/abit-ai/venv/bin/python"
 CORE_RUNTIME = "/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime"
+CORE_PRIVATE_DATA_DIR = "/srv/abit-dev-linux/abit-ai/data/owner-route-v2"
+CORE_OWNER_UID = 999
 SSH_CONFIG = Path("/srv/abit-dev-linux/.orch21-laldin-route/ssh_config")
 SSH_HOST = "orch21-laldin-erp-guest"
 SSH_KNOWN_HOSTS = Path("/srv/abit-dev-linux/abit-ai/deployment/agentic-orchestration-recovery-20261123/PROMPT_22_PRESERVATION_20261128T165901Z/ORCH21_LALDIN_GUEST_DISCOVERY_20261202/known_hosts")
@@ -102,7 +104,8 @@ class FixedV2OperatorCommandRoute:
         self.ssh_config_sha256 = ssh_config_sha256
 
     def _core(self, operation: str, payload: bytes = b"") -> dict:
-        if operation not in ("route-read", "route-cas"):
+        if operation not in ("route-read", "route-cas", "primary-read",
+                             "private-db-read"):
             raise OperatorRouteDenied("unreviewed Core operator operation")
         if _sha(CORE_HELPER) != self.core_helper_sha256:
             raise OperatorRouteDenied("installed Core operator helper changed")
@@ -118,14 +121,49 @@ class FixedV2OperatorCommandRoute:
             row = json.loads(result.stdout)
         except (UnicodeDecodeError, ValueError) as error:
             raise OperatorRouteDenied("fixed Core operator readback is invalid") from error
-        if type(row) is not dict or set(row) != {
-                "owner", "connection_hash", "target_id", "key_sha256",
-                "epoch", "state"}:
+        if type(row) is not dict:
             raise OperatorRouteDenied("fixed Core operator readback shape differs")
+        if operation in ("route-read", "route-cas"):
+            if set(row) != {"owner", "connection_hash", "target_id",
+                            "key_sha256", "epoch", "state"}:
+                raise OperatorRouteDenied("fixed Core route readback shape differs")
+        elif operation == "primary-read":
+            if (set(row) != {"pid", "start_ticks", "cmdline_sha256",
+                             "launcher_sha256", "ledger_dev", "ledger_ino"}
+                    or any(type(row[key]) is not int or row[key] <= 0
+                           for key in ("pid", "start_ticks", "ledger_dev", "ledger_ino"))
+                    or any(type(row[key]) is not str or _SHA256.fullmatch(row[key]) is None
+                           for key in ("cmdline_sha256", "launcher_sha256"))):
+                raise OperatorRouteDenied("fixed old primary identity differs")
+        else:
+            if (set(row) != {"path", "old_primary_path", "owner_uid", "mode",
+                             "private_dev", "private_ino", "old_primary_dev",
+                             "old_primary_ino", "owner_user_verified",
+                             "distinct_inode_verified", "backup_sha256"}
+                    or row["path"] != CORE_PRIVATE_DATA_DIR + "/webui.db"
+                    or type(row["old_primary_path"]) is not str
+                    or not row["old_primary_path"].startswith("/")
+                    or row["old_primary_path"] == row["path"]
+                    or row["owner_uid"] != CORE_OWNER_UID
+                    or row["mode"] != 0o600
+                    or row["owner_user_verified"] is not True
+                    or row["distinct_inode_verified"] is not True
+                    or any(type(row[key]) is not int or row[key] <= 0
+                           for key in ("private_dev", "private_ino",
+                                       "old_primary_dev", "old_primary_ino"))
+                    or type(row["backup_sha256"]) is not str
+                    or _SHA256.fullmatch(row["backup_sha256"]) is None):
+                raise OperatorRouteDenied("fixed private WebUI readback differs")
         return row
 
     def read_owner_route(self) -> dict:
         return self._core("route-read")
+
+    def read_old_primary_identity(self) -> dict:
+        return self._core("primary-read")
+
+    def read_private_webui_db(self) -> dict:
+        return self._core("private-db-read")
 
     def original_cas(self, command: dict) -> dict:
         if type(command) is not dict or command.get("schema") != (

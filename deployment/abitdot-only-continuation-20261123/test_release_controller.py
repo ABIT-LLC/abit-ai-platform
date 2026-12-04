@@ -1540,7 +1540,7 @@ class ReleaseControllerTests(unittest.TestCase):
                 candidate["erp_dependencies"]["owner_route_v2_readback"][
                     "event_install"][key] = wrong
                 with self.assertRaisesRegex(
-                        release.ReleaseBlocked, "event route was not proven before Project creation"):
+                        release.ReleaseBlocked, "event route or inert Project proof is missing"):
                     release.verify_v2_release_readbacks(candidate, value)
         bool_container = copy.deepcopy(receipts)
         bool_container["erp_dependencies"]["owner_route_v2_readback"]["containers"]["db"]["preserved"] = 1
@@ -1556,6 +1556,61 @@ class ReleaseControllerTests(unittest.TestCase):
         artifact.write_bytes(b"changed backup")
         with self.assertRaisesRegex(release.ReleaseBlocked, "backup artifact"):
             release.verify_v2_release_readbacks(receipts, value)
+
+    def test_v2_preexisting_project_requires_signed_inert_before_after_readbacks(self):
+        value = v2_manifest()
+        receipts = self.v2_receipts(value)
+        event = receipts["erp_dependencies"]["owner_route_v2_readback"]["event_install"]
+        event["project_absent_before_install"] = False
+        event["project_absent_at_readback"] = False
+        event["preexisting_inert_project"] = {
+            "governance_enabled_before_install": False,
+            "governance_enabled_at_readback": False,
+            "task_automation_enabled_before_install": False,
+            "task_automation_enabled_at_readback": False,
+            "task_count_before_install": 0,
+            "task_count_at_readback": 0,
+            "old_core_rows_before_install": 0,
+            "old_core_rows_at_readback": 0,
+            "v1_outbox_rows_before_install": 0,
+            "v1_outbox_rows_at_readback": 0,
+            "scheduler_disabled_before_install": True,
+            "scheduler_disabled_at_readback": True,
+            "before_readback_sha256": hashlib.sha256(b"inert-project-before").hexdigest(),
+            "at_readback_sha256": hashlib.sha256(b"inert-project-after").hexdigest(),
+        }
+        release.verify_v2_release_readbacks(receipts, value)
+        for name, key, wrong in (
+            ("enabled governance", "governance_enabled_at_readback", True),
+            ("enabled automation", "task_automation_enabled_before_install", True),
+            ("existing task", "task_count_at_readback", 1),
+            ("old Core work", "old_core_rows_before_install", 1),
+            ("v1 outbox work", "v1_outbox_rows_at_readback", 1),
+            ("boolean count", "task_count_at_readback", False),
+            ("scheduler enabled", "scheduler_disabled_at_readback", False),
+            ("invalid before digest", "before_readback_sha256", "0" * 64),
+            ("invalid after digest", "at_readback_sha256", "bad"),
+        ):
+            with self.subTest(name=name):
+                changed = copy.deepcopy(receipts)
+                changed["erp_dependencies"]["owner_route_v2_readback"][
+                    "event_install"]["preexisting_inert_project"][key] = wrong
+                with self.assertRaisesRegex(
+                        release.ReleaseBlocked, "inert Project proof is missing"):
+                    release.verify_v2_release_readbacks(changed, value)
+        for name, mutation in (
+            ("missing proof", lambda e: e.pop("preexisting_inert_project")),
+            ("mixed absence", lambda e: e.update(project_absent_at_readback=True)),
+            ("bad outbox", lambda e: e.update(v1_outbox_absent=False)),
+            ("extra field", lambda e: e.update(unreviewed=True)),
+        ):
+            with self.subTest(name=name):
+                changed = copy.deepcopy(receipts)
+                mutation(changed["erp_dependencies"]["owner_route_v2_readback"][
+                    "event_install"])
+                with self.assertRaisesRegex(
+                        release.ReleaseBlocked, "inert Project proof is missing"):
+                    release.verify_v2_release_readbacks(changed, value)
 
     def test_v2_canary_binds_saved_original_digests_and_one_erp_result(self):
         value = v2_manifest()

@@ -587,6 +587,40 @@ def _v2_exact(value, keys) -> bool:
     return type(value) is dict and set(value) == set(keys)
 
 
+def _v2_event_project_gate(event: dict, common_keys: tuple[str, ...]) -> bool:
+    """Accept a new Project or a signed, existing inert Project with no work."""
+    if type(event) is not dict:
+        return False
+    before = event.get("project_absent_before_install")
+    after = event.get("project_absent_at_readback")
+    if type(before) is not bool or type(after) is not bool:
+        return False
+    if before is True and after is True:
+        return _v2_exact(event, common_keys)
+    if before is not False or after is not False:
+        return False
+    if not _v2_exact(event, (*common_keys, "preexisting_inert_project")):
+        return False
+    inert = event["preexisting_inert_project"]
+    bool_keys = (
+        "governance_enabled_before_install", "governance_enabled_at_readback",
+        "task_automation_enabled_before_install", "task_automation_enabled_at_readback",
+    )
+    zero_keys = (
+        "task_count_before_install", "task_count_at_readback",
+        "old_core_rows_before_install", "old_core_rows_at_readback",
+        "v1_outbox_rows_before_install", "v1_outbox_rows_at_readback",
+    )
+    scheduler_keys = ("scheduler_disabled_before_install",
+                      "scheduler_disabled_at_readback")
+    hash_keys = ("before_readback_sha256", "at_readback_sha256")
+    return (_v2_exact(inert, (*bool_keys, *zero_keys, *scheduler_keys, *hash_keys))
+            and all(inert[key] is False for key in bool_keys)
+            and all(type(inert[key]) is int and inert[key] == 0 for key in zero_keys)
+            and all(inert[key] is True for key in scheduler_keys)
+            and all(_v2_hash(inert[key]) for key in hash_keys))
+
+
 DELEGATED_V2_OPERATOR_ID = "ABIT-DEV-LINUX-ORCH21"
 
 
@@ -1893,8 +1927,9 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                 "three_image_artifacts_verified", "eight_container_readback_verified",
                 "legacy_site_records_preserved"))):
         raise ReleaseBlocked("owner route v2 signed ERP image/container/site readback is missing or changed")
-    # ERP's unknown Project path remains v1 until the site route and separate
-    # key are installed. This signed readback must precede Project creation.
+    # The site route must be installed before any Project becomes eligible.
+    # An already-created inert Project is accepted only with signed before/after
+    # readbacks proving disabled automation, no tasks, and no old work.
     event = erp["event_install"]
     expected_route = {
         "project_id": plan["core"]["event_project_id"],
@@ -1902,12 +1937,14 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
         "target_id": plan["core"]["target_id"],
         "route_epoch": plan["core"]["route_epoch"],
     }
-    if (not _v2_exact(event, (
-            "project_id", "config_key", "secret_key", "route",
-            "secret_sha256", "route_installed_verified", "secret_installed_verified",
-            "project_absent_before_install", "project_absent_at_readback",
-            "v1_outbox_absent", "outbox_project_route_absent",
-            "route_install_readback_sha256"))
+    event_keys = (
+        "project_id", "config_key", "secret_key", "route",
+        "secret_sha256", "route_installed_verified", "secret_installed_verified",
+        "project_absent_before_install", "project_absent_at_readback",
+        "v1_outbox_absent", "outbox_project_route_absent",
+        "route_install_readback_sha256",
+    )
+    if (not _v2_event_project_gate(event, event_keys)
             or event["project_id"] != plan["core"]["event_project_id"]
             or event["config_key"] != "abit_agentic_v2_event_routes"
             or event["secret_key"] != "abit_agentic_v2_event_secret"
@@ -1918,10 +1955,9 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
             or event["secret_sha256"] != plan["core"]["event_secret_sha256"]
             or any(event[key] is not True for key in (
                 "route_installed_verified", "secret_installed_verified",
-                "project_absent_before_install", "project_absent_at_readback",
                 "v1_outbox_absent", "outbox_project_route_absent"))
             or not _v2_hash(event["route_install_readback_sha256"])):
-        raise ReleaseBlocked("owner route v2 ERP event route was not proven before Project creation")
+        raise ReleaseBlocked("owner route v2 ERP event route or inert Project proof is missing")
     core_backup = receipts.get("backup", {}).get("core_private_webui_v2")
     if (not _v2_exact(core_backup, (
             "path", "sha256", "restore_probe_sha256", "private_mode",

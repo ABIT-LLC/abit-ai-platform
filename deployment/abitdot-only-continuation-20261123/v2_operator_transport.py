@@ -42,6 +42,8 @@ GUEST_OPERATOR_SCHEMA = "abit.orch21.erp-eight-service-operator.v1"
 GUEST_OPERATOR_MODES = frozenset(("preflight", "install", "readback", "rollback", "journal-read"))
 GUEST_JOURNAL_PATH = "/var/lib/abit-erp-agentic-channel-v2/post.sqlite"
 GUEST_JOURNAL_SCHEMA_SHA256 = "4aa320ef038837fe8c60fe1172d6a6a3fef845f9cbcf5209b0781cde4e569411"
+CORE_V2_SERVICES = ("abit-ai-owner-route-v2.service", "abit-ai-owner-worker-v2.service")
+GUEST_V2_SERVICE = "abit-erp-agentic-channel-v2.service"
 MAX_GUEST_SNAPSHOT_BYTES = 64 * 1024 * 1024
 GUEST_IMAGE_ROLES = frozenset(("backend_worker", "scheduler", "frontend"))
 GUEST_CONTAINER_ROLES = frozenset((
@@ -221,6 +223,41 @@ class FixedV2OperatorCommandRoute:
             raise OperatorRouteDenied("legacy ERP channel is not proven active")
         return "active"
 
+
+    @staticmethod
+    def _unit_status(argv: list[str]) -> str:
+        result = subprocess.run(argv, input=b"", capture_output=True,
+                                timeout=20, check=False)
+        if result.returncode != 0 or result.stderr or len(result.stdout) > 256:
+            raise OperatorRouteDenied("fixed v2 service status outcome is unknown")
+        try:
+            lines = result.stdout.decode("ascii").splitlines()
+            fields = dict(item.split("=", 1) for item in lines if item.count("=") == 1)
+        except (UnicodeDecodeError, ValueError) as error:
+            raise OperatorRouteDenied("fixed v2 service status readback is invalid") from error
+        if len(lines) != 2 or set(fields) != {"ActiveState", "MainPID"}:
+            raise OperatorRouteDenied("fixed v2 service status shape differs")
+        state, pid = fields["ActiveState"], fields["MainPID"]
+        if (state not in ("active", "inactive") or not pid.isdigit()
+                or (state == "active" and int(pid) < 2)
+                or (state == "inactive" and int(pid) != 0)):
+            raise OperatorRouteDenied("fixed v2 service status differs")
+        return state
+
+    def read_new_v2_services(self) -> dict[str, str]:
+        """Read only the two new Core units and the separate guest unit."""
+        result = {}
+        for service in CORE_V2_SERVICES:
+            result[service] = self._unit_status(
+                ["/usr/bin/systemctl", "show", "-p", "ActiveState",
+                 "-p", "MainPID", "--no-pager", service])
+        if (_sha(SSH_CONFIG) != self.ssh_config_sha256
+                or _sha(SSH_KNOWN_HOSTS) != APPROVED_SSH_KNOWN_HOSTS_SHA256):
+            raise OperatorRouteDenied("guest SSH route changed")
+        result[GUEST_V2_SERVICE] = self._unit_status(self._ssh_argv(
+            "sudo -n systemctl show -p ActiveState -p MainPID "
+            + GUEST_V2_SERVICE))
+        return result
 
     def guest_operator(self, mode: str, *, release_id: str,
                        manifest_sha256: str, operator_sha256: str) -> dict:
@@ -592,3 +629,90 @@ class SignedV2RouteCas:
 
     def hold_owner_route(self, command: dict) -> bool:
         return self._cas(command, "hold")
+
+
+def _private_artifact_sha256(path: Path, *, maximum: int = MAX_GUEST_SNAPSHOT_BYTES) -> str:
+    """Read an operator-owned backup once without following links or accepting drift."""
+    if (not isinstance(path, Path) or not path.is_absolute()
+            or path.resolve(strict=True) != path):
+        raise OperatorRouteDenied("private operator artifact path is unavailable")
+    parent = path.parent.lstat()
+    if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
+            or stat.S_IMODE(parent.st_mode) != 0o700):
+        raise OperatorRouteDenied("private operator artifact directory custody differs")
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.geteuid()
+                or stat.S_IMODE(before.st_mode) != 0o600 or before.st_nlink != 1
+                or not 0 < before.st_size <= maximum):
+            raise OperatorRouteDenied("private operator artifact custody differs")
+        digest = hashlib.sha256()
+        remaining = before.st_size
+        while remaining:
+            block = os.read(fd, min(1024 * 1024, remaining))
+            if not block:
+                raise OperatorRouteDenied("private operator artifact changed during read")
+            digest.update(block)
+            remaining -= len(block)
+        after = os.fstat(fd)
+        if (before.st_size != after.st_size or before.st_ino != after.st_ino
+                or before.st_mtime_ns != after.st_mtime_ns):
+            raise OperatorRouteDenied("private operator artifact changed during read")
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
+class FixedV2GuestJournalReadback:
+    """Direct read of the guest's committed rows and the private stopped-writer backup."""
+
+    def __init__(self, *, route: FixedV2OperatorCommandRoute,
+                 release_id: str, manifest_sha256: str, operator_sha256: str,
+                 preimage_sha256: str, backup_path: Path, backup_sha256: str):
+        if (not isinstance(route, FixedV2OperatorCommandRoute)
+                or type(release_id) is not str
+                or _RELEASE_ID.fullmatch(release_id) is None
+                or any(type(value) is not str or _SHA256.fullmatch(value) is None
+                       for value in (manifest_sha256, operator_sha256,
+                                     preimage_sha256, backup_sha256))
+                or _private_artifact_sha256(backup_path) != backup_sha256):
+            raise OperatorRouteDenied("fixed guest journal release identity differs")
+        self.route = route
+        self.release_id = release_id
+        self.manifest_sha256 = manifest_sha256
+        self.operator_sha256 = operator_sha256
+        self.preimage_sha256 = preimage_sha256
+        self.backup_path = backup_path
+        self.backup_sha256 = backup_sha256
+
+    def _journal(self) -> dict:
+        receipt = self.route.guest_operator(
+            "journal-read", release_id=self.release_id,
+            manifest_sha256=self.manifest_sha256,
+            operator_sha256=self.operator_sha256)
+        if (receipt["preimage_sha256"] != self.preimage_sha256
+                or receipt["result_sha256"] != hashlib.sha256(b"{}").hexdigest()
+                or _private_artifact_sha256(self.backup_path) != self.backup_sha256):
+            raise OperatorRouteDenied("fixed guest journal or backup readback differs")
+        return receipt["journal"]
+
+    def read_guest_post_journal_rows(self) -> dict:
+        journal = self._journal()
+        return {"rows_sha256": journal["rows_sha256"],
+                "row_counts": dict(journal["row_counts"])}
+
+    def read_guest_post_journal(self) -> dict:
+        journal = self._journal()
+        counts = journal["row_counts"]
+        if any(counts[phase] != 0 for phase in
+               ("prepared", "sent", "confirmed", "uncertain")):
+            raise OperatorRouteDenied("prepared guest journal is not empty")
+        return {
+            "path": journal["path"], "private_verified": True,
+            "schema_sha256": journal["schema_sha256"],
+            "backup_readback_sha256": self.backup_sha256,
+            "prepared_count": counts["prepared"], "sent_count": counts["sent"],
+            "confirmed_count": counts["confirmed"],
+            "uncertain_count": counts["uncertain"],
+        }

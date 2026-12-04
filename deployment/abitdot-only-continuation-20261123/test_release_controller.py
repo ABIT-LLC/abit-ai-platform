@@ -2316,6 +2316,90 @@ class ReleaseControllerTests(unittest.TestCase):
                                             "trust file"):
                     transport.FixedV2OperatorCommandRoute._ssh_argv("true")
 
+    def test_v2_service_readback_uses_fixed_core_and_guest_units(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_unit_read_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        config = self.root / "unit-ssh-config"
+        hosts = self.root / "unit-known-hosts"
+        for item in (config, hosts):
+            item.write_bytes(b"pinned")
+            item.chmod(0o600)
+        config_sha = hashlib.sha256(config.read_bytes()).hexdigest()
+        hosts_sha = hashlib.sha256(hosts.read_bytes()).hexdigest()
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        route.ssh_config_sha256 = config_sha
+        calls = []
+        def run(argv, **kwargs):
+            calls.append(argv)
+            state = b"ActiveState=inactive\nMainPID=0\n" if len(calls) == 3 else (
+                b"ActiveState=active\nMainPID=123\n")
+            return types.SimpleNamespace(returncode=0, stderr=b"", stdout=state)
+        with patch.object(transport, "SSH_CONFIG", config), \
+             patch.object(transport, "SSH_KNOWN_HOSTS", hosts), \
+             patch.object(transport, "APPROVED_SSH_KNOWN_HOSTS_SHA256", hosts_sha), \
+             patch.object(transport.subprocess, "run", side_effect=run):
+            observed = route.read_new_v2_services()
+            self.assertEqual(observed, {
+                transport.CORE_V2_SERVICES[0]: "active",
+                transport.CORE_V2_SERVICES[1]: "active",
+                transport.GUEST_V2_SERVICE: "inactive",
+            })
+            self.assertEqual([item[-1] for item in calls[:2]],
+                             list(transport.CORE_V2_SERVICES))
+            self.assertEqual(calls[2][-2], transport.SSH_HOST)
+            self.assertIn(transport.GUEST_V2_SERVICE, calls[2][-1])
+            bad = types.SimpleNamespace(returncode=0, stderr=b"",
+                                        stdout=b"ActiveState=active\nMainPID=0\n")
+            with patch.object(transport.subprocess, "run", return_value=bad):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "status differs"):
+                    route.read_new_v2_services()
+
+    def test_v2_guest_journal_readback_checks_rows_and_private_backup_bytes(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_journal_read_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        backup = self.root / "guest-post-backup.sqlite"
+        backup.write_bytes(b"stopped-writer-journal")
+        backup.chmod(0o600)
+        backup_sha = hashlib.sha256(backup.read_bytes()).hexdigest()
+        receipt = {
+            "preimage_sha256": "a" * 64,
+            "result_sha256": hashlib.sha256(b"{}").hexdigest(),
+            "journal": {
+                "path": transport.GUEST_JOURNAL_PATH,
+                "rows_sha256": "b" * 64,
+                "row_counts": {"prepared": 0, "sent": 0,
+                               "confirmed": 0, "uncertain": 0},
+                "private_verified": True,
+                "schema_sha256": transport.GUEST_JOURNAL_SCHEMA_SHA256,
+            },
+        }
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        route.guest_operator = lambda mode, **kwargs: receipt
+        reader = transport.FixedV2GuestJournalReadback(
+            route=route, release_id="ABIT-ORCH-21-fixture-12345678",
+            manifest_sha256="c" * 64, operator_sha256="d" * 64,
+            preimage_sha256="a" * 64, backup_path=backup,
+            backup_sha256=backup_sha)
+        self.assertEqual(reader.read_guest_post_journal()["confirmed_count"], 0)
+        self.assertEqual(reader.read_guest_post_journal_rows()["row_counts"],
+                         receipt["journal"]["row_counts"])
+        receipt["journal"]["row_counts"]["confirmed"] = 1
+        self.assertEqual(reader.read_guest_post_journal_rows()["row_counts"]["confirmed"], 1)
+        with self.assertRaisesRegex(transport.OperatorRouteDenied, "not empty"):
+            reader.read_guest_post_journal()
+        receipt["preimage_sha256"] = "0" * 64
+        with self.assertRaisesRegex(transport.OperatorRouteDenied, "readback differs"):
+            reader.read_guest_post_journal_rows()
+        receipt["preimage_sha256"] = "a" * 64
+        backup.write_bytes(b"changed")
+        with self.assertRaisesRegex(transport.OperatorRouteDenied, "readback differs"):
+            reader.read_guest_post_journal_rows()
+
     def test_v2_signed_route_cas_is_one_shot_and_role_signed(self):
         path = SOURCE.with_name("v2_operator_transport.py")
         spec = importlib.util.spec_from_file_location("v2_signed_cas_fixture", path)

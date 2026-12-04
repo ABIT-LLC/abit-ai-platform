@@ -1500,6 +1500,36 @@ def _v2_relay_edge_installed_files(plan: dict) -> dict:
     }
 
 
+def _v2_guest_runtime_files(plan: dict) -> dict:
+    guest, hashes = plan["guest"], plan["source_sha256"]
+    return {
+        "module": (guest["module_path"], hashes["erp_client"]),
+        "launcher": (guest["launcher_path"], hashes["erp_launcher"]),
+        "stop": (guest["stop_path"], hashes["erp_stop"]),
+        "unit": (guest["unit_path"], hashes["erp_unit"]),
+        "bridge": ("/opt/abit-erp-agentic-channel-v2/guest_bridge_forwarder_v2.py",
+                   hashes["guest_bridge_forwarder"]),
+        "bridge_unit": (
+            "/etc/systemd/system/abit-erp-owner-route-v2-forwarder.service",
+            hashes["guest_bridge_forwarder_unit"]),
+    }
+
+
+def _v2_guest_runtime_readback(value: dict, plan: dict) -> bool:
+    expected = _v2_guest_runtime_files(plan)
+    if not _v2_exact(value, expected):
+        return False
+    for name, (path, source_sha) in expected.items():
+        item = value[name]
+        if (not _v2_exact(item, ("path", "sha256", "owner_uid", "mode"))
+                or item["path"] != path or item["sha256"] != source_sha
+                or type(item["owner_uid"]) is not int or item["owner_uid"] != 0
+                or type(item["mode"]) is not int
+                or not 0 < item["mode"] <= 0o777 or item["mode"] & 0o022):
+            return False
+    return True
+
+
 def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
     """Bind independent pre-release receipts to the full v2 topology."""
     plan = verify_v2_release_plan(manifest)
@@ -1705,6 +1735,7 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
                               "post_journal_sent_count",
                               "post_journal_confirmed_count",
                               "post_journal_uncertain_count",
+                              "runtime_source_readback",
                               "owner_id", "target_id",
                               "route_epoch", "binding_test_sha256"))
             or any(type(guest[key]) is not type(value) or guest[key] != value
@@ -1739,6 +1770,8 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
             or any(type(guest[key]) is not int or guest[key] != 0o600
                    for key in ("event_tls_client_cert_file_mode", "event_tls_client_key_file_mode"))
             or guest["post_journal_private_verified"] is not True
+            or not _v2_guest_runtime_readback(
+                guest["runtime_source_readback"], plan)
             or guest["service_user_exists_verified"] is not True
             or guest["operator_installed_sha256"] != plan["guest"]["operator_sha256"]
             or type(guest["operator_file_uid"]) is not int

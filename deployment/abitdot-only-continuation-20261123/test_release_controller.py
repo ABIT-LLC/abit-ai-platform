@@ -642,6 +642,11 @@ class ReleaseControllerTests(unittest.TestCase):
                 "ssh_known_hosts_readback_sha256": guest["ssh_known_hosts_sha256"],
                 "post_journal_private_verified": True,
                 "service_user_exists_verified": True,
+                "runtime_source_readback": {
+                    name: {"path": path, "sha256": source_sha,
+                           "owner_uid": 0, "mode": 0o644}
+                    for name, (path, source_sha) in
+                    release._v2_guest_runtime_files(plan).items()},
                 "operator_installed_sha256": guest["operator_sha256"],
                 "operator_file_uid": 0,
                 "operator_file_mode": 0o600,
@@ -1469,6 +1474,17 @@ class ReleaseControllerTests(unittest.TestCase):
             with self.subTest(name=name):
                 candidate = copy.deepcopy(receipts)
                 candidate[kind][section][key] = wrong
+                with self.assertRaises(release.ReleaseBlocked):
+                    release.verify_v2_release_readbacks(candidate, value)
+        for name, mutation in (
+                ("source bytes", {"sha256": "0" * 64}),
+                ("file owner", {"owner_uid": 1000}),
+                ("writable file", {"mode": 0o666}),
+                ("wrong path", {"path": "/tmp/unreviewed"})):
+            with self.subTest(name="guest runtime " + name):
+                candidate = copy.deepcopy(receipts)
+                candidate["erp_channel_client"]["owner_route_v2_readback"][
+                    "runtime_source_readback"]["module"].update(mutation)
                 with self.assertRaises(release.ReleaseBlocked):
                     release.verify_v2_release_readbacks(candidate, value)
         for key, wrong in (

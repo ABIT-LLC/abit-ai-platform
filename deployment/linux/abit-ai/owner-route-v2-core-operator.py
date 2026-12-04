@@ -17,16 +17,16 @@ import stat
 import subprocess
 import sys
 
-APPROVED_LEDGER_PATH = None
-APPROVED_OWNER_UID = None
-APPROVED_OWNER_ID = None
-APPROVED_TARGET_ID = None
-APPROVED_CONNECTION_HASH = None
-APPROVED_KEY_SHA256 = None
-APPROVED_HELD_EPOCH = None
-APPROVED_FINAL_EPOCH = None
-APPROVED_RELEASE_ID = None
-APPROVED_OLD_LEDGER_PATH = None
+APPROVED_LEDGER_PATH = '/srv/abit-dev-linux/abit-ai/data/owner-route-v2/agentic-governance.sqlite'
+APPROVED_OWNER_UID = 999
+APPROVED_OWNER_ID = '03519eef-e01d-4c45-8e07-266b35d0ac91'
+APPROVED_TARGET_ID = 'E28408DAF224F95B58BB722955E18119'
+APPROVED_CONNECTION_HASH = 'c82b30d513a54c8eae59692a88b55272e8dd58634db661420ef37b3b0aa61d10'
+APPROVED_KEY_SHA256 = '6d65550158b7ed851fc3f52c2a91e27f24816d302ccc3a7a12311e0ab1628dda'
+APPROVED_HELD_EPOCH = 1
+APPROVED_FINAL_EPOCH = 2
+APPROVED_RELEASE_ID = 'ABIT-ORCH-21-20261204-v2'
+APPROVED_OLD_LEDGER_PATH = '/srv/abit-dev-linux/abit-ai/data/agentic-governance.sqlite'
 OLD_PRIMARY_UNIT = "abit-ai.service"
 OLD_PRIMARY_LAUNCHER = Path("/srv/abit-dev-linux/abit-ai/deployment/run-production.py")
 OLD_PRIMARY_PYTHON = Path("/srv/abit-dev-linux/abit-ai/venv/bin/python")

@@ -8,6 +8,7 @@ import importlib.util
 import ipaddress
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -155,6 +156,12 @@ def v2_primary_identity():
     }
 
 
+def v2_set_source_pin(staged, name, value):
+    pattern = re.compile(r'^' + re.escape(name) + r' = [^\n]*$', re.M)
+    assert len(pattern.findall(staged)) == 1, name
+    return pattern.sub(lambda _: name + ' = ' + repr(value), staged, count=1)
+
+
 def v2_source_bytes(label):
     if label in {"erp_client", "erp_launcher", "erp_stop"}:
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
@@ -174,11 +181,7 @@ def v2_source_bytes(label):
                if label == "erp_launcher" else {}),
         }
         for name, value in pins.items():
-            old = name + " = None"
-            if name == "APPROVED_POST_JOURNAL_PATH" and old not in staged:
-                staged += "\n" + old + "\n"
-            assert staged.count(old) == 1, (label, name)
-            staged = staged.replace(old, name + " = " + repr(value), 1)
+            staged = v2_set_source_pin(staged, name, value)
         return staged.encode()
     if label == "operator_transport":
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
@@ -204,9 +207,7 @@ def v2_source_bytes(label):
             "APPROVED_OLD_LEDGER_PATH": "/srv/abit/old-data/agentic-governance.sqlite",
         }
         for name, value in pins.items():
-            old = name + " = None"
-            assert staged.count(old) == 1
-            staged = staged.replace(old, name + " = " + repr(value), 1)
+            staged = v2_set_source_pin(staged, name, value)
         return staged.encode()
     if label == "core_erp_runtime":
         return ("from pathlib import Path\nV2_CONTROL_FILE = Path('" +
@@ -806,7 +807,7 @@ class ReleaseControllerTests(unittest.TestCase):
                 with self.assertRaises(release.ReleaseBlocked):
                     release.load_manifest(path, digest)
 
-    def test_separate_v2_client_keeps_native_allowlist_and_fails_closed_without_pins(self):
+    def test_separate_v2_client_keeps_native_allowlist_and_fails_closed_on_mismatched_pins(self):
         client_path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_client"]
         spec = importlib.util.spec_from_file_location("orch21_guest_v2_fixture", client_path)
         client = importlib.util.module_from_spec(spec)
@@ -820,9 +821,9 @@ class ReleaseControllerTests(unittest.TestCase):
                          (3_000_000, 4 * 1024 * 1024, 8))
         self.assertEqual(client.V2_WSS, V2_WSS)
         self.assertEqual(client.V2_PATH, V2_PATH)
-        self.assertEqual(client.APPROVED_OWNER_ID, None)
-        self.assertEqual(client.APPROVED_TARGET_ID, None)
-        self.assertEqual(client.APPROVED_ROUTE_EPOCH, None)
+        self.assertEqual(client.APPROVED_OWNER_ID, '03519eef-e01d-4c45-8e07-266b35d0ac91')
+        self.assertEqual(client.APPROVED_TARGET_ID, 'E28408DAF224F95B58BB722955E18119')
+        self.assertEqual(client.APPROVED_ROUTE_EPOCH, 2)
         with self.assertRaisesRegex(ValueError, "reviewed fixed native localhost identity"):
             client.ClientConfig(
                 bridge_id="bridge-fixture", local_base="http://127.0.0.1:8000",
@@ -834,7 +835,8 @@ class ReleaseControllerTests(unittest.TestCase):
              patch.object(client, "APPROVED_TARGET_ID", "target-fixture"), \
              patch.object(client, "APPROVED_ROUTE_EPOCH", 2), \
              patch.object(client, "APPROVED_CONFIG_PATH", "/tmp/config"), \
-             patch.object(client, "APPROVED_CONTROL_TOKEN_PATH", "/tmp/control"):
+             patch.object(client, "APPROVED_CONTROL_TOKEN_PATH", "/tmp/control"), \
+             patch.object(client, "APPROVED_POST_JOURNAL_PATH", None):
             fields = dict(
                 bridge_id="bridge-fixture", local_base="http://127.0.0.1:8000",
                 native_token_file="/tmp/native", control_token_file="/tmp/control",
@@ -1013,7 +1015,8 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(rollback["uncertain_outcome"],
                          "hold_for_original_receipt_reconciliation")
         for label in ("erp_client", "erp_launcher", "erp_stop"):
-            self.assertIsNone(release._v2_source_literal(path(label), "APPROVED_OWNER_ID"))
+            self.assertEqual(release._v2_source_literal(path(label), "APPROVED_OWNER_ID"),
+                             '03519eef-e01d-4c45-8e07-266b35d0ac91')
         worker = path("core_worker_launcher").read_text()
         self.assertIn("route.require_private_worker_boundary()", worker)
         self.assertIn("asyncio.run(module.OwnerWorker(FastAPI()).run())", worker)

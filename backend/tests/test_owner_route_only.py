@@ -37,9 +37,11 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
         from open_webui.routers import agentic_owner_gateway as gateway
 
         with patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}):
-            with self.assertRaises(HTTPException) as absent:
-                gateway._receipt_read_auth('x' * 48)
-            self.assertEqual(absent.exception.status_code, 503)
+            with tempfile.TemporaryDirectory(prefix='receipt-read-missing-', dir=os.environ['TMPDIR']) as missing:
+                with patch.object(gateway, 'V2_RECEIPT_READ_TOKEN_FILE', Path(missing) / 'missing'):
+                    with self.assertRaises(HTTPException) as absent:
+                        gateway._receipt_read_auth('x' * 48)
+                    self.assertEqual(absent.exception.status_code, 503)
             with tempfile.TemporaryDirectory(prefix='receipt-read-', dir=os.environ['TMPDIR']) as tmp:
                 directory = Path(tmp)
                 directory.chmod(0o2750)
@@ -61,6 +63,63 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(HTTPException) as changed:
                         gateway._receipt_read_auth('r' * 48)
                     self.assertEqual(changed.exception.status_code, 503)
+
+    async def test_signed_gateway_call_preserves_one_original_id_and_reply(self):
+        from contextlib import nullcontext
+        import json
+        from unittest.mock import AsyncMock, MagicMock
+        from open_webui.routers import agentic_owner_gateway as owner_gateway
+        from open_webui.utils import agentic_gateway_sessions as sessions
+        from open_webui.utils import agentic_bridge as bridge_module
+        from open_webui.utils import agentic_owner_worker as worker
+        from open_webui.utils import agentic_gateway_operations as operations
+
+        body = {
+            'session_id': 'agws-' + 'a' * 48,
+            'call_id': 'call-original-1',
+            'operation': 'repository.read',
+            'route_binding': {'binding': {'target_id': 'target-1', 'route_epoch': 2}},
+        }
+        request = SimpleNamespace(
+            headers={'x-abit-gateway-time': '100'}, app=SimpleNamespace(),
+        )
+
+        async def stream():
+            yield json.dumps(body).encode()
+
+        request.stream = stream
+        db = MagicMock()
+        db.execute.return_value.fetchone.return_value = {
+            'scope_json': json.dumps({'role': 'developer'}),
+        }
+        connection = MagicMock()
+        connection.__enter__.return_value = db
+        bridge = SimpleNamespace(close=AsyncMock())
+        result = {'call_id': body['call_id'], 'state': 'completed'}
+        with patch.object(owner_gateway, '_v2_route_trust', return_value={
+                 'edge_secret': b'edge', 'public_key': b'public', 'target_id': 'target-1',
+             }), patch.object(owner_gateway, '_config', return_value={}), \
+             patch.object(sessions, '_bound_v2_call'), \
+             patch.object(sessions, 'connect', return_value=connection), \
+             patch.object(sessions, 'call', new_callable=AsyncMock) as call, \
+             patch.object(sessions, 'signed_action_response',
+                          return_value=(b'{"reply":true}', 'signed')) as sign, \
+             patch.object(bridge_module, 'ERPBridge', return_value=bridge), \
+             patch.object(worker, 'native_original_scope',
+                          return_value=nullcontext()) as original, \
+             patch.object(operations, 'registry', return_value={}):
+            call.return_value = result
+            response = await owner_gateway.gateway_call_v2(request)
+        from open_webui.utils.agentic_bridge import digest
+        self.assertEqual(original.call_args.args[0],
+                         'agov-gateway-' + digest([body['session_id'], body['call_id']])[:48])
+        self.assertEqual(original.call_args.kwargs,
+                         {'target_id': 'target-1', 'route_epoch': 2})
+        call.assert_awaited_once()
+        sign.assert_called_once()
+        bridge.close.assert_awaited_once()
+        self.assertEqual(response.body, b'{"reply":true}')
+        self.assertEqual(response.headers['x-abit-gateway-response-signature'], 'signed')
 
     def test_unpinned_startup_fails_before_core_import(self):
         with self.assertRaisesRegex(RuntimeError, 'operator pins'):

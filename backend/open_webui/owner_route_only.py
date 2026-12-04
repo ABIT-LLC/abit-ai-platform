@@ -30,22 +30,27 @@ WS_PATH = PREFIX + '/erp-channel/v2'
 
 # Activation requires a reviewed source change with exact operator readbacks.
 # Request bodies, .env, and CLI options cannot select these identities.
-APPROVED_LEDGER_PATH = None
-APPROVED_WEBUI_DATABASE_URL = None
-APPROVED_CONTROL_TOKEN_FILE = None
-APPROVED_ERP_CONFIG_FILE = None
-APPROVED_OWNER_UID = None
+APPROVED_LEDGER_PATH = Path('/srv/abit-dev-linux/abit-ai/data/owner-route-v2/agentic-governance.sqlite')
+APPROVED_WEBUI_DATABASE_URL = 'sqlite:////srv/abit-dev-linux/abit-ai/data/owner-route-v2/webui.db'
+APPROVED_CONTROL_TOKEN_FILE = Path('/srv/abit-dev-linux/abit-ai/config/erp-assignment/owner-route-control-token-v2')
+APPROVED_ERP_CONFIG_FILE = Path('/srv/abit-dev-linux/abit-ai/data/owner-route-v2/erp-config.json')
+APPROVED_OWNER_UID = 999
 
-# A future dedicated worker must pin the already-running primary process, not
-# merely the pathname of an old SQLite file. PID reuse, service restart, a
-# different mount view, or a changed launcher holds every new external effect.
-# No worker runs while this reviewed identity remains unset.
+# The dedicated worker pins the already-running primary process, including
+# its ledger inode and launcher. Identity drift holds new external effects.
 OLD_PRIMARY_UNIT = 'abit-ai.service'
 OLD_PRIMARY_LAUNCHER = Path('/srv/abit-dev-linux/abit-ai/deployment/run-production.py')
 OLD_PRIMARY_PYTHON = Path('/srv/abit-dev-linux/abit-ai/venv/bin/python')
-APPROVED_OLD_PRIMARY_IDENTITY = None
-# The reviewed private-worker source is enabled, but every live identity,
-# trust key and path pin below remains unset until signed release activation.
+APPROVED_OLD_PRIMARY_IDENTITY = {
+    'pid': 3940587,
+    'start_ticks': 223207678,
+    'cmdline_sha256': 'c6baac9b17d8e12e9d8a535cb09e7bdf375f9d383432121340ed62d8fb0805e5',
+    'launcher_sha256': '6873f039b38ecaf7eebde16e0ff1d6436ddb78579e7ab88ca722f9d804d78397',
+    'ledger_dev': 2049,
+    'ledger_ino': 3701081,
+}
+# Source pins alone do not activate the route. Signed release and installed
+# runtime readbacks are still required.
 PRIVATE_WORKER_SCHEMA_ENABLED = True
 OWNER_WORKER_ENABLED = True
 # The dedicated v2 worker unit is the sole polling worker. The route process

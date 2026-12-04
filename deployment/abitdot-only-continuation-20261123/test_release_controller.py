@@ -2265,7 +2265,7 @@ class ReleaseControllerTests(unittest.TestCase):
             "schema": "abit.orch21.erp-eight-service-operator.v1",
             "mode": "preflight", "release_id": release_id,
             "manifest_sha256": manifest_sha, "command_sha256": operator_sha,
-            "preimage_sha256": "e" * 64, "result_sha256": "f" * 64,
+            "preimage_sha256": "e" * 64, "result_sha256": "",
             "original_request_replayed": False,
             "image_roles": {role: {} for role in
                             ("backend_worker", "scheduler", "frontend")},
@@ -2274,6 +2274,8 @@ class ReleaseControllerTests(unittest.TestCase):
                 "db", "redis_cache", "redis_queue", "websocket")},
             "journal": {},
         }
+        guest_receipt["result_sha256"] = hashlib.sha256(
+            transport._canonical(guest_receipt["container_roles"])).hexdigest()
         primary_identity = {
             "pid": 123, "start_ticks": 456,
             "cmdline_sha256": "1" * 64, "launcher_sha256": "2" * 64,
@@ -2320,6 +2322,13 @@ class ReleaseControllerTests(unittest.TestCase):
                 "preflight", release_id=release_id,
                 manifest_sha256=manifest_sha,
                 operator_sha256=operator_sha), guest_receipt)
+            original_result_sha256 = guest_receipt["result_sha256"]
+            guest_receipt["result_sha256"] = "f" * 64
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "result digest differs"):
+                fixed.guest_operator(
+                    "preflight", release_id=release_id,
+                    manifest_sha256=manifest_sha, operator_sha256=operator_sha)
+            guest_receipt["result_sha256"] = original_result_sha256
             self.assertEqual(fixed.read_old_primary_identity(), primary_identity)
             self.assertEqual(fixed.read_private_webui_db(), private_db)
             primary_identity["pid"] = 0
@@ -2349,6 +2358,7 @@ class ReleaseControllerTests(unittest.TestCase):
             guest_receipt["mode"] = "journal-read"
             guest_receipt["image_roles"] = {}
             guest_receipt["container_roles"] = {}
+            guest_receipt["result_sha256"] = hashlib.sha256(b"{}").hexdigest()
             guest_receipt["journal"] = {
                 "path": transport.GUEST_JOURNAL_PATH,
                 "rows_sha256": "a" * 64,
@@ -2379,13 +2389,13 @@ class ReleaseControllerTests(unittest.TestCase):
             "--manifest /root/orch21-erp-" + release_id + ".json "
             "--manifest-sha256 " + manifest_sha)
         self.assertEqual(calls[2][1]["timeout"], 90)
-        self.assertEqual(calls[3][0][-2:], [str(helper), "primary-read"])
-        self.assertEqual(calls[4][0][-2:], [str(helper), "private-db-read"])
+        self.assertEqual(calls[4][0][-2:], [str(helper), "primary-read"])
+        self.assertEqual(calls[5][0][-2:], [str(helper), "private-db-read"])
         self.assertEqual(calls[-2][0][-1],
             "sudo -n python3 -B /root/erp_eight_service_operator.py journal-read "
             "--manifest /root/orch21-erp-" + release_id + ".json "
             "--manifest-sha256 " + manifest_sha)
-        self.assertEqual(len(calls), 10)
+        self.assertEqual(len(calls), 11)
 
     def test_v2_root_signed_operator_uses_pinned_unprivileged_guest_ssh(self):
         path = SOURCE.with_name("v2_operator_transport.py")

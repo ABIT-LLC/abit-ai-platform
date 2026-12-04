@@ -322,6 +322,13 @@ class FixedV2OperatorCommandRoute:
                 or type(receipt["image_roles"]) is not dict
                 or type(receipt["container_roles"]) is not dict):
             raise OperatorRouteDenied("guest operator receipt identity differs")
+        try:
+            actual_result_sha256 = hashlib.sha256(
+                _canonical(receipt["container_roles"])).hexdigest()
+        except (TypeError, ValueError) as error:
+            raise OperatorRouteDenied("guest operator result digest is invalid") from error
+        if receipt["result_sha256"] != actual_result_sha256:
+            raise OperatorRouteDenied("guest operator result digest differs")
         if mode == "journal-read":
             detail = receipt["journal"]
             counts = detail.get("row_counts") if type(detail) is dict else None

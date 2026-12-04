@@ -657,7 +657,7 @@ async def gateway_call_v2(request: Request):
     from open_webui.utils import agentic_gateway_sessions as gateway
     from open_webui.utils.agentic_gateway_operations import registry
     from open_webui.utils.agentic_tool_gateway import CapabilityUnavailable
-    from open_webui.utils.agentic_bridge import ERPBridge
+    from open_webui.utils.agentic_bridge import ERPBridge, digest
 
     trust = _v2_route_trust()
     raw = bytearray()

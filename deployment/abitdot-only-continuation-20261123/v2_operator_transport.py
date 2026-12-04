@@ -59,7 +59,28 @@ GUEST_OPERATOR_MODES = frozenset(("preflight", "install", "readback", "rollback"
 GUEST_JOURNAL_PATH = "/var/lib/abit-erp-agentic-channel-v2/post.sqlite"
 GUEST_JOURNAL_SCHEMA_SHA256 = "4aa320ef038837fe8c60fe1172d6a6a3fef845f9cbcf5209b0781cde4e569411"
 CORE_V2_SERVICES = ("abit-ai-owner-route-v2.service", "abit-ai-owner-worker-v2.service")
+CORE_TUNNEL_SERVICE = "abit-ai-owner-route-v2-ssh-tunnel.service"
 GUEST_V2_SERVICE = "abit-erp-agentic-channel-v2.service"
+GUEST_BRIDGE_SERVICE = "abit-erp-owner-route-v2-forwarder.service"
+RELAY_SERVICE = "aibit-linux-relay-watchdog.service"
+EDGE_SERVICE = "abit-dev-linux-mcp-auth.service"
+RELAY_RUNTIME_FILE = Path("/srv/abit-dev-linux/relay-runtime/service/aibit_relay.cjs")
+EDGE_RUNTIME_FILE = Path("/opt/abit-dev-linux-mcp/src/gateway.js")
+RELAY_PIN_FILE = Path("/srv/abit-dev-linux/relay-runtime/state/owner-route-v2.json")
+EDGE_PIN_FILE = Path("/var/lib/abit-ai-agentic-gateway/owner-routes-v2.json")
+RELAY_EDGE_INSTALLED_FILES = {
+    "relay_runtime": "/srv/abit-dev-linux/relay-runtime/service/aibit_relay.cjs",
+    "edge_runtime": "/opt/abit-dev-linux-mcp/src/gateway.js",
+    "relay_module": "/srv/abit-dev-linux/relay-runtime/service/agentic-gateway/relay.cjs",
+    "relay_route": "/srv/abit-dev-linux/relay-runtime/service/agentic-gateway/route_v2.cjs",
+    "relay_config": "/srv/abit-dev-linux/relay-runtime/service/agentic-gateway/route_config_v2.cjs",
+    "relay_boundary": "/srv/abit-dev-linux/relay-runtime/service/agentic-gateway/send_boundary_v2.cjs",
+    "relay_wire": "/srv/abit-dev-linux/relay-runtime/service/agentic-gateway/wire.cjs",
+    "edge_module": "/opt/abit-dev-linux-mcp/src/agentic-gateway/edge.mjs",
+    "edge_route": "/opt/abit-dev-linux-mcp/src/agentic-gateway/route_v2.cjs",
+    "edge_config": "/opt/abit-dev-linux-mcp/src/agentic-gateway/route_config_v2.cjs",
+    "edge_wire": "/opt/abit-dev-linux-mcp/src/agentic-gateway/wire.cjs",
+}
 GUEST_RUNTIME_FILES = {
     "module": "/srv/erp/channel-v2-separate/erp_channel_client_v2.py",
     "launcher": "/srv/erp/channel-v2-separate/run_client_v2.py",
@@ -274,18 +295,19 @@ class FixedV2OperatorCommandRoute:
         return state
 
     def read_new_v2_services(self) -> dict[str, str]:
-        """Read only the two new Core units and the separate guest unit."""
+        """Read the new route, worker, tunnel, channel and guest bridge units."""
         result = {}
-        for service in CORE_V2_SERVICES:
+        for service in (*CORE_V2_SERVICES, CORE_TUNNEL_SERVICE):
             result[service] = self._unit_status(
                 ["/usr/bin/systemctl", "show", "-p", "ActiveState",
                  "-p", "MainPID", "--no-pager", service])
         if (_sha(SSH_CONFIG) != self.ssh_config_sha256
                 or _sha(SSH_KNOWN_HOSTS) != APPROVED_SSH_KNOWN_HOSTS_SHA256):
             raise OperatorRouteDenied("guest SSH route changed")
-        result[GUEST_V2_SERVICE] = self._unit_status(self._ssh_argv(
-            "sudo -n systemctl show -p ActiveState -p MainPID "
-            + GUEST_V2_SERVICE))
+        for service in (GUEST_V2_SERVICE, GUEST_BRIDGE_SERVICE):
+            result[service] = self._unit_status(self._ssh_argv(
+                "sudo -n systemctl show -p ActiveState -p MainPID "
+                + service))
         return result
 
     def guest_operator(self, mode: str, *, release_id: str,
@@ -884,6 +906,8 @@ class FixedV2GuestContainerReadback:
         self.operator_sha256 = operator_sha256
         self.preimage = copy.deepcopy(preimage)
         self.candidate_images = copy.deepcopy(candidate_images)
+        self.release_images = copy.deepcopy(release_images)
+        self.release_containers = copy.deepcopy(release_containers)
         self.preimage_sha256 = hashlib.sha256(_canonical(self.preimage)).hexdigest()
 
     def read_installed(self) -> dict:
@@ -1026,3 +1050,386 @@ class FixedV2CoreRuntimeReadback:
                 raise OperatorRouteDenied(
                     "fixed Core runtime file is unavailable: " + label) from error
         return result
+
+
+
+class FixedV2DeploymentReadback:
+    """Assemble the deployed identity only after independent live boundaries agree.
+
+    The release controller still compares this result with its exact manifest
+    and separately verifies signed ERP canary evidence. This reader never
+    starts a service, changes a route, or constructs a success receipt.
+    """
+
+    def __init__(self, *, route: FixedV2OperatorCommandRoute,
+                 core_runtime: FixedV2CoreRuntimeReadback,
+                 guest_runtime: FixedV2GuestRuntimeReadback,
+                 guest_containers: FixedV2GuestContainerReadback,
+                 guest_journal: FixedV2GuestJournalReadback,
+                 expected_identity: dict, expected_private_db: dict,
+                 relay_edge: dict):
+        if (not isinstance(route, FixedV2OperatorCommandRoute)
+                or not isinstance(core_runtime, FixedV2CoreRuntimeReadback)
+                or not isinstance(guest_runtime, FixedV2GuestRuntimeReadback)
+                or not isinstance(guest_containers, FixedV2GuestContainerReadback)
+                or not isinstance(guest_journal, FixedV2GuestJournalReadback)
+                or type(expected_identity) is not dict
+                or type(expected_private_db) is not dict
+                or type(relay_edge) is not dict):
+            raise OperatorRouteDenied("fixed deployed readback inputs differ")
+        expected_relay = {
+            "relay_candidate_sha256", "edge_gateway_candidate_sha256",
+            "relay_pin_sha256", "edge_pin_sha256", "relay_uid", "edge_uid",
+            "installed_files",
+        }
+        installed = relay_edge.get("installed_files")
+        if (set(relay_edge) != expected_relay
+                or type(installed) is not dict
+                or set(installed) != set(RELAY_EDGE_INSTALLED_FILES.values())
+                or any(type(value) is not str or _SHA256.fullmatch(value) is None
+                       for value in installed.values())
+                or any(type(relay_edge[key]) is not str
+                       or _SHA256.fullmatch(relay_edge[key]) is None
+                       for key in expected_relay if key.endswith("sha256"))
+                or any(type(relay_edge[key]) is not int
+                       or relay_edge[key] < 1
+                       for key in ("relay_uid", "edge_uid"))):
+            raise OperatorRouteDenied("fixed Relay/Edge release pins differ")
+        self.route = route
+        self.core_runtime = core_runtime
+        self.guest_runtime = guest_runtime
+        self.guest_containers = guest_containers
+        self.guest_journal = guest_journal
+        self.expected_identity = copy.deepcopy(expected_identity)
+        self.expected_private_db = copy.deepcopy(expected_private_db)
+        self.relay_edge = copy.deepcopy(relay_edge)
+
+    @staticmethod
+    def _owned_sha(path: Path, uid: int, mode: int) -> str:
+        if path.resolve(strict=True) != path:
+            raise OperatorRouteDenied("fixed Relay/Edge pin path has a symlink")
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != uid
+                    or stat.S_IMODE(before.st_mode) != mode
+                    or before.st_nlink != 1 or not 0 < before.st_size <= 1024 * 1024):
+                raise OperatorRouteDenied("fixed Relay/Edge pin custody differs")
+            data = os.read(fd, before.st_size)
+            after = os.fstat(fd)
+            if (len(data) != before.st_size
+                    or (before.st_dev, before.st_ino, before.st_size,
+                        before.st_mtime_ns, before.st_mode)
+                       != (after.st_dev, after.st_ino, after.st_size,
+                           after.st_mtime_ns, after.st_mode)):
+                raise OperatorRouteDenied("fixed Relay/Edge pin changed during read")
+            return hashlib.sha256(data).hexdigest()
+        finally:
+            os.close(fd)
+
+    def read_deployed_v2_identity(self) -> dict:
+        expected = self.expected_identity
+        if (not _canonical(self.route.read_owner_route()) ==
+                _canonical(expected["owner_route"])
+                or not _canonical(self.route.read_old_primary_identity()) ==
+                       _canonical(expected["old_primary_identity"])
+                or not _canonical(self.route.read_private_webui_db()) ==
+                       _canonical(self.expected_private_db)
+                or self.route.guest_legacy_channel_status() != "active"):
+            raise OperatorRouteDenied("fixed deployed Core/legacy identity differs")
+        statuses = self.route.read_new_v2_services()
+        if (set(statuses) != {
+                expected["core_service"], expected["core_worker_service"],
+                expected["guest_service"], CORE_TUNNEL_SERVICE,
+                GUEST_BRIDGE_SERVICE}
+                or any(state != "active" for state in statuses.values())):
+            raise OperatorRouteDenied("fixed deployed v2 services are not all active")
+        for service in (RELAY_SERVICE, EDGE_SERVICE):
+            if self.route._unit_status([
+                    "/usr/bin/systemctl", "show", "-p", "ActiveState",
+                    "-p", "MainPID", "--no-pager", service]) != "active":
+                raise OperatorRouteDenied("fixed deployed Core/Relay service differs")
+        core_files = self.core_runtime.read_installed_files()
+        if any(core_files[label]["sha256"] != expected["source_sha256"][label]
+               for label in CORE_INSTALLED_FILES):
+            raise OperatorRouteDenied("fixed deployed Core source differs")
+        guest_files = self.guest_runtime.read_installed_files()
+        if set(guest_files) != set(GUEST_RUNTIME_FILES):
+            raise OperatorRouteDenied("fixed deployed guest source differs")
+        installed = self.guest_containers.read_installed()
+        if (set(installed) != {"image_roles", "container_roles", "result_sha256"}
+                or self.guest_journal.read_guest_post_journal_rows()[
+                    "row_counts"]["uncertain"] != 0):
+            raise OperatorRouteDenied("fixed deployed guest inventory differs")
+        pins = self.relay_edge
+        if (any(_sha(Path(path)) != pins["installed_files"][path]
+                for path in RELAY_EDGE_INSTALLED_FILES.values())
+                or pins["installed_files"][str(RELAY_RUNTIME_FILE)] !=
+                   pins["relay_candidate_sha256"]
+                or pins["installed_files"][str(EDGE_RUNTIME_FILE)] !=
+                   pins["edge_gateway_candidate_sha256"]
+                or self._owned_sha(RELAY_PIN_FILE, pins["relay_uid"], 0o600)
+                   != pins["relay_pin_sha256"]
+                or self._owned_sha(EDGE_PIN_FILE, pins["edge_uid"], 0o600)
+                   != pins["edge_pin_sha256"]):
+            raise OperatorRouteDenied("fixed deployed Relay/Edge source differs")
+        return copy.deepcopy(expected)
+
+
+
+class FixedV2GuestImageRollback:
+    """One original guest rollback command and a separate read-only result."""
+
+    def __init__(self, *, route: FixedV2OperatorCommandRoute,
+                 installed: FixedV2GuestContainerReadback):
+        if (not isinstance(route, FixedV2OperatorCommandRoute)
+                or not isinstance(installed, FixedV2GuestContainerReadback)
+                or installed.route is not route):
+            raise OperatorRouteDenied("fixed guest rollback route differs")
+        self.route = route
+        self.installed = installed
+
+    def _receipt(self, mode: str) -> dict:
+        item = self.installed
+        receipt = self.route.guest_operator(
+            mode, release_id=item.release_id,
+            manifest_sha256=item.manifest_sha256,
+            operator_sha256=item.operator_sha256)
+        if (receipt["result_sha256"] != item.preimage_sha256
+                or _canonical(receipt["container_roles"]) !=
+                   _canonical(item.preimage)
+                or _canonical(receipt["image_roles"]) !=
+                   _canonical(item.candidate_images)
+                or (mode == "preflight"
+                    and receipt["preimage_sha256"] != item.preimage_sha256)):
+            raise OperatorRouteDenied("fixed guest rollback result differs")
+        return receipt
+
+    def restore_erp_images(self, release_images: dict) -> bool:
+        if (type(release_images) is not dict
+                or _canonical(release_images) !=
+                   _canonical(self.installed.release_images)):
+            raise OperatorRouteDenied("fixed guest rollback image plan differs")
+        self._receipt("rollback")
+        return True
+
+    def read_restored(self) -> dict:
+        receipt = self._receipt("preflight")
+        return {
+            "preimage_sha256": self.installed.preimage_sha256,
+            "result_sha256": receipt["result_sha256"],
+            "image_roles": receipt["image_roles"],
+            "container_roles": receipt["container_roles"],
+        }
+
+
+
+class FixedV2NewServiceStopper:
+    """Stop only five new v2 units after the signed route is held.
+
+    A private exclusive intent precedes the first systemd command. An unknown
+    command outcome leaves that intent in place and never retries the stop.
+    """
+
+    STOP_ORDER = (
+        CORE_V2_SERVICES[1], GUEST_V2_SERVICE, GUEST_BRIDGE_SERVICE,
+        CORE_TUNNEL_SERVICE, CORE_V2_SERVICES[0],
+    )
+
+    def __init__(self, *, cas: SignedV2RouteCas,
+                 held_route: dict, old_primary: dict):
+        if (not isinstance(cas, SignedV2RouteCas)
+                or type(held_route) is not dict
+                or held_route.get("state") != "held"
+                or type(old_primary) is not dict):
+            raise OperatorRouteDenied("fixed v2 service stop identity differs")
+        self.cas = cas
+        self.route = cas.route
+        self.held_route = copy.deepcopy(held_route)
+        self.old_primary = copy.deepcopy(old_primary)
+
+    @staticmethod
+    def _original_stop(argv: list[str]) -> None:
+        try:
+            result = subprocess.run(argv, input=b"", capture_output=True,
+                                    timeout=60, check=False)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise OperatorRouteDenied("original v2 service stop outcome is unknown") from error
+        if (result.returncode != 0 or result.stdout or result.stderr):
+            raise OperatorRouteDenied("original v2 service stop outcome is unknown")
+
+    def stop_new_v2_services(self, services) -> bool:
+        if (os.geteuid() != 0 or type(services) not in (tuple, list)
+                or tuple(services) != self.STOP_ORDER
+                or _canonical(self.route.read_owner_route()) !=
+                   _canonical(self.held_route)
+                or _canonical(self.route.read_old_primary_identity()) !=
+                   _canonical(self.old_primary)
+                or self.route.guest_legacy_channel_status() != "active"):
+            raise OperatorRouteDenied("fixed v2 service stop starting identity differs")
+        before = self.route.read_new_v2_services()
+        if (set(before) != set(self.STOP_ORDER)
+                or any(state != "active" for state in before.values())):
+            raise OperatorRouteDenied("fixed v2 service stop preimage differs")
+        path = self.cas.receipts_dir / (
+            self.cas.release_id + ".v2-service-stop.intent.json")
+        intent = {
+            "schema": "abit.orch21.v2-service-stop-intent.v1",
+            "release_id": self.cas.release_id,
+            "manifest_sha256": self.cas.manifest_sha256,
+            "commit": self.cas.commit,
+            "services": list(self.STOP_ORDER),
+            "held_route_sha256": hashlib.sha256(
+                _canonical(self.held_route)).hexdigest(),
+            "old_primary_sha256": hashlib.sha256(
+                _canonical(self.old_primary)).hexdigest(),
+        }
+        try:
+            self.cas._write_once(path, _canonical(intent) + b"\n")
+        except OSError as error:
+            raise OperatorRouteDenied(
+                "original v2 service stop intent already exists; reconcile without replay"
+            ) from error
+        for service in self.STOP_ORDER:
+            if service in (GUEST_V2_SERVICE, GUEST_BRIDGE_SERVICE):
+                argv = self.route._ssh_argv(
+                    "sudo -n systemctl stop -- " + service)
+            else:
+                argv = ["/usr/bin/systemctl", "stop", "--", service]
+            self._original_stop(argv)
+        after = self.route.read_new_v2_services()
+        if (set(after) != set(self.STOP_ORDER)
+                or any(state != "inactive" for state in after.values())
+                or _canonical(self.route.read_old_primary_identity()) !=
+                   _canonical(self.old_primary)
+                or self.route.guest_legacy_channel_status() != "active"):
+            raise OperatorRouteDenied(
+                "original v2 service stop readback differs; reconcile without replay")
+        return True
+
+
+
+class FixedV2ReleaseActions:
+    """One pinned release action object for controller activation and rollback.
+
+    Construction is inert. The controller must first verify the detached
+    manifest and signed pre-release receipts, then bind this object from its
+    source-reviewed fixed package. Each effect keeps its own exclusive intent;
+    unknown outcomes never trigger an automatic second command.
+    """
+
+    def __init__(self, *, cas: SignedV2RouteCas,
+                 journal: FixedV2GuestJournalReadback,
+                 deployed: FixedV2DeploymentReadback,
+                 guest_rollback: FixedV2GuestImageRollback,
+                 stopper: FixedV2NewServiceStopper,
+                 snapshot_dir: Path):
+        route = cas.route
+        if (not isinstance(cas, SignedV2RouteCas)
+                or not isinstance(journal, FixedV2GuestJournalReadback)
+                or not isinstance(deployed, FixedV2DeploymentReadback)
+                or not isinstance(guest_rollback, FixedV2GuestImageRollback)
+                or not isinstance(stopper, FixedV2NewServiceStopper)
+                or any(item.route is not route for item in
+                       (journal, deployed, guest_rollback, stopper))
+                or stopper.cas is not cas
+                or guest_rollback.installed is not deployed.guest_containers
+                or not isinstance(snapshot_dir, Path)
+                or not snapshot_dir.is_absolute()):
+            raise OperatorRouteDenied("fixed release action components differ")
+        self.cas = cas
+        self.route = route
+        self.journal = journal
+        self.deployed = deployed
+        self.guest_rollback = guest_rollback
+        self.stopper = stopper
+        self.snapshot_dir = snapshot_dir
+        self._latest_snapshot = None
+
+    def read_owner_route(self) -> dict:
+        return self.route.read_owner_route()
+
+    def read_old_primary_identity(self) -> dict:
+        return self.route.read_old_primary_identity()
+
+    def read_private_webui_db(self) -> dict:
+        return self.route.read_private_webui_db()
+
+    def read_guest_post_journal(self) -> dict:
+        return self.journal.read_guest_post_journal()
+
+    def read_guest_post_journal_rows(self) -> dict:
+        return self.journal.read_guest_post_journal_rows()
+
+    def read_new_v2_services(self) -> dict:
+        return self.route.read_new_v2_services()
+
+    def enable_owner_route(self, command: dict) -> bool:
+        return self.cas.enable_owner_route(command)
+
+    def hold_owner_route(self, command: dict) -> bool:
+        return self.cas.hold_owner_route(command)
+
+    def read_deployed_v2_identity(self) -> dict:
+        return self.deployed.read_deployed_v2_identity()
+
+    def stop_new_v2_services(self, services) -> bool:
+        return self.stopper.stop_new_v2_services(services)
+
+    def snapshot_latest_guest_post_journal(self) -> dict:
+        if self._latest_snapshot is not None:
+            raise OperatorRouteDenied(
+                "original guest post journal snapshot already attempted")
+        self._latest_snapshot = "unknown"
+        item = self.guest_rollback.installed
+        observed = self.route.snapshot_guest_journal(
+            release_id=item.release_id,
+            manifest_sha256=item.manifest_sha256,
+            operator_sha256=item.operator_sha256,
+            preimage_sha256=item.preimage_sha256,
+            artifact_dir=self.snapshot_dir)
+        self._latest_snapshot = observed
+        return observed
+
+    def restore_erp_images(self, release_images: dict) -> bool:
+        if type(self._latest_snapshot) is not dict:
+            raise OperatorRouteDenied(
+                "guest post journal preservation is not acknowledged")
+        return self.guest_rollback.restore_erp_images(release_images)
+
+    def read_v2_rollback_state(self) -> dict:
+        snapshot = self._latest_snapshot
+        if type(snapshot) is not dict:
+            raise OperatorRouteDenied("guest rollback snapshot is unavailable")
+        if (_canonical(self.route.read_owner_route()) !=
+                _canonical(self.stopper.held_route)
+                or _canonical(self.route.read_old_primary_identity()) !=
+                   _canonical(self.stopper.old_primary)
+                or self.route.guest_legacy_channel_status() != "active"):
+            raise OperatorRouteDenied("guest rollback preserved primary differs")
+        statuses = self.route.read_new_v2_services()
+        if (set(statuses) != set(FixedV2NewServiceStopper.STOP_ORDER)
+                or any(state != "inactive" for state in statuses.values())):
+            raise OperatorRouteDenied("guest rollback new services remain active")
+        self.guest_rollback.read_restored()
+        current_rows = self.journal.read_guest_post_journal_rows()
+        if (current_rows.get("rows_sha256") != snapshot.get("rows_sha256")
+                or _canonical(current_rows.get("row_counts")) !=
+                   _canonical(snapshot.get("row_counts"))):
+            raise OperatorRouteDenied("guest rollback post journal changed")
+        installed = self.guest_rollback.installed
+        return {
+            "owner_route": copy.deepcopy(self.stopper.held_route),
+            "old_primary_identity": copy.deepcopy(self.stopper.old_primary),
+            "primary_running": True,
+            "legacy_channel_running": True,
+            "images": {role: image["rollback_sha256"] for role, image in
+                       installed.release_images.items()},
+            "containers": {role: item["rollback_image_sha256"] for role, item in
+                           installed.release_containers.items()},
+            # The guest operator proved the exact original DB/sites container
+            # IDs and volume mounts after restoring the app roles. No site
+            # volume was replaced by the image switch or rollback.
+            "site_records_preserved": True,
+            "guest_post_journal_rows_sha256": snapshot["rows_sha256"],
+        }

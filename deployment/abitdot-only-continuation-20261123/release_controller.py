@@ -1115,6 +1115,32 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
     }
     if _v2_source_literal(transport_source, "CORE_INSTALLED_FILES") != core_installed_files:
         raise ReleaseBlocked("owner route v2 fixed Core installed inventory differs")
+    relay_edge = plan["relay_edge"]
+    fixed_relay_paths = {
+        "RELAY_RUNTIME_FILE": relay_edge["relay_runtime_path"],
+        "EDGE_RUNTIME_FILE": relay_edge["edge_gateway_path"],
+        "RELAY_PIN_FILE": relay_edge["relay_pin_path"],
+        "EDGE_PIN_FILE": relay_edge["edge_pin_path"],
+    }
+    if (any(_v2_source_literal(transport_source, label) != path
+            for label, path in fixed_relay_paths.items())
+            or _v2_source_literal(transport_source, "RELAY_SERVICE") !=
+               relay_edge["relay_service"]
+            or _v2_source_literal(transport_source, "EDGE_SERVICE") !=
+               relay_edge["edge_service"]
+            or _v2_source_literal(transport_source, "CORE_TUNNEL_SERVICE") !=
+               "abit-ai-owner-route-v2-ssh-tunnel.service"
+            or _v2_source_literal(transport_source, "GUEST_BRIDGE_SERVICE") !=
+               "abit-erp-owner-route-v2-forwarder.service"):
+        raise ReleaseBlocked("owner route v2 fixed Relay/Edge installed inventory differs")
+    installed_relay_paths = _v2_source_literal(
+        transport_source, "RELAY_EDGE_INSTALLED_FILES")
+    if (type(installed_relay_paths) is not dict
+            or len(installed_relay_paths) != 11
+            or len(set(installed_relay_paths.values())) != 11
+            or set(installed_relay_paths.values()) !=
+               set(_v2_relay_edge_installed_files(plan))):
+        raise ReleaseBlocked("owner route v2 full Relay/Edge installed file set differs")
     guest_runtime_files = {
         "module": plan["guest"]["module_path"],
         "launcher": plan["guest"]["launcher_path"],
@@ -3368,7 +3394,11 @@ def rollback_v2_release(manifest_path: Path, expected_sha256: str,
             raise ReleaseBlocked("owner route v2 hold readback differs")
         journal.record("v2_hold_ack_verified", command_id=command_id,
                        signed_envelope_sha256=ack_sha)
-        services = (core["worker_service"], guest["service"], core["service"])
+        services = (
+            core["worker_service"], guest["service"],
+            "abit-erp-owner-route-v2-forwarder.service",
+            "abit-ai-owner-route-v2-ssh-tunnel.service", core["service"],
+        )
         journal.record("v2_stop_new_services_intent", services=list(services))
         if actions.stop_new_v2_services(services) is not True:
             raise ReleaseBlocked("owner route v2 new-service stop was not acknowledged")

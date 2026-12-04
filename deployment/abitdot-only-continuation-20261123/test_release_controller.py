@@ -1085,6 +1085,18 @@ class ReleaseControllerTests(unittest.TestCase):
                                     "fixed Core installed inventory differs"):
             release.verify_v2_release_sources(bad_transport, source)
         transport_path.write_bytes(transport_original)
+        transport_changed = transport_original.replace(
+            b'/opt/abit-dev-linux-mcp/src/gateway.js',
+            b'/opt/abit-dev-linux-mcp/src/unreviewed.js', 1)
+        self.assertNotEqual(transport_original, transport_changed)
+        transport_path.write_bytes(transport_changed)
+        bad_transport = copy.deepcopy(value)
+        bad_transport["owner_route_v2"]["source_sha256"]["operator_transport"] = (
+            hashlib.sha256(transport_changed).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "fixed Relay/Edge installed inventory differs"):
+            release.verify_v2_release_sources(bad_transport, source)
+        transport_path.write_bytes(transport_original)
         listener_path = repo / release.V2_SOURCE_PATHS["private_proxy_listener"]
         listener_original = listener_path.read_bytes()
         listener_changed = listener_original.replace(
@@ -2527,6 +2539,34 @@ class ReleaseControllerTests(unittest.TestCase):
                 with self.assertRaisesRegex(transport.OperatorRouteDenied,
                                             "replacement differs"):
                     reader.read_installed()
+            rollback = transport.FixedV2GuestImageRollback(
+                route=route, installed=reader)
+            original_receipt = {
+                **receipt,
+                "container_roles": preimage,
+                "result_sha256": reader.preimage_sha256,
+            }
+            with patch.object(route, "guest_operator",
+                              return_value=original_receipt) as rollback_call:
+                self.assertTrue(rollback.restore_erp_images(release_images))
+                self.assertEqual(rollback.read_restored()["container_roles"],
+                                 preimage)
+                self.assertEqual(rollback_call.call_args_list[0].args,
+                                 ("rollback",))
+                self.assertEqual(rollback_call.call_args_list[1].args,
+                                 ("preflight",))
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "image plan differs"):
+                    rollback.restore_erp_images({
+                        **release_images, "frontend": {
+                            **release_images["frontend"],
+                            "candidate_sha256": "f" * 64}})
+            with patch.object(route, "guest_operator",
+                              return_value={**original_receipt,
+                                            "result_sha256": "f" * 64}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "result differs"):
+                    rollback.read_restored()
 
     def test_v2_core_installed_runtime_readback_requires_exact_bytes_and_custody(self):
         path = SOURCE.with_name("v2_operator_transport.py")
@@ -2560,6 +2600,94 @@ class ReleaseControllerTests(unittest.TestCase):
                 with self.assertRaisesRegex(transport.OperatorRouteDenied,
                                             "symlink"):
                     reader.read_installed_files()
+
+    def test_v2_deployed_identity_requires_live_core_guest_and_relay_boundaries(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_deployed_boundary", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        core_reader = object.__new__(transport.FixedV2CoreRuntimeReadback)
+        guest_reader = object.__new__(transport.FixedV2GuestRuntimeReadback)
+        image_reader = object.__new__(transport.FixedV2GuestContainerReadback)
+        journal_reader = object.__new__(transport.FixedV2GuestJournalReadback)
+        owner_route = {"owner": "owner-fixture", "state": "enabled",
+                       "epoch": 2}
+        primary = {"pid": 123, "start_ticks": 456}
+        private_db = {"path": "/srv/private/webui.db", "owner_uid": 999}
+        source_hashes = {label: "a" * 64 for label in
+                         transport.CORE_INSTALLED_FILES}
+        expected = {
+            "owner_route": owner_route,
+            "old_primary_identity": primary,
+            "core_service": transport.CORE_V2_SERVICES[0],
+            "core_worker_service": transport.CORE_V2_SERVICES[1],
+            "guest_service": transport.GUEST_V2_SERVICE,
+            "source_sha256": source_hashes,
+        }
+        pins = {
+            "relay_candidate_sha256": "b" * 64,
+            "edge_gateway_candidate_sha256": "c" * 64,
+            "relay_pin_sha256": "d" * 64,
+            "edge_pin_sha256": "e" * 64,
+            "relay_uid": 999, "edge_uid": 997,
+            "installed_files": {
+                path: "1" * 64 for path in
+                transport.RELAY_EDGE_INSTALLED_FILES.values()},
+        }
+        pins["installed_files"][str(transport.RELAY_RUNTIME_FILE)] = pins[
+            "relay_candidate_sha256"]
+        pins["installed_files"][str(transport.EDGE_RUNTIME_FILE)] = pins[
+            "edge_gateway_candidate_sha256"]
+        statuses = {name: "active" for name in
+                    (*transport.CORE_V2_SERVICES, transport.CORE_TUNNEL_SERVICE,
+                     transport.GUEST_V2_SERVICE, transport.GUEST_BRIDGE_SERVICE)}
+        file_hashes = {Path(path): digest for path, digest in
+                       pins["installed_files"].items()}
+        private_hashes = {
+            transport.RELAY_PIN_FILE: pins["relay_pin_sha256"],
+            transport.EDGE_PIN_FILE: pins["edge_pin_sha256"],
+        }
+        with patch.object(route, "read_owner_route", return_value=owner_route), \
+             patch.object(route, "read_old_primary_identity", return_value=primary), \
+             patch.object(route, "read_private_webui_db", return_value=private_db), \
+             patch.object(route, "guest_legacy_channel_status", return_value="active"), \
+             patch.object(route, "read_new_v2_services", return_value=statuses), \
+             patch.object(route, "_unit_status", return_value="active"), \
+             patch.object(route, "_ssh_argv", side_effect=lambda command: [
+                 "ssh-fixture", command]), \
+             patch.object(core_reader, "read_installed_files", return_value={
+                 label: {"sha256": source_hashes[label]} for label in source_hashes}), \
+             patch.object(guest_reader, "read_installed_files", return_value={
+                 label: {} for label in transport.GUEST_RUNTIME_FILES}), \
+             patch.object(image_reader, "read_installed", return_value={
+                 "image_roles": {}, "container_roles": {}, "result_sha256": "f" * 64}), \
+             patch.object(journal_reader, "read_guest_post_journal_rows",
+                          return_value={"row_counts": {"uncertain": 0}}), \
+             patch.object(transport, "_sha", side_effect=file_hashes.get), \
+             patch.object(transport.FixedV2DeploymentReadback, "_owned_sha",
+                          side_effect=lambda path, uid, mode: private_hashes[path]):
+            reader = transport.FixedV2DeploymentReadback(
+                route=route, core_runtime=core_reader, guest_runtime=guest_reader,
+                guest_containers=image_reader, guest_journal=journal_reader,
+                expected_identity=expected, expected_private_db=private_db,
+                relay_edge=pins)
+            self.assertEqual(reader.read_deployed_v2_identity(), expected)
+            with patch.object(route, "read_new_v2_services", return_value={
+                    **statuses, transport.GUEST_V2_SERVICE: "inactive"}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "services are not all active"):
+                    reader.read_deployed_v2_identity()
+            with patch.object(journal_reader, "read_guest_post_journal_rows",
+                              return_value={"row_counts": {"uncertain": 1}}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "guest inventory differs"):
+                    reader.read_deployed_v2_identity()
+            with patch.object(route, "read_owner_route",
+                              return_value={**owner_route, "epoch": 3}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "Core/legacy identity differs"):
+                    reader.read_deployed_v2_identity()
 
     def test_v2_root_signed_operator_uses_pinned_unprivileged_guest_ssh(self):
         path = SOURCE.with_name("v2_operator_transport.py")
@@ -2708,7 +2836,7 @@ class ReleaseControllerTests(unittest.TestCase):
         calls = []
         def run(argv, **kwargs):
             calls.append(argv)
-            state = b"ActiveState=inactive\nMainPID=0\n" if len(calls) == 3 else (
+            state = b"ActiveState=inactive\nMainPID=0\n" if len(calls) == 4 else (
                 b"ActiveState=active\nMainPID=123\n")
             return types.SimpleNamespace(returncode=0, stderr=b"", stdout=state)
         with patch.object(transport, "SSH_CONFIG", config), \
@@ -2719,18 +2847,192 @@ class ReleaseControllerTests(unittest.TestCase):
             self.assertEqual(observed, {
                 transport.CORE_V2_SERVICES[0]: "active",
                 transport.CORE_V2_SERVICES[1]: "active",
+                transport.CORE_TUNNEL_SERVICE: "active",
                 transport.GUEST_V2_SERVICE: "inactive",
+                transport.GUEST_BRIDGE_SERVICE: "active",
             })
-            self.assertEqual([item[-1] for item in calls[:2]],
-                             list(transport.CORE_V2_SERVICES))
-            self.assertEqual(calls[2][-2], transport.SSH_HOST)
-            self.assertIn(transport.GUEST_V2_SERVICE, calls[2][-1])
+            self.assertEqual([item[-1] for item in calls[:3]],
+                             [*transport.CORE_V2_SERVICES,
+                              transport.CORE_TUNNEL_SERVICE])
+            self.assertEqual(calls[3][-2], transport.SSH_HOST)
+            self.assertIn(transport.GUEST_V2_SERVICE, calls[3][-1])
+            self.assertIn(transport.GUEST_BRIDGE_SERVICE, calls[4][-1])
             bad = types.SimpleNamespace(returncode=0, stderr=b"",
                                         stdout=b"ActiveState=active\nMainPID=0\n")
             with patch.object(transport.subprocess, "run", return_value=bad):
                 with self.assertRaisesRegex(transport.OperatorRouteDenied,
                                             "status differs"):
                     route.read_new_v2_services()
+
+    def test_v2_new_service_stop_is_one_shot_and_preserves_old_services(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_stop_boundary", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        cas = object.__new__(transport.SignedV2RouteCas)
+        cas.route = route
+        cas.release_id = "ABIT-ORCH-21-fixture-12345678"
+        cas.manifest_sha256 = "a" * 64
+        cas.commit = "b" * 40
+        cas.receipts_dir = self.root
+        held = {"owner": "owner-fixture", "state": "held", "epoch": 3}
+        primary = {"pid": 123, "start_ticks": 456}
+        stopper = transport.FixedV2NewServiceStopper(
+            cas=cas, held_route=held, old_primary=primary)
+        active = {service: "active" for service in stopper.STOP_ORDER}
+        inactive = {service: "inactive" for service in stopper.STOP_ORDER}
+        commands = []
+        def original_stop(argv, **kwargs):
+            commands.append(argv)
+            return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+        with patch.object(transport.os, "geteuid", return_value=0), \
+             patch.object(route, "read_owner_route", return_value=held), \
+             patch.object(route, "read_old_primary_identity", return_value=primary), \
+             patch.object(route, "guest_legacy_channel_status", return_value="active"), \
+             patch.object(route, "read_new_v2_services",
+                          side_effect=[active, inactive]), \
+             patch.object(route, "_ssh_argv",
+                          side_effect=lambda remote: ["ssh-fixture", remote]), \
+             patch.object(transport.subprocess, "run", side_effect=original_stop):
+            self.assertTrue(stopper.stop_new_v2_services(stopper.STOP_ORDER))
+        self.assertEqual(len(commands), 5)
+        self.assertEqual(commands[0][-1], transport.CORE_V2_SERVICES[1])
+        self.assertIn(transport.GUEST_V2_SERVICE, commands[1][-1])
+        self.assertIn(transport.GUEST_BRIDGE_SERVICE, commands[2][-1])
+        self.assertEqual(commands[3][-1], transport.CORE_TUNNEL_SERVICE)
+        self.assertEqual(commands[4][-1], transport.CORE_V2_SERVICES[0])
+        intent = self.root / (cas.release_id + ".v2-service-stop.intent.json")
+        self.assertEqual(json.loads(intent.read_text())["services"],
+                         list(stopper.STOP_ORDER))
+        with patch.object(transport.os, "geteuid", return_value=0), \
+             patch.object(route, "read_owner_route", return_value=held), \
+             patch.object(route, "read_old_primary_identity", return_value=primary), \
+             patch.object(route, "guest_legacy_channel_status", return_value="active"), \
+             patch.object(route, "read_new_v2_services", return_value=active), \
+             patch.object(transport.subprocess, "run") as no_replay:
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "intent already exists"):
+                stopper.stop_new_v2_services(stopper.STOP_ORDER)
+            no_replay.assert_not_called()
+        cas2 = object.__new__(transport.SignedV2RouteCas)
+        cas2.route = route
+        cas2.release_id = "ABIT-ORCH-21-fixture-lost-ack"
+        cas2.manifest_sha256 = cas.manifest_sha256
+        cas2.commit = cas.commit
+        cas2.receipts_dir = self.root
+        unknown = transport.FixedV2NewServiceStopper(
+            cas=cas2, held_route=held, old_primary=primary)
+        with patch.object(transport.os, "geteuid", return_value=0), \
+             patch.object(route, "read_owner_route", return_value=held), \
+             patch.object(route, "read_old_primary_identity", return_value=primary), \
+             patch.object(route, "guest_legacy_channel_status", return_value="active"), \
+             patch.object(route, "read_new_v2_services", return_value=active), \
+             patch.object(transport.subprocess, "run",
+                          side_effect=transport.subprocess.TimeoutExpired(
+                              "systemctl", 60)) as timed_out:
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "outcome is unknown"):
+                unknown.stop_new_v2_services(unknown.STOP_ORDER)
+            self.assertEqual(timed_out.call_count, 1)
+        unknown_intent = self.root / (
+            cas2.release_id + ".v2-service-stop.intent.json")
+        self.assertTrue(unknown_intent.is_file())
+        with patch.object(transport.os, "geteuid", return_value=0), \
+             patch.object(route, "read_owner_route", return_value=held), \
+             patch.object(route, "read_old_primary_identity", return_value=primary), \
+             patch.object(route, "guest_legacy_channel_status", return_value="active"), \
+             patch.object(route, "read_new_v2_services", return_value=active), \
+             patch.object(transport.subprocess, "run") as no_replay:
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "intent already exists"):
+                unknown.stop_new_v2_services(unknown.STOP_ORDER)
+            no_replay.assert_not_called()
+
+    def test_v2_release_actions_preserve_snapshot_and_read_restored_state(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_release_actions_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        cas = object.__new__(transport.SignedV2RouteCas)
+        cas.route = route
+        journal = object.__new__(transport.FixedV2GuestJournalReadback)
+        journal.route = route
+        deployed = object.__new__(transport.FixedV2DeploymentReadback)
+        deployed.route = route
+        installed = object.__new__(transport.FixedV2GuestContainerReadback)
+        installed.route = route
+        installed.release_id = "ABIT-ORCH-21-fixture-12345678"
+        installed.manifest_sha256 = "a" * 64
+        installed.operator_sha256 = "b" * 64
+        installed.preimage_sha256 = "c" * 64
+        installed.release_images = {
+            "backend_worker": {"rollback_sha256": "d" * 64}}
+        installed.release_containers = {
+            "backend": {"rollback_image_sha256": "e" * 64}}
+        deployed.guest_containers = installed
+        rollback = object.__new__(transport.FixedV2GuestImageRollback)
+        rollback.route = route
+        rollback.installed = installed
+        stopper = object.__new__(transport.FixedV2NewServiceStopper)
+        stopper.route = route
+        stopper.cas = cas
+        stopper.held_route = {"owner": "owner-fixture",
+                              "state": "held", "epoch": 3}
+        stopper.old_primary = {"pid": 123, "start_ticks": 456}
+        actions = transport.FixedV2ReleaseActions(
+            cas=cas, journal=journal, deployed=deployed,
+            guest_rollback=rollback, stopper=stopper,
+            snapshot_dir=self.root)
+        snapshot = {
+            "rows_sha256": "f" * 64,
+            "row_counts": {"prepared": 0, "sent": 0,
+                           "confirmed": 1, "uncertain": 0}}
+        with patch.object(route, "snapshot_guest_journal",
+                          return_value=snapshot) as original:
+            self.assertEqual(actions.snapshot_latest_guest_post_journal(),
+                             snapshot)
+            original.assert_called_once_with(
+                release_id=installed.release_id,
+                manifest_sha256=installed.manifest_sha256,
+                operator_sha256=installed.operator_sha256,
+                preimage_sha256=installed.preimage_sha256,
+                artifact_dir=self.root)
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "already attempted"):
+                actions.snapshot_latest_guest_post_journal()
+            original.assert_called_once()
+        statuses = {service: "inactive" for service in
+                    transport.FixedV2NewServiceStopper.STOP_ORDER}
+        with patch.object(route, "read_owner_route",
+                          return_value=stopper.held_route), \
+             patch.object(route, "read_old_primary_identity",
+                          return_value=stopper.old_primary), \
+             patch.object(route, "guest_legacy_channel_status",
+                          return_value="active"), \
+             patch.object(route, "read_new_v2_services", return_value=statuses), \
+             patch.object(journal, "read_guest_post_journal_rows",
+                          return_value={"rows_sha256": "f" * 64,
+                                        "row_counts": snapshot["row_counts"]}), \
+             patch.object(rollback, "read_restored", return_value={
+                 "preimage_sha256": "c" * 64}) as restored, \
+             patch.object(rollback, "restore_erp_images",
+                          return_value=True) as restore:
+            self.assertTrue(actions.restore_erp_images(
+                installed.release_images))
+            restore.assert_called_once_with(installed.release_images)
+            observed = actions.read_v2_rollback_state()
+            self.assertTrue(observed["site_records_preserved"])
+            self.assertEqual(observed["guest_post_journal_rows_sha256"],
+                             "f" * 64)
+            restored.assert_called_once()
+            with patch.object(journal, "read_guest_post_journal_rows",
+                              return_value={"rows_sha256": "0" * 64,
+                                            "row_counts": snapshot["row_counts"]}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "post journal changed"):
+                    actions.read_v2_rollback_state()
 
     def test_v2_transport_rejects_unpinned_guest_runtime_receipt(self):
         path = SOURCE.with_name("v2_operator_transport.py")

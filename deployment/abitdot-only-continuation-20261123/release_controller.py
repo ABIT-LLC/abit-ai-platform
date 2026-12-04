@@ -1337,7 +1337,7 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
         repo, V2_SOURCE_PATHS["guest_bridge_forwarder_unit"]),
         1024 * 1024).decode("utf-8")
     unit_required = (
-        "User=codex", "Group=codex", "Restart=no", "NoNewPrivileges=yes",
+        "User=erp-channel-v2", "Group=erp-channel-v2", "Restart=no", "NoNewPrivileges=yes",
         "ProtectSystem=strict", "CapabilityBoundingSet=",
         "ExecStart=/usr/bin/python3 -B /opt/abit-erp-agentic-channel-v2/guest_bridge_forwarder_v2.py",
     )

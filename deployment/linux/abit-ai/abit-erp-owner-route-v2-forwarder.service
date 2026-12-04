@@ -5,8 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=codex
-Group=codex
+User=erp-channel-v2
+Group=erp-channel-v2
 ExecStart=/usr/bin/python3 -B /opt/abit-erp-agentic-channel-v2/guest_bridge_forwarder_v2.py
 Restart=no
 NoNewPrivileges=yes

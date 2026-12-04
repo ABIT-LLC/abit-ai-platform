@@ -1083,6 +1083,19 @@ class ReleaseControllerTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseBlocked, "guest bridge pin differs: LISTEN_PORT"):
             release.verify_v2_release_sources(bad_bridge, source)
         bridge_path.write_bytes(bridge_original)
+        bridge_unit_path = repo / release.V2_SOURCE_PATHS["guest_bridge_forwarder_unit"]
+        bridge_unit_original = bridge_unit_path.read_bytes()
+        bridge_unit_changed = bridge_unit_original.replace(
+            b"User=erp-channel-v2\nGroup=erp-channel-v2\n",
+            b"User=codex\nGroup=codex\n", 1)
+        self.assertNotEqual(bridge_unit_original, bridge_unit_changed)
+        bridge_unit_path.write_bytes(bridge_unit_changed)
+        bad_bridge_unit = copy.deepcopy(value)
+        bad_bridge_unit["owner_route_v2"]["source_sha256"]["guest_bridge_forwarder_unit"] = (
+            hashlib.sha256(bridge_unit_changed).hexdigest())
+        with self.assertRaisesRegex(release.ReleaseBlocked, "guest bridge unit differs"):
+            release.verify_v2_release_sources(bad_bridge_unit, source)
+        bridge_unit_path.write_bytes(bridge_unit_original)
         tunnel_path = repo / release.V2_SOURCE_PATHS["ssh_tunnel_unit"]
         tunnel_original = tunnel_path.read_bytes()
         tunnel_changed = tunnel_original.replace(

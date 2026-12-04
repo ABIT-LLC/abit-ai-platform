@@ -2419,6 +2419,12 @@ class ReleaseControllerTests(unittest.TestCase):
                     "containers": {}, "runtime_files": pins}
         with patch.object(guest, "RUNTIME_FILES", files), \
              patch.object(guest, "RUNTIME_OWNER_UID", os.geteuid()):
+            self.assertEqual(guest.require_runtime_pins(manifest), pins)
+            with self.assertRaisesRegex(RuntimeError, "inventory incomplete"):
+                guest.require_runtime_pins({**manifest, "runtime_files": {}})
+            with self.assertRaisesRegex(RuntimeError, "inventory incomplete"):
+                guest.require_runtime_pins({
+                    **manifest, "runtime_files": {**pins, "module": "bad"}})
             receipt = guest.runtime_read(manifest, "a" * 64, "b" * 64)
             self.assertEqual(receipt["mode"], "runtime-read")
             self.assertEqual(set(receipt["journal"]["runtime_files"]), set(files))

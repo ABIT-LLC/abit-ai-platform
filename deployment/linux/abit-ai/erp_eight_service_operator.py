@@ -113,6 +113,16 @@ def atomic_intent(path, data, *, first=False):
         os.close(dfd)
 
 
+def require_runtime_pins(manifest):
+    pins = manifest.get("runtime_files")
+    require(type(pins) is dict and set(pins) == set(RUNTIME_FILES)
+            and all(type(value) is str
+                    and re.fullmatch(r"[0-9a-f]{64}", value)
+                    for value in pins.values()),
+            "Guest runtime source inventory incomplete")
+    return pins
+
+
 def load_manifest(args):
     path = Path(args.manifest)
     require(path.is_absolute() and path.parent == Path("/root"), "Manifest path must be private /root")
@@ -128,6 +138,7 @@ def load_manifest(args):
     require(set(manifest.get("images", {})) == {"backend_worker", "scheduler", "frontend"}, "Three image pins incomplete")
     require(manifest.get("journal_path") == str(JOURNAL), "Guest journal path pin changed")
     require(set(manifest.get("mtls", {})) == set(MTLS_FILES), "mTLS file pins incomplete")
+    require_runtime_pins(manifest)
     command_sha = file_sha(Path(__file__))
     require(command_sha == manifest.get("command_sha256"), "Operator source SHA changed")
     return manifest, sha, command_sha
@@ -690,9 +701,7 @@ def snapshot_journal(manifest, manifest_sha, command_sha):
 
 def runtime_read(manifest, manifest_sha, command_sha):
     """Prove the installed v2 client/bridge bytes directly on the guest."""
-    pins = manifest.get("runtime_files")
-    require(type(pins) is dict and set(pins) == set(RUNTIME_FILES),
-            "Guest runtime source inventory incomplete")
+    pins = require_runtime_pins(manifest)
     observed = {}
     for name, absolute in RUNTIME_FILES.items():
         path = Path(absolute)

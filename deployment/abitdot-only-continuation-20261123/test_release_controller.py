@@ -3000,7 +3000,9 @@ class ReleaseControllerTests(unittest.TestCase):
         images = {
             role: {
                 "tag": "orch21-" + role, "config_sha256": "c" * 64,
-                "rootfs_sha256": "d" * 64, "label_role": role,
+                "rootfs_sha256": "d" * 64,
+                "label_role": ("backend-worker" if role == "backend_worker"
+                               else role),
             }
             for role in plan["images"]
         }

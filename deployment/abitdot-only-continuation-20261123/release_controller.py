@@ -3560,11 +3560,13 @@ def _v2_guest_operator_inputs(manifest: dict, plan: dict,
                    "sha256:" + compact["preimage_image_sha256"]):
             raise ReleaseBlocked("guest full container preimage differs: " + role)
     candidate_images = {}
+    image_labels = {"backend_worker": "backend-worker",
+                    "scheduler": "scheduler", "frontend": "frontend"}
     for role, image in operator_manifest["images"].items():
         if (type(image) is not dict
                 or set(image) != {"tag", "config_sha256", "rootfs_sha256",
                                   "label_role"}
-                or image["label_role"] != role):
+                or image["label_role"] != image_labels[role]):
             raise ReleaseBlocked("guest candidate image pin differs: " + role)
         candidate_images[role] = {
             "tag": image["tag"],

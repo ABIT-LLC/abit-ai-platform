@@ -2445,6 +2445,8 @@ class ReleaseControllerTests(unittest.TestCase):
              patch.object(transport, "SSH_KNOWN_HOSTS", known_hosts), \
              patch.object(transport, "APPROVED_SSH_CONFIG_SHA256", ssh_sha), \
              patch.object(transport, "APPROVED_SSH_KNOWN_HOSTS_SHA256", known_hosts_sha), \
+             patch.object(transport, "_core_webui_secret",
+                          return_value="test-only-owner-route-secret"), \
              patch.object(transport.subprocess, "run", side_effect=run):
             fixed = transport.FixedV2OperatorCommandRoute(
                 core_helper_sha256=helper_sha, ssh_config_sha256=ssh_sha)
@@ -2508,8 +2510,13 @@ class ReleaseControllerTests(unittest.TestCase):
                 fixed.guest_operator("journal-read", release_id=release_id,
                                      manifest_sha256=manifest_sha,
                                      operator_sha256=operator_sha)
-        self.assertEqual(calls[0][0][:5],
-                         ["/usr/bin/sudo", "-n", "-u", "mcpdev", "/usr/bin/env"])
+        self.assertEqual(calls[0][0][:6],
+                         ["/usr/bin/sudo", "-n", "--preserve-env=WEBUI_SECRET_KEY",
+                          "-u", "mcpdev", "/usr/bin/env"])
+        self.assertEqual(calls[0][1]["env"]["WEBUI_SECRET_KEY"],
+                         "test-only-owner-route-secret")
+        self.assertFalse(any("test-only-owner-route-secret" in arg
+                             for arg in calls[0][0]))
         self.assertEqual(calls[0][0][-2:], [str(helper), "route-read"])
         self.assertEqual(calls[1][0][0], "/usr/bin/ssh")
         self.assertEqual(calls[1][0][-2], transport.SSH_HOST)

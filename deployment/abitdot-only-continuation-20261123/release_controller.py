@@ -1353,6 +1353,7 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             "APPROVED_SSH_KNOWN_HOSTS_SHA256": plan["guest"]["ssh_known_hosts_sha256"],
             "SSH_OPERATOR_UID": 722237112,
             "SSH_OPERATOR_USER": "jimran@abitcons.com",
+            "CORE_WEBUI_ENVFILE": "/etc/abit-ai/orch21-owner-route-v2.env",
         },
     }
     for label, pins in expected.items():

@@ -1228,6 +1228,8 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
         "operator_transport": {
             "APPROVED_SSH_CONFIG_SHA256": plan["guest"]["ssh_config_sha256"],
             "APPROVED_SSH_KNOWN_HOSTS_SHA256": plan["guest"]["ssh_known_hosts_sha256"],
+            "SSH_OPERATOR_UID": 722237112,
+            "SSH_OPERATOR_USER": "jimran@abitcons.com",
         },
     }
     for label, pins in expected.items():

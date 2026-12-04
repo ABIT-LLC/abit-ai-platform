@@ -2291,6 +2291,31 @@ class ReleaseControllerTests(unittest.TestCase):
             "--manifest-sha256 " + manifest_sha)
         self.assertEqual(len(calls), 10)
 
+    def test_v2_root_signed_operator_uses_pinned_unprivileged_guest_ssh(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_root_ssh_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        config = self.root / "root-ssh-config"
+        hosts = self.root / "root-known-hosts"
+        for item in (config, hosts):
+            item.write_bytes(b"pinned")
+            item.chmod(0o600)
+        owner_uid = os.geteuid()
+        with patch.object(transport, "SSH_CONFIG", config), \
+             patch.object(transport, "SSH_KNOWN_HOSTS", hosts), \
+             patch.object(transport, "SSH_OPERATOR_UID", owner_uid), \
+             patch.object(transport.os, "geteuid", return_value=0):
+            argv = transport.FixedV2OperatorCommandRoute._ssh_argv("true")
+            self.assertEqual(argv[:4], ["/usr/bin/sudo", "-n", "-u",
+                                        transport.SSH_OPERATOR_USER])
+            self.assertEqual(argv[4:7], ["/usr/bin/ssh", "-F", str(config)])
+            self.assertEqual(argv[-2:], [transport.SSH_HOST, "true"])
+            with patch.object(transport, "SSH_OPERATOR_UID", owner_uid + 1):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "trust file"):
+                    transport.FixedV2OperatorCommandRoute._ssh_argv("true")
+
     def test_v2_signed_route_cas_is_one_shot_and_role_signed(self):
         path = SOURCE.with_name("v2_operator_transport.py")
         spec = importlib.util.spec_from_file_location("v2_signed_cas_fixture", path)

@@ -29,6 +29,8 @@ CORE_PRIVATE_DATA_DIR = "/srv/abit-dev-linux/abit-ai/data/owner-route-v2"
 CORE_OWNER_UID = 999
 SSH_CONFIG = Path("/srv/abit-dev-linux/.orch21-laldin-route/ssh_config")
 SSH_HOST = "orch21-laldin-erp-guest"
+SSH_OPERATOR_UID = 722237112
+SSH_OPERATOR_USER = "jimran@abitcons.com"
 SSH_KNOWN_HOSTS = Path("/srv/abit-dev-linux/abit-ai/deployment/agentic-orchestration-recovery-20261123/PROMPT_22_PRESERVATION_20261128T165901Z/ORCH21_LALDIN_GUEST_DISCOVERY_20261202/known_hosts")
 APPROVED_SSH_KNOWN_HOSTS_SHA256 = "0941f9e7cb2bf4cb4a93fef2a9acd23f23bede29dab21842cfb4d359b141d38b"
 APPROVED_SSH_CONFIG_SHA256 = "fc10802b61a46aca46083b870af43d84f98678dc3bfc4ee1e15bdca5a44e5cb9"
@@ -96,12 +98,33 @@ class FixedV2OperatorCommandRoute:
                 or _sha(SSH_CONFIG) != ssh_config_sha256
                 or _sha(SSH_KNOWN_HOSTS) != APPROVED_SSH_KNOWN_HOSTS_SHA256):
             raise OperatorRouteDenied("fixed Core/SSH operator source identity differs")
-        for path in (SSH_CONFIG, SSH_KNOWN_HOSTS):
-            info = path.lstat()
-            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
-                raise OperatorRouteDenied("pinned guest SSH trust file is not private to operator")
+        self._check_ssh_custody()
         self.core_helper_sha256 = core_helper_sha256
         self.ssh_config_sha256 = ssh_config_sha256
+
+    @staticmethod
+    def _check_ssh_custody() -> None:
+        if os.geteuid() not in (0, SSH_OPERATOR_UID):
+            raise OperatorRouteDenied("fixed guest SSH operator identity differs")
+        for path in (SSH_CONFIG, SSH_KNOWN_HOSTS):
+            info = path.lstat()
+            if (not stat.S_ISREG(info.st_mode)
+                    or info.st_uid != SSH_OPERATOR_UID
+                    or stat.S_IMODE(info.st_mode) != 0o600):
+                raise OperatorRouteDenied("pinned guest SSH trust file is not private to operator")
+
+    @staticmethod
+    def _ssh_argv(remote: str) -> list[str]:
+        FixedV2OperatorCommandRoute._check_ssh_custody()
+        argv = ["/usr/bin/ssh", "-F", str(SSH_CONFIG), "-T",
+                "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                "-o", "StrictHostKeyChecking=yes", SSH_HOST, remote]
+        # The signed release controller runs as root. OpenSSH rejects a user
+        # owned config in that identity, so only this fixed guest command runs
+        # as the pinned unprivileged SSH owner. Signing remains root-custodied.
+        if os.geteuid() == 0:
+            return ["/usr/bin/sudo", "-n", "-u", SSH_OPERATOR_USER, *argv]
+        return argv
 
     def _core(self, operation: str, payload: bytes = b"") -> dict:
         if operation not in ("route-read", "route-cas", "primary-read",
@@ -179,11 +202,9 @@ class FixedV2OperatorCommandRoute:
         if (_sha(SSH_CONFIG) != self.ssh_config_sha256
                 or _sha(SSH_KNOWN_HOSTS) != APPROVED_SSH_KNOWN_HOSTS_SHA256):
             raise OperatorRouteDenied("guest SSH route changed")
-        argv = ["/usr/bin/ssh", "-F", str(SSH_CONFIG), "-T",
-                "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                "-o", "StrictHostKeyChecking=yes", SSH_HOST,
-                "sudo -n systemctl show -p ActiveState -p MainPID "
-                "abit-erp-agentic-channel.service"]
+        argv = self._ssh_argv(
+            "sudo -n systemctl show -p ActiveState -p MainPID "
+            "abit-erp-agentic-channel.service")
         result = subprocess.run(argv, input=b"", capture_output=True,
                                 timeout=20, check=False)
         if result.returncode != 0 or result.stderr or len(result.stdout) > 256:
@@ -216,19 +237,14 @@ class FixedV2OperatorCommandRoute:
         if (_sha(SSH_CONFIG) != self.ssh_config_sha256
                 or _sha(SSH_KNOWN_HOSTS) != APPROVED_SSH_KNOWN_HOSTS_SHA256):
             raise OperatorRouteDenied("guest SSH route changed")
-        for path in (SSH_CONFIG, SSH_KNOWN_HOSTS):
-            info = path.lstat()
-            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
-                raise OperatorRouteDenied("guest SSH trust file custody changed")
+        self._check_ssh_custody()
         guest_manifest = "/root/orch21-erp-" + release_id + ".json"
         remote = (
             "sudo -n python3 -B " + GUEST_OPERATOR_PATH + " " + mode
             + " --manifest " + guest_manifest
             + " --manifest-sha256 " + manifest_sha256
         )
-        argv = ["/usr/bin/ssh", "-F", str(SSH_CONFIG), "-T",
-                "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                "-o", "StrictHostKeyChecking=yes", SSH_HOST, remote]
+        argv = self._ssh_argv(remote)
         result = subprocess.run(argv, input=b"", capture_output=True,
                                 timeout=900 if mode in ("install", "rollback") else 90,
                                 check=False)
@@ -296,10 +312,7 @@ class FixedV2OperatorCommandRoute:
         if (_sha(SSH_CONFIG) != self.ssh_config_sha256
                 or _sha(SSH_KNOWN_HOSTS) != APPROVED_SSH_KNOWN_HOSTS_SHA256):
             raise OperatorRouteDenied("guest SSH route changed")
-        for path in (SSH_CONFIG, SSH_KNOWN_HOSTS):
-            info = path.lstat()
-            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
-                raise OperatorRouteDenied("guest SSH trust file custody changed")
+        self._check_ssh_custody()
         parent = artifact_dir.lstat()
         if (not stat.S_ISDIR(parent.st_mode) or parent.st_uid != os.geteuid()
                 or stat.S_IMODE(parent.st_mode) != 0o700):
@@ -311,9 +324,7 @@ class FixedV2OperatorCommandRoute:
             + " --manifest /root/orch21-erp-" + release_id + ".json"
             + " --manifest-sha256 " + manifest_sha256
         )
-        argv = ["/usr/bin/ssh", "-F", str(SSH_CONFIG), "-T",
-                "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                "-o", "StrictHostKeyChecking=yes", SSH_HOST, remote]
+        argv = self._ssh_argv(remote)
         flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
         try:
             fd = os.open(artifact, flags, 0o600)

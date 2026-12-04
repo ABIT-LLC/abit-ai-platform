@@ -267,6 +267,8 @@ async def require_relay_scope(row, packet, owner_id):
 
 def v2_manifest():
     value = manifest()
+    for legacy_key in ("files", "runtime_root", "preserved_runtime_lineage"):
+        value.pop(legacy_key, None)
     value["execution_architecture"]["owner_route_protocol"] = 2
     value["execution_architecture"]["release_signoff_mode"] = "owner_delegated_single_operator"
     value["execution_architecture"]["independent_qa"] = None
@@ -1597,10 +1599,8 @@ class ReleaseControllerTests(unittest.TestCase):
                                       if key != "original_receipt_sha256"}, value, required)
 
     def test_v2_preflight_holds_before_receipts_when_source_units_are_absent(self):
-        base, source, _, _, _, _ = self.files()
+        _, source, _, _, _, _ = self.files()
         value = v2_manifest()
-        value["runtime_root"] = base["runtime_root"]
-        value["files"] = base["files"]
         staged_client = source.parents[1] / release.CHANNEL_CLIENT_SOURCE
         self.assertEqual(staged_client.read_bytes(), CHANNEL_BYTES)
         path, digest = self.package(value)
@@ -1612,10 +1612,8 @@ class ReleaseControllerTests(unittest.TestCase):
                             for item in result["blockers"]))
 
     def test_v2_preflight_cannot_use_old_core_adapter_even_with_all_source_staged(self):
-        base, source, _, _, _, _ = self.files()
+        _, source, _, _, _, _ = self.files()
         value = v2_manifest()
-        value["runtime_root"] = base["runtime_root"]
-        value["files"] = base["files"]
         repo = source.parents[1]
         for label, rel in release.V2_SOURCE_PATHS.items():
             path = repo / rel
@@ -1624,18 +1622,19 @@ class ReleaseControllerTests(unittest.TestCase):
         path, digest = self.package(value)
         with patch.object(release, "verify_source_identity",
                           return_value=value["worktree"]["head"]), \
-             patch.object(release, "APPROVED_CORE_ACTIVATION", object()):
+             patch.object(release, "APPROVED_CORE_ACTIVATION", object()), \
+             patch.object(release.ManifestFileApplier, "validate_plan",
+                          side_effect=AssertionError("legacy file plan used")):
             result = release.preflight(path, digest, self.root, self.root, source,
                                        check_services=False)
         self.assertFalse(result["ready"])
+        self.assertNotIn("legacy file plan used", result["blockers"])
         self.assertIn("approved separate owner-route v2 activation/rollback adapter is unavailable",
                       result["blockers"])
 
     def v2_activation_fixture(self):
-        base, source, _, _, _, _ = self.files()
+        _, source, _, _, _, _ = self.files()
         value = v2_manifest()
-        value["runtime_root"] = base["runtime_root"]
-        value["files"] = base["files"]
         repo = source.parents[1]
         for label, rel in release.V2_SOURCE_PATHS.items():
             staged = repo / rel
@@ -3451,6 +3450,10 @@ class ReleaseControllerTests(unittest.TestCase):
             self.assertEqual(blockers(), [])
 
     def test_v2_delegation_cannot_waive_runtime_guards(self):
+        value = v2_manifest()
+        value["files"] = [{"path": "old-core.py", "operation": "replace"}]
+        with self.assertRaisesRegex(release.ReleaseBlocked, "legacy Core file plan"):
+            release.verify_v2_release_plan(value)
         value = v2_manifest()
         value["release_authorization"]["signoff_policy"]["runtime_guard_waiver_allowed"] = True
         with self.assertRaisesRegex(release.ReleaseBlocked, "single-operator delegation"):

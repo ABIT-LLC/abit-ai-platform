@@ -637,6 +637,9 @@ def verify_v2_release_plan(manifest: dict) -> dict:
     This validates a proposed plan. It does not authorize old-Core stop/start or
     attest live state; source and signed readback are separate gates.
     """
+    if any(key in manifest for key in (
+            "files", "runtime_root", "preserved_runtime_lineage")):
+        raise ReleaseBlocked("owner route v2 cannot carry a legacy Core file plan")
     architecture = manifest.get("execution_architecture")
     if (type(architecture) is not dict
             or type(architecture.get("owner_route_protocol")) is not int
@@ -2204,10 +2207,11 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
     try:
         manifest, digest = load_manifest(manifest_path, expected_sha256)
         commit = verify_source_identity(manifest, source_root)
-        ManifestFileApplier(manifest, source_root, manifest_path.parent).validate_plan()
         verify_erp_channel_client_source(manifest, source_root)
         if (manifest.get("execution_architecture") or {}).get("owner_route_protocol") == 2:
             verify_v2_release_sources(manifest, source_root)
+        else:
+            ManifestFileApplier(manifest, source_root, manifest_path.parent).validate_plan()
     except Exception as error:
         return {"ready": False, "manifest_sha256": None, "blockers": [str(error)]}
     receipts, receipt_blockers = _verify_required_receipts(

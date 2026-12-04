@@ -13,6 +13,7 @@ import argparse
 import ast
 import base64
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -237,7 +238,7 @@ APPROVED_RECEIPT_KEY_SHA256: dict[str, str] = {
 }
 APPROVED_CORE_ACTIVATION = None
 # Source-reviewed operator transport for the separate v2 final epoch CAS.
-# No CLI argument, environment variable or test callback may set production authority.
+# Only bind_v2_release_actions may set this after exact signed release evidence.
 APPROVED_V2_ACTIVATION = None
 
 
@@ -3073,6 +3074,14 @@ def apply_v2_release(manifest_path: Path, expected_sha256: str, receipts_dir: Pa
                                   core["held_route_epoch"])
             or not _v2_equal(actions.read_guest_post_journal(), expected_journal)):
         raise ReleaseBlocked("owner route v2 prepared primary/route/guest journal drift")
+    ready_services = {
+        core["service"]: "active", core["worker_service"]: "active",
+        "abit-ai-owner-route-v2-ssh-tunnel.service": "active",
+        guest["service"]: "active",
+        "abit-erp-owner-route-v2-forwarder.service": "active",
+    }
+    if not _v2_equal(actions.read_new_v2_services(), ready_services):
+        raise ReleaseBlocked("owner route v2 services are not all active before CAS")
     command = _v2_enable_command(manifest, digest, commit, operator_id, maintenance_epoch)
     command_id = command["route"]["command_id"]
     journal = ReleaseJournal(
@@ -3520,6 +3529,167 @@ def apply_release(manifest_path: Path, expected_sha256: str, receipts_dir: Path,
         journal.close()
 
 
+def _v2_guest_operator_inputs(manifest: dict, plan: dict,
+                              operator_manifest: dict) -> tuple[dict, dict, str]:
+    """Cross-bind full guest Docker preimage and candidate pins to the plan."""
+    guest = plan["guest"]
+    if (type(operator_manifest) is not dict
+            or operator_manifest.get("schema") != "abit.orch21.erp-eight-service-operator.v1"
+            or operator_manifest.get("release_id") != manifest["release_id"]
+            or operator_manifest.get("source_commit") !=
+               manifest["native_erp_deployment"]["app_commit"]
+            or operator_manifest.get("source_tree") !=
+               manifest["native_erp_deployment"]["app_tree"]
+            or operator_manifest.get("command_sha256") != guest["operator_sha256"]
+            or operator_manifest.get("journal_path") != guest["post_journal_path"]
+            or operator_manifest.get("journal_owner_uid") != guest["service_uid"]
+            or type(operator_manifest.get("containers")) is not dict
+            or set(operator_manifest["containers"]) != V2_ERP_CONTAINER_ROLES
+            or type(operator_manifest.get("images")) is not dict
+            or set(operator_manifest["images"]) != V2_ERP_IMAGE_ROLES
+            or operator_manifest.get("runtime_files") != {
+                name: hash_value for name, (_, hash_value) in
+                _v2_guest_runtime_files(plan).items()}):
+        raise ReleaseBlocked("private guest operator manifest differs from signed plan")
+    full_preimage = operator_manifest["containers"]
+    for role, compact in plan["containers"].items():
+        full = full_preimage[role]
+        if (type(full) is not dict
+                or full.get("id") != compact["preimage_id"]
+                or full.get("image") !=
+                   "sha256:" + compact["preimage_image_sha256"]):
+            raise ReleaseBlocked("guest full container preimage differs: " + role)
+    candidate_images = {}
+    for role, image in operator_manifest["images"].items():
+        if (type(image) is not dict
+                or set(image) != {"tag", "config_sha256", "rootfs_sha256",
+                                  "label_role"}
+                or image["label_role"] != role):
+            raise ReleaseBlocked("guest candidate image pin differs: " + role)
+        candidate_images[role] = {
+            "tag": image["tag"],
+            "guest_image_id": "sha256:" + plan["images"][role]["candidate_sha256"],
+            "config_sha256": image["config_sha256"],
+            "rootfs_sha256": image["rootfs_sha256"],
+        }
+    preimage_sha = sha256_bytes(canonical_json(full_preimage))
+    return full_preimage, candidate_images, preimage_sha
+
+
+def bind_v2_release_actions(manifest_path: Path, expected_sha256: str,
+                            receipts_dir: Path, trust_dir: Path,
+                            source_root: Path, *, guest_manifest_copy: Path,
+                            guest_journal_backup: Path):
+    """Bind only the reviewed fixed adapter to complete signed release data.
+
+    This is read-only. The guest manifest copy is a private byte-for-byte copy
+    of the installed guest operator manifest; its digest is pinned by the
+    signed release plan. It supplies the original full Docker preimage that
+    the controller's compact plan intentionally does not contain.
+    """
+    global APPROVED_V2_ACTIVATION
+    if APPROVED_V2_ACTIVATION is not None or os.geteuid() != 0:
+        raise ReleaseBlocked("owner route v2 adapter binding requires fresh root custody")
+    manifest, digest = load_manifest(manifest_path, expected_sha256)
+    plan = verify_v2_release_plan(manifest)
+    commit = verify_source_identity(manifest, source_root)
+    verify_v2_release_sources(manifest, source_root)
+    required, blockers = _verify_required_receipts(
+        manifest, digest, receipts_dir, trust_dir, commit)
+    if blockers:
+        raise ReleaseBlocked("owner route v2 adapter evidence is incomplete: "
+                             + "; ".join(blockers))
+    verify_v2_release_readbacks(required, manifest)
+    _v2_verify_prepare_ack(receipts_dir, trust_dir, manifest, digest, commit,
+                           required["operator_recovery"])
+    transport_path = Path(__file__).with_name("v2_operator_transport.py")
+    spec = importlib.util.spec_from_file_location(
+        "orch21_approved_v2_transport", transport_path)
+    if spec is None or spec.loader is None:
+        raise ReleaseBlocked("source-reviewed v2 transport is unavailable")
+    if sha256_file(transport_path) != plan["source_sha256"]["operator_transport"]:
+        raise ReleaseBlocked("source-reviewed v2 transport changed before adapter binding")
+    transport = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(transport)
+    if sha256_file(transport_path) != plan["source_sha256"]["operator_transport"]:
+        raise ReleaseBlocked("source-reviewed v2 transport changed during adapter binding")
+    guest = plan["guest"]
+    try:
+        pinned_copy = transport._private_artifact_sha256(
+            guest_manifest_copy, maximum=1024 * 1024)
+        raw = guest_manifest_copy.read_bytes()
+        if (pinned_copy != guest["operator_manifest_sha256"]
+                or sha256_bytes(raw) != pinned_copy
+                or transport._private_artifact_sha256(
+                    guest_manifest_copy, maximum=1024 * 1024) != pinned_copy):
+            raise ReleaseBlocked("guest operator manifest copy changed")
+        operator_manifest = json.loads(raw, object_pairs_hook=_unique_object)
+    except (OSError, ValueError, TypeError, transport.OperatorRouteDenied) as error:
+        raise ReleaseBlocked("private guest operator manifest copy is unavailable") from error
+    full_preimage, candidate_images, preimage_sha = _v2_guest_operator_inputs(
+        manifest, plan, operator_manifest)
+    core = plan["core"]
+    signed_core = required["operator_recovery"]["owner_route_v2_readback"]
+    route = transport.FixedV2OperatorCommandRoute(
+        core_helper_sha256=plan["source_sha256"]["core_operator"],
+        ssh_config_sha256=guest["ssh_config_sha256"])
+    cas = transport.SignedV2RouteCas(
+        route=route, release_id=manifest["release_id"],
+        manifest_sha256=digest, commit=commit, receipts_dir=receipts_dir)
+    journal = transport.FixedV2GuestJournalReadback(
+        route=route, release_id=manifest["release_id"],
+        manifest_sha256=guest["operator_manifest_sha256"],
+        operator_sha256=guest["operator_sha256"],
+        preimage_sha256=preimage_sha,
+        backup_path=guest_journal_backup,
+        backup_sha256=guest["post_journal_backup_sha256"])
+    installed = transport.FixedV2GuestContainerReadback(
+        route=route, release_id=manifest["release_id"],
+        manifest_sha256=guest["operator_manifest_sha256"],
+        operator_sha256=guest["operator_sha256"],
+        preimage=full_preimage, candidate_images=candidate_images,
+        release_images=plan["images"], release_containers=plan["containers"])
+    runtime = transport.FixedV2GuestRuntimeReadback(
+        route=route, release_id=manifest["release_id"],
+        manifest_sha256=guest["operator_manifest_sha256"],
+        operator_sha256=guest["operator_sha256"],
+        preimage_sha256=preimage_sha, source_sha256=plan["source_sha256"])
+    relay = plan["relay_edge"]
+    deployed = transport.FixedV2DeploymentReadback(
+        route=route,
+        core_runtime=transport.FixedV2CoreRuntimeReadback(
+            source_sha256=plan["source_sha256"]),
+        guest_runtime=runtime, guest_containers=installed,
+        guest_journal=journal,
+        expected_identity=_v2_deployed_identity(manifest, digest, commit),
+        expected_private_db=_v2_private_webui_db_state(core, signed_core),
+        relay_edge={
+            "relay_candidate_sha256": relay["relay_candidate_sha256"],
+            "edge_gateway_candidate_sha256": relay["edge_gateway_candidate_sha256"],
+            "relay_pin_sha256": relay["relay_pin_sha256"],
+            "edge_pin_sha256": relay["edge_pin_sha256"],
+            "relay_uid": relay["relay_uid"], "edge_uid": relay["edge_uid"],
+            "installed_files": _v2_relay_edge_installed_files(plan),
+        })
+    held_route = {
+        "owner": core["owner_id"],
+        "connection_hash": core["connection_hash"],
+        "target_id": core["target_id"],
+        "key_sha256": core["trust"]["signing_public_sha256"],
+        "epoch": core["route_epoch"] + 1, "state": "held",
+    }
+    actions = transport.FixedV2ReleaseActions(
+        cas=cas, journal=journal, deployed=deployed,
+        guest_rollback=transport.FixedV2GuestImageRollback(
+            route=route, installed=installed),
+        stopper=transport.FixedV2NewServiceStopper(
+            cas=cas, held_route=held_route,
+            old_primary=core["old_primary_identity"]),
+        snapshot_dir=receipts_dir)
+    APPROVED_V2_ACTIVATION = actions
+    return actions
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", type=Path, required=True)
@@ -3528,26 +3698,43 @@ def main():
     parser.add_argument("--trust-dir", "--public-key", dest="public_key", type=Path, required=True,
                         help="directory of distinct, approved <receipt-kind>.pem signing keys")
     parser.add_argument("--source-root", type=Path, required=True)
-    parser.add_argument("--preflight", action="store_true")
-    parser.add_argument("--apply", action="store_true")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--preflight", action="store_true")
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--verify-acceptance", action="store_true")
+    mode.add_argument("--rollback", action="store_true")
+    parser.add_argument("--guest-operator-manifest-copy", type=Path)
+    parser.add_argument("--guest-journal-backup", type=Path)
     args = parser.parse_args()
+    if (args.guest_operator_manifest_copy is None) != (
+            args.guest_journal_backup is None):
+        parser.error("both private guest operator manifest copy and journal backup are required")
+    if not args.preflight and args.guest_operator_manifest_copy is None:
+        raise SystemExit(
+            "No approved operator adapter: both private guest artifacts are required")
+    if args.guest_operator_manifest_copy is not None:
+        bind_v2_release_actions(
+            args.manifest, args.manifest_sha256, args.receipts_dir,
+            args.public_key, args.source_root,
+            guest_manifest_copy=args.guest_operator_manifest_copy,
+            guest_journal_backup=args.guest_journal_backup)
     if args.apply:
-        if APPROVED_V2_ACTIVATION is None:
-            raise SystemExit("No approved operator adapter is configured in this release package; deployment remains blocked.")
-        manifest, _ = load_manifest(args.manifest, args.manifest_sha256)
-        if (manifest.get("execution_architecture") or {}).get("owner_route_protocol") != 2:
-            raise SystemExit("The approved v2 adapter cannot use the legacy Core stop/start release")
         result = apply_v2_release(
             args.manifest, args.manifest_sha256, args.receipts_dir,
             args.public_key, args.source_root, actions=APPROVED_V2_ACTIVATION)
-        print(json.dumps(result, sort_keys=True, indent=2))
-        return 0
-    if not args.preflight:
-        parser.error("choose --preflight or the source-approved v2 --apply route")
-    result = preflight(args.manifest, args.manifest_sha256, args.receipts_dir,
-                       args.public_key, args.source_root)
+    elif args.verify_acceptance:
+        result = verify_v2_acceptance(
+            args.manifest, args.manifest_sha256, args.receipts_dir,
+            args.public_key, args.source_root, actions=APPROVED_V2_ACTIVATION)
+    elif args.rollback:
+        result = rollback_v2_release(
+            args.manifest, args.manifest_sha256, args.receipts_dir,
+            args.public_key, args.source_root, actions=APPROVED_V2_ACTIVATION)
+    else:
+        result = preflight(args.manifest, args.manifest_sha256, args.receipts_dir,
+                           args.public_key, args.source_root)
     print(json.dumps(result, sort_keys=True, indent=2))
-    return 0 if result["ready"] else 2
+    return 0 if not args.preflight or result["ready"] else 2
 
 
 if __name__ == "__main__":

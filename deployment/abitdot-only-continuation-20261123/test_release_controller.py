@@ -1719,6 +1719,16 @@ class ReleaseControllerTests(unittest.TestCase):
                 self.enable_count = 0
                 self.lose_ack = lose_ack
                 self.commands = []
+                self.services = {
+                    core["service"]: "active",
+                    core["worker_service"]: "active",
+                    "abit-ai-owner-route-v2-ssh-tunnel.service": "active",
+                    guest["service"]: "active",
+                    "abit-erp-owner-route-v2-forwarder.service": "active",
+                }
+
+            def read_new_v2_services(self):
+                return self.services.copy()
 
             def read_old_primary_identity(self):
                 return copy.deepcopy(core["old_primary_identity"])
@@ -1773,6 +1783,30 @@ class ReleaseControllerTests(unittest.TestCase):
                     value, digest, value["worktree"]["head"])
 
         return value, path, digest, source, receipts_dir, trust, private, receipts, Actions
+
+    def test_v2_activation_rejects_inactive_guest_before_any_cas(self):
+        value, path, digest, source, receipts_dir, trust, private, receipts, Actions = (
+            self.v2_activation_fixture())
+        actions = Actions()
+        guest_service = value["owner_route_v2"]["guest"]["service"]
+        actions.services[guest_service] = "inactive"
+        with patch.object(release, "APPROVED_V2_ACTIVATION", actions), \
+             patch.object(release, "preflight", return_value={
+                 "ready": True, "commit": value["worktree"]["head"], "blockers": []}), \
+             patch.object(release, "verify_source_identity",
+                          return_value=value["worktree"]["head"]), \
+             patch.object(release, "_verify_required_receipts",
+                          return_value=(receipts, [])), \
+             patch.object(release, "_trusted_key",
+                          return_value=trust / "operator_recovery.pem"):
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "services are not all active before CAS"):
+                release.apply_v2_release(
+                    path, digest, receipts_dir, trust, source,
+                    actions=actions, check_services=False)
+        self.assertEqual(actions.enable_count, 0)
+        self.assertFalse((receipts_dir / (
+            value["release_id"] + ".v2-activation.journal.jsonl")).exists())
 
     def test_v2_activation_requires_signed_original_cas_and_live_readback(self):
         value, path, digest, source, receipts_dir, trust, private, receipts, Actions = (
@@ -2948,6 +2982,71 @@ class ReleaseControllerTests(unittest.TestCase):
                                         "intent already exists"):
                 unknown.stop_new_v2_services(unknown.STOP_ORDER)
             no_replay.assert_not_called()
+
+    def test_v2_adapter_guest_manifest_cross_binds_full_preimage(self):
+        value = v2_manifest()
+        plan = value["owner_route_v2"]
+        guest = plan["guest"]
+        full = {
+            role: {
+                "id": compact["preimage_id"],
+                "image": "sha256:" + compact["preimage_image_sha256"],
+                "running": True, "config_sha256": "a" * 64,
+                "host_sha256": "b" * 64, "mounts": [],
+                "network": "erpnext-abit_default",
+            }
+            for role, compact in plan["containers"].items()
+        }
+        images = {
+            role: {
+                "tag": "orch21-" + role, "config_sha256": "c" * 64,
+                "rootfs_sha256": "d" * 64, "label_role": role,
+            }
+            for role in plan["images"]
+        }
+        operator = {
+            "schema": "abit.orch21.erp-eight-service-operator.v1",
+            "release_id": value["release_id"],
+            "source_commit": value["native_erp_deployment"]["app_commit"],
+            "source_tree": value["native_erp_deployment"]["app_tree"],
+            "command_sha256": guest["operator_sha256"],
+            "journal_path": guest["post_journal_path"],
+            "journal_owner_uid": guest["service_uid"],
+            "containers": full, "images": images,
+            "runtime_files": {
+                name: digest for name, (_, digest) in
+                release._v2_guest_runtime_files(plan).items()},
+        }
+        observed, candidates, digest = release._v2_guest_operator_inputs(
+            value, plan, operator)
+        self.assertEqual(observed, full)
+        self.assertEqual(digest, hashlib.sha256(
+            release.canonical_json(full)).hexdigest())
+        self.assertEqual(candidates["frontend"]["guest_image_id"],
+                         "sha256:" + plan["images"]["frontend"]["candidate_sha256"])
+        wrong = copy.deepcopy(operator)
+        wrong["containers"]["db"]["id"] = "f" * 64
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "full container preimage differs"):
+            release._v2_guest_operator_inputs(value, plan, wrong)
+        wrong = copy.deepcopy(operator)
+        wrong["images"]["frontend"]["label_role"] = "scheduler"
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "candidate image pin differs"):
+            release._v2_guest_operator_inputs(value, plan, wrong)
+        wrong = copy.deepcopy(operator)
+        wrong["runtime_files"]["module"] = "f" * 64
+        with self.assertRaisesRegex(release.ReleaseBlocked,
+                                    "manifest differs from signed plan"):
+            release._v2_guest_operator_inputs(value, plan, wrong)
+        with patch.object(release.os, "geteuid", return_value=1000):
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "fresh root custody"):
+                release.bind_v2_release_actions(
+                    Path("/missing"), "f" * 64, Path("/missing"),
+                    Path("/missing"), Path("/missing"),
+                    guest_manifest_copy=Path("/missing"),
+                    guest_journal_backup=Path("/missing"))
 
     def test_v2_release_actions_preserve_snapshot_and_read_restored_state(self):
         path = SOURCE.with_name("v2_operator_transport.py")

@@ -2397,6 +2397,79 @@ class ReleaseControllerTests(unittest.TestCase):
             "--manifest-sha256 " + manifest_sha)
         self.assertEqual(len(calls), 11)
 
+    def test_v2_guest_installed_receipt_is_bound_to_exact_manifest(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_guest_image_boundary", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        names = sorted(transport.GUEST_CONTAINER_ROLES)
+        preimage = {
+            role: {
+                "id": f"{index + 1:064x}",
+                "image": "sha256:" + f"{index + 20:064x}",
+                "running": True,
+                "config_sha256": f"{index + 40:064x}",
+                "host_sha256": f"{index + 60:064x}",
+                "mounts": [],
+                "network": "erpnext-abit_default",
+            }
+            for index, role in enumerate(names)
+        }
+        images = {
+            role: {
+                "tag": "orch21-" + role,
+                "guest_image_id": "sha256:" + f"{index + 100:064x}",
+                "config_sha256": f"{index + 120:064x}",
+                "rootfs_sha256": f"{index + 140:064x}",
+            }
+            for index, role in enumerate(sorted(transport.GUEST_IMAGE_ROLES))
+        }
+        current = copy.deepcopy(preimage)
+        app_roles = transport.FixedV2GuestContainerReadback._APP_IMAGE_ROLE
+        for index, (role, image_role) in enumerate(app_roles.items()):
+            current[role]["id"] = f"{index + 200:064x}"
+            current[role]["image"] = images[image_role]["guest_image_id"]
+        receipt = {
+            "preimage_sha256": hashlib.sha256(
+                transport._canonical(preimage)).hexdigest(),
+            "image_roles": images,
+            "container_roles": current,
+            "result_sha256": hashlib.sha256(
+                transport._canonical(current)).hexdigest(),
+        }
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        with patch.object(route, "guest_operator", return_value=receipt) as call:
+            reader = transport.FixedV2GuestContainerReadback(
+                route=route,
+                release_id="ABIT-ORCH-21-fixture-12345678",
+                manifest_sha256="a" * 64,
+                operator_sha256="b" * 64,
+                preimage=preimage,
+                candidate_images=images,
+            )
+            self.assertEqual(reader.read_installed()["result_sha256"],
+                             receipt["result_sha256"])
+            call.assert_called_once_with(
+                "readback", release_id="ABIT-ORCH-21-fixture-12345678",
+                manifest_sha256="a" * 64, operator_sha256="b" * 64)
+            for field, mutation in (
+                    ("preimage_sha256", "0" * 64),
+                    ("image_roles", {**images, "frontend": {
+                        **images["frontend"], "guest_image_id": "sha256:" + "f" * 64}}),
+                    ("container_roles", {**current, "db": {
+                        **current["db"], "id": "f" * 64}})):
+                changed = {**receipt, field: mutation}
+                with patch.object(route, "guest_operator", return_value=changed):
+                    with self.assertRaises(transport.OperatorRouteDenied):
+                        reader.read_installed()
+            same_old = copy.deepcopy(current)
+            same_old["backend"]["id"] = preimage["backend"]["id"]
+            with patch.object(route, "guest_operator",
+                              return_value={**receipt, "container_roles": same_old}):
+                with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                            "replacement differs"):
+                    reader.read_installed()
+
     def test_v2_root_signed_operator_uses_pinned_unprivileged_guest_ssh(self):
         path = SOURCE.with_name("v2_operator_transport.py")
         spec = importlib.util.spec_from_file_location("v2_root_ssh_fixture", path)

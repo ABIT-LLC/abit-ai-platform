@@ -8,6 +8,7 @@ no caller-selected host, binary, helper or shell command.
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -763,6 +764,109 @@ class FixedV2GuestJournalReadback:
             "confirmed_count": counts["confirmed"],
             "uncertain_count": counts["uncertain"],
         }
+
+
+class FixedV2GuestContainerReadback:
+    """Bind the guest's one-shot installed inventory to the approved preimage.
+
+    The guest operator reopens its original install intent, preserved old
+    containers, current eight roles, image labels, mounts and mTLS files. This
+    boundary checks that returned data is the manifest inventory rather than
+    accepting a self-consistent but unrelated guest receipt.
+    """
+
+    _APP_IMAGE_ROLE = {
+        "backend": "backend_worker",
+        "agentic_governance_worker": "backend_worker",
+        "scheduler": "scheduler",
+        "frontend": "frontend",
+    }
+    _CONTAINER_FIELDS = frozenset((
+        "id", "image", "running", "config_sha256", "host_sha256",
+        "mounts", "network",
+    ))
+    _IMAGE_FIELDS = frozenset((
+        "tag", "guest_image_id", "config_sha256", "rootfs_sha256",
+    ))
+
+    def __init__(self, *, route: FixedV2OperatorCommandRoute,
+                 release_id: str, manifest_sha256: str, operator_sha256: str,
+                 preimage: dict, candidate_images: dict):
+        if (not isinstance(route, FixedV2OperatorCommandRoute)
+                or type(release_id) is not str
+                or _RELEASE_ID.fullmatch(release_id) is None
+                or any(type(value) is not str or _SHA256.fullmatch(value) is None
+                       for value in (manifest_sha256, operator_sha256))
+                or type(preimage) is not dict
+                or set(preimage) != GUEST_CONTAINER_ROLES
+                or type(candidate_images) is not dict
+                or set(candidate_images) != GUEST_IMAGE_ROLES):
+            raise OperatorRouteDenied("fixed guest image release identity differs")
+        for role, value in preimage.items():
+            if (type(value) is not dict
+                    or set(value) != self._CONTAINER_FIELDS
+                    or type(value["id"]) is not str
+                    or _SHA256.fullmatch(value["id"]) is None
+                    or type(value["image"]) is not str
+                    or not value["image"].startswith("sha256:")
+                    or _SHA256.fullmatch(value["image"][7:]) is None
+                    or value["running"] is not True
+                    or any(type(value[key]) is not str
+                           or _SHA256.fullmatch(value[key]) is None
+                           for key in ("config_sha256", "host_sha256"))
+                    or type(value["mounts"]) is not list
+                    or type(value["network"]) is not str):
+                raise OperatorRouteDenied("fixed guest container preimage differs: " + role)
+        for role, value in candidate_images.items():
+            if (type(value) is not dict
+                    or set(value) != self._IMAGE_FIELDS
+                    or any(type(value[key]) is not str for key in value)
+                    or not value["guest_image_id"].startswith("sha256:")
+                    or _SHA256.fullmatch(value["guest_image_id"][7:]) is None
+                    or any(_SHA256.fullmatch(value[key]) is None
+                           for key in ("config_sha256", "rootfs_sha256"))):
+                raise OperatorRouteDenied("fixed guest image pin differs: " + role)
+        self.route = route
+        self.release_id = release_id
+        self.manifest_sha256 = manifest_sha256
+        self.operator_sha256 = operator_sha256
+        self.preimage = copy.deepcopy(preimage)
+        self.candidate_images = copy.deepcopy(candidate_images)
+        self.preimage_sha256 = hashlib.sha256(_canonical(self.preimage)).hexdigest()
+
+    def read_installed(self) -> dict:
+        receipt = self.route.guest_operator(
+            "readback", release_id=self.release_id,
+            manifest_sha256=self.manifest_sha256,
+            operator_sha256=self.operator_sha256)
+        current = receipt["container_roles"]
+        images = receipt["image_roles"]
+        if (receipt["preimage_sha256"] != self.preimage_sha256
+                or type(current) is not dict
+                or set(current) != GUEST_CONTAINER_ROLES
+                or type(images) is not dict
+                or set(images) != GUEST_IMAGE_ROLES
+                or _canonical(images) != _canonical(self.candidate_images)):
+            raise OperatorRouteDenied("fixed guest installed image identity differs")
+        for role, value in current.items():
+            if type(value) is not dict or set(value) != self._CONTAINER_FIELDS:
+                raise OperatorRouteDenied("fixed guest installed container shape differs")
+            before = self.preimage[role]
+            if role in self._APP_IMAGE_ROLE:
+                image = self.candidate_images[self._APP_IMAGE_ROLE[role]]
+                if (type(value["id"]) is not str
+                        or _SHA256.fullmatch(value["id"]) is None
+                        or value["id"] == before["id"]
+                        or value["image"] != image["guest_image_id"]
+                        or value["running"] is not True
+                        or value["network"] != before["network"]):
+                    raise OperatorRouteDenied("fixed guest replacement differs: " + role)
+            elif _canonical(value) != _canonical(before):
+                raise OperatorRouteDenied("fixed guest preserved role differs: " + role)
+        if receipt["result_sha256"] != hashlib.sha256(_canonical(current)).hexdigest():
+            raise OperatorRouteDenied("fixed guest installed result digest differs")
+        return {"image_roles": images, "container_roles": current,
+                "result_sha256": receipt["result_sha256"]}
 
 
 class FixedV2GuestRuntimeReadback:

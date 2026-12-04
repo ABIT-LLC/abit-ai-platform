@@ -1594,6 +1594,141 @@ class ReleaseControllerTests(unittest.TestCase):
             "v2_deployed_pending_canary",
         ])
 
+    def test_v2_acceptance_requires_signed_journal_and_one_original_result(self):
+        value, path, digest, source, receipts_dir, trust, private, receipts, Actions = (
+            self.v2_activation_fixture())
+        actions = Actions()
+        commit = value["worktree"]["head"]
+        core = value["owner_route_v2"]["core"]
+        receipts["dot_scope"] = {
+            "job_id": "job-fixture", "invocation_id": "inv-fixture",
+            "account_id": hashlib.sha256(b"owner-account").hexdigest(),
+        }
+        rows = {"rows_sha256": hashlib.sha256(b"guest-rows").hexdigest(),
+                "row_counts": {"prepared": 0, "sent": 0,
+                               "confirmed": 1, "uncertain": 0}}
+        actions.read_guest_post_journal_rows = lambda: copy.deepcopy(rows)
+
+        def sign(kind, receipt, filename):
+            envelope = {"receipt": receipt, "signature": base64.b64encode(
+                private[kind].sign(release.canonical_json(receipt))).decode()}
+            (receipts_dir / filename).write_text(json.dumps(envelope))
+
+        with patch.object(release, "APPROVED_V2_ACTIVATION", actions), \
+             patch.object(release, "preflight", return_value={
+                 "ready": True, "commit": commit, "blockers": []}), \
+             patch.object(release, "verify_source_identity", return_value=commit), \
+             patch.object(release, "_verify_required_receipts",
+                          return_value=(receipts, [])), \
+             patch.object(release, "_trusted_key",
+                          side_effect=lambda _root, kind: trust / (kind + ".pem")):
+            result = release.apply_v2_release(
+                path, digest, receipts_dir, trust, source,
+                actions=actions, check_services=False)
+            self.assertTrue(result["acceptance_pending"])
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "deployment journal receipt is unavailable"):
+                release.verify_v2_acceptance(
+                    path, digest, receipts_dir, trust, source, actions=actions)
+            activation_sha = release.verify_v2_activation_journal(
+                Path(result["journal"]), receipts_dir, trust,
+                value, digest, commit, receipts["operator_recovery"])
+            operator_id, epoch = release.operator_binding(receipts["operator_recovery"])
+            deployment = {
+                "schema": "abit.dot-only.release-receipt.v1",
+                "kind": "operator_recovery", "status": "accepted",
+                "manifest_sha256": digest, "commit": commit,
+                "release_id": value["release_id"], "owner_id": operator_id,
+                "maintenance_epoch": epoch,
+                "attestation_type": "v2_activation_journal",
+                "deployed_commit": commit,
+                "activation_journal_sha256": activation_sha,
+                "original_request_replayed": False,
+            }
+            sign("operator_recovery", deployment, "operator_deployment.json")
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "post-release evidence is unavailable"):
+                release.verify_v2_acceptance(
+                    path, digest, receipts_dir, trust, source, actions=actions)
+            event_sha = receipts["erp_dependencies"]["owner_route_v2_readback"][
+                "event_install"]["route_install_readback_sha256"]
+            erp = {
+                "schema": "abit.dot-only.release-receipt.v1",
+                "kind": "erp_readback", "status": "accepted",
+                "manifest_sha256": digest, "commit": commit,
+                "release_id": value["release_id"], "deployed_commit": commit,
+                "activation_journal_sha256": activation_sha,
+                "original_request_replayed": False,
+                "owner_id": core["owner_id"], "target_id": core["target_id"],
+                "project_id": core["event_project_id"],
+                "reply_account_id": receipts["dot_scope"]["account_id"],
+                "reply_root_id": "reply-root-fixture",
+                "reply_message_id": "reply-message-fixture",
+                "model_reply_sha256": hashlib.sha256(b"model-reply").hexdigest(),
+                "relay_observation_sha256": hashlib.sha256(b"relay-observation").hexdigest(),
+                "owner_account_authenticated_verified": True,
+                "relay_v2_original_observation_verified": True,
+                "edge_v2_original_call_verified": True,
+                "same_original_reply_root_verified": True,
+                "model_reply_count": 1, "additional_send_count": 0,
+                "event_route_install_readback_sha256": event_sha,
+                "event_id": "erp-" + hashlib.sha256(b"first-event").hexdigest(),
+                "project_route_pin_sha256": hashlib.sha256(b"project-route").hexdigest(),
+                "outbox_route_sha256": hashlib.sha256(b"outbox-route").hexdigest(),
+                "outbox_sha256": hashlib.sha256(b"outbox").hexdigest(),
+                "first_event_project_pin_created": True,
+                "outbox_route_choice_pinned": True,
+                "legacy_v1_event_absent": True,
+                "v2_event_ack_verified": True,
+                "route_epoch": core["route_epoch"],
+                "session_id": "session-fixture", "action_key": "action-fixture",
+                "operation": "record_result", "job_id": "job-fixture",
+                "invocation_id": "inv-fixture", "site_id": value["native_erp_site_id"],
+                "deployed_app_commit": value["native_erp_deployment"]["app_commit"],
+                "session_binding_sha256": hashlib.sha256(b"binding").hexdigest(),
+                "packet_sha256": hashlib.sha256(b"packet").hexdigest(),
+                "handoff_sha256": hashlib.sha256(b"handoff").hexdigest(),
+                "result_sha256": hashlib.sha256(b"result").hexdigest(),
+                "original_receipt_sha256": hashlib.sha256(b"original").hexdigest(),
+                "signed_receipt_verified": True,
+                "original_receipt_verified": True, "readback_verified": True,
+                "result_count": 1, "duplicate_count": 0,
+                "guest_post_journal_rows": copy.deepcopy(rows),
+            }
+            successor = {
+                "schema": "abit.dot-only.release-receipt.v1",
+                "kind": "successor", "status": "idle_verified",
+                "manifest_sha256": digest, "commit": commit,
+                "release_id": value["release_id"], "deployed_commit": commit,
+                "activation_journal_sha256": activation_sha,
+                "original_request_replayed": False,
+                "idle_reason": "no eligible successor at canary readback",
+            }
+            sign("erp_readback", erp, "erp_readback.json")
+            sign("successor", successor, "successor.json")
+            accepted = release.verify_v2_acceptance(
+                path, digest, receipts_dir, trust, source, actions=actions)
+            self.assertEqual((accepted["accepted"], accepted["result_count"],
+                              accepted["duplicate_count"]), (True, 1, 0))
+            canary_path = receipts_dir / "erp_readback.json"
+            signed_canary = json.loads(canary_path.read_text())
+            canary_path.write_text(json.dumps({**signed_canary, "signature": "A" * 88}))
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "post-release evidence is unavailable"):
+                release.verify_v2_acceptance(
+                    path, digest, receipts_dir, trust, source, actions=actions)
+            sign("erp_readback", erp, "erp_readback.json")
+            sign("erp_readback", {**erp, "duplicate_count": 1}, "erp_readback.json")
+            with self.assertRaisesRegex(release.ReleaseBlocked, "one result"):
+                release.verify_v2_acceptance(
+                    path, digest, receipts_dir, trust, source, actions=actions)
+            sign("erp_readback", erp, "erp_readback.json")
+            rows["row_counts"]["uncertain"] = 1
+            with self.assertRaisesRegex(release.ReleaseBlocked,
+                                        "uncertain or changed rows"):
+                release.verify_v2_acceptance(
+                    path, digest, receipts_dir, trust, source, actions=actions)
+
     def test_v2_unknown_cas_holds_without_replay_or_legacy_action(self):
         value, path, digest, source, receipts_dir, trust, private, receipts, Actions = (
             self.v2_activation_fixture())

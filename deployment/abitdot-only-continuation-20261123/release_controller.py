@@ -2979,6 +2979,103 @@ def verify_v2_activation_journal(path: Path, receipts_dir: Path, trust_dir: Path
     return sha256_bytes(raw)
 
 
+
+def verify_v2_acceptance(manifest_path: Path, expected_sha256: str,
+                         receipts_dir: Path, trust_dir: Path,
+                         source_root: Path, *, actions) -> dict:
+    """Read exact deployed v2 state and signed original-result evidence.
+
+    This is read-only. The activation journal must describe one fully
+    acknowledged Core CAS; a held or unknown outcome is never acceptance.
+    """
+    if APPROVED_V2_ACTIVATION is None or actions is not APPROVED_V2_ACTIVATION:
+        raise ReleaseBlocked("approved separate owner-route v2 activation/rollback adapter is unavailable")
+    manifest, digest = load_manifest(manifest_path, expected_sha256)
+    plan = verify_v2_release_plan(manifest)
+    commit = verify_source_identity(manifest, source_root)
+    verify_v2_release_sources(manifest, source_root)
+    required, blockers = _verify_required_receipts(
+        manifest, digest, receipts_dir, trust_dir, commit)
+    if blockers:
+        raise ReleaseBlocked("owner route v2 signed release evidence is incomplete: "
+                             + "; ".join(blockers))
+    verify_v2_release_readbacks(required, manifest)
+    operator = required["operator_recovery"]
+    owner, epoch = operator_binding(operator)
+    activation_path = receipts_dir / (
+        manifest["release_id"] + ".v2-activation.journal.jsonl")
+    activation_sha = verify_v2_activation_journal(
+        activation_path, receipts_dir, trust_dir, manifest, digest, commit, operator)
+    expected_identity = _v2_deployed_identity(manifest, digest, commit)
+    core = plan["core"]
+    signed_core = required["operator_recovery"]["owner_route_v2_readback"]
+    if (not _v2_equal(actions.read_deployed_v2_identity(), expected_identity)
+            or not _v2_equal(actions.read_owner_route(), expected_identity["owner_route"])
+            or not _v2_equal(actions.read_old_primary_identity(),
+                             core["old_primary_identity"])
+            or not _v2_equal(actions.read_private_webui_db(),
+                             _v2_private_webui_db_state(core, signed_core))):
+        raise ReleaseBlocked("owner route v2 live deployed identity differs")
+    try:
+        deployment = verify_signed_receipt(
+            receipts_dir / "operator_deployment.json",
+            _trusted_key(trust_dir, "operator_recovery"),
+            kind="operator_recovery", manifest_sha256=digest, commit=commit)
+    except Exception as error:
+        raise ReleaseBlocked("owner route v2 signed deployment journal receipt is unavailable") from error
+    expected_deployment = {
+        "schema": "abit.dot-only.release-receipt.v1",
+        "kind": "operator_recovery", "status": "accepted",
+        "manifest_sha256": digest, "commit": commit,
+        "release_id": manifest["release_id"], "owner_id": owner,
+        "maintenance_epoch": epoch,
+        "attestation_type": "v2_activation_journal",
+        "deployed_commit": commit,
+        "activation_journal_sha256": activation_sha,
+        "original_request_replayed": False,
+    }
+    if not _v2_equal(deployment, expected_deployment):
+        raise ReleaseBlocked("owner route v2 signed deployment journal digest differs")
+    try:
+        erp = verify_signed_receipt(
+            receipts_dir / "erp_readback.json",
+            _trusted_key(trust_dir, "erp_readback"),
+            kind="erp_readback", manifest_sha256=digest, commit=commit)
+        successor = verify_signed_receipt(
+            receipts_dir / "successor.json",
+            _trusted_key(trust_dir, "successor"),
+            kind="successor", manifest_sha256=digest, commit=commit)
+    except Exception as error:
+        raise ReleaseBlocked("owner route v2 signed post-release evidence is unavailable") from error
+    for kind, receipt in (("erp_readback", erp), ("successor", successor)):
+        if (receipt.get("release_id") != manifest["release_id"]
+                or receipt.get("deployed_commit") != commit
+                or receipt.get("activation_journal_sha256") != activation_sha
+                or receipt.get("original_request_replayed") is not False):
+            raise ReleaseBlocked("owner route v2 " + kind + " deployment binding differs")
+    verify_v2_canary(erp, manifest, required)
+    if successor["status"] == "idle_verified" and not successor.get("idle_reason"):
+        raise ReleaseBlocked("owner route v2 idle successor lacks eligibility reason")
+    journal_rows = actions.read_guest_post_journal_rows()
+    counts = journal_rows.get("row_counts") if type(journal_rows) is dict else None
+    if (not _v2_exact(journal_rows, ("rows_sha256", "row_counts"))
+            or not _v2_hash(journal_rows["rows_sha256"])
+            or not _v2_exact(counts, ("prepared", "sent", "confirmed", "uncertain"))
+            or any(type(value) is not int or value < 0 for value in counts.values())
+            or counts["uncertain"] != 0
+            or not _v2_equal(erp.get("guest_post_journal_rows"), journal_rows)):
+        raise ReleaseBlocked("owner route v2 guest post journal has uncertain or changed rows")
+    if sha256_bytes(_read_release_journal(activation_path)) != activation_sha:
+        raise ReleaseBlocked("owner route v2 activation journal changed after signed acceptance")
+    if not _v2_equal(actions.read_deployed_v2_identity(), expected_identity):
+        raise ReleaseBlocked("owner route v2 deployed identity changed during acceptance")
+    return {"accepted": True, "release_id": manifest["release_id"],
+            "commit": commit, "manifest_sha256": digest,
+            "owner_id": core["owner_id"], "route_epoch": core["route_epoch"],
+            "job_id": erp["job_id"], "invocation_id": erp["invocation_id"],
+            "result_count": 1, "duplicate_count": 0}
+
+
 def _v2_hold_command(manifest: dict, digest: str, commit: str,
                      operator_id: str, maintenance_epoch: int,
                      activation_journal_sha256: str) -> dict:

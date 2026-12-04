@@ -46,6 +46,15 @@ MTLS_FILES = {
     "key": ("/root/orch21-erp-v2-client-key.pem", "/run/secrets/orch21-erp-v2-client-key.pem"),
     "server_ca": ("/root/orch21-erp-v2-server-ca.pem", "/run/secrets/orch21-erp-v2-server-ca.pem"),
 }
+RUNTIME_FILES = {
+    "module": "/srv/erp/channel-v2-separate/erp_channel_client_v2.py",
+    "launcher": "/srv/erp/channel-v2-separate/run_client_v2.py",
+    "stop": "/srv/erp/channel-v2-separate/stop_client_v2.py",
+    "unit": "/etc/systemd/system/abit-erp-agentic-channel-v2.service",
+    "bridge": "/opt/abit-erp-agentic-channel-v2/guest_bridge_forwarder_v2.py",
+    "bridge_unit": "/etc/systemd/system/abit-erp-owner-route-v2-forwarder.service",
+}
+RUNTIME_OWNER_UID = 0
 SCHEMA = "abit.orch21.erp-eight-service-operator.v1"
 ID = re.compile(r"[A-Za-z0-9_.-]{8,80}\Z")
 
@@ -642,9 +651,54 @@ def snapshot_journal(manifest, manifest_sha, command_sha):
         tmp.unlink(missing_ok=True)
 
 
+def runtime_read(manifest, manifest_sha, command_sha):
+    """Prove the installed v2 client/bridge bytes directly on the guest."""
+    pins = manifest.get("runtime_files")
+    require(type(pins) is dict and set(pins) == set(RUNTIME_FILES),
+            "Guest runtime source inventory incomplete")
+    observed = {}
+    for name, absolute in RUNTIME_FILES.items():
+        path = Path(absolute)
+        expected = pins[name]
+        require(type(expected) is str and re.fullmatch(r"[0-9a-f]{64}", expected),
+                "Guest runtime source hash pin missing: " + name)
+        require(path.resolve(strict=True) == path, "Guest runtime source path changed: " + name)
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == RUNTIME_OWNER_UID
+                and info.st_nlink == 1 and not (stat.S_IMODE(info.st_mode) & 0o022)
+                and 0 < info.st_size <= 1024 * 1024,
+                "Guest runtime source custody changed: " + name)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            before = os.fstat(fd)
+            require((before.st_dev, before.st_ino, before.st_size) ==
+                    (info.st_dev, info.st_ino, info.st_size),
+                    "Guest runtime source changed before read: " + name)
+            raw = b""
+            while len(raw) < before.st_size:
+                block = os.read(fd, min(65536, before.st_size - len(raw)))
+                require(bool(block), "Guest runtime source read was incomplete: " + name)
+                raw += block
+            after = os.fstat(fd)
+            require((after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) ==
+                    (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns),
+                    "Guest runtime source changed during read: " + name)
+        finally:
+            os.close(fd)
+        actual = hashlib.sha256(raw).hexdigest()
+        require(actual == expected, "Guest runtime source digest changed: " + name)
+        observed[name] = {
+            "path": str(path), "sha256": actual,
+            "owner_uid": info.st_uid, "mode": stat.S_IMODE(info.st_mode),
+        }
+    return receipt("runtime-read", manifest, manifest_sha, command_sha,
+                   digest(manifest["containers"]), {}, {},
+                   journal={"runtime_files": observed})
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("preflight", "install", "rollback", "readback", "snapshot-journal", "journal-read"))
+    parser.add_argument("mode", choices=("preflight", "install", "rollback", "readback", "snapshot-journal", "journal-read", "runtime-read"))
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--manifest-sha256", required=True)
     args = parser.parse_args()
@@ -655,6 +709,9 @@ def main():
         return
     if args.mode == "journal-read":
         print(json.dumps(journal_read(manifest, manifest_sha, command_sha), sort_keys=True))
+        return
+    if args.mode == "runtime-read":
+        print(json.dumps(runtime_read(manifest, manifest_sha, command_sha), sort_keys=True))
         return
     api = api_client()
     if args.mode == "preflight":

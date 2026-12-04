@@ -2329,6 +2329,38 @@ class ReleaseControllerTests(unittest.TestCase):
                                             "trust file"):
                     transport.FixedV2OperatorCommandRoute._ssh_argv("true")
 
+    def test_v2_guest_runtime_readback_proves_installed_bytes_without_docker(self):
+        path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_eight_operator"]
+        spec = importlib.util.spec_from_file_location("v2_guest_runtime_fixture", path)
+        guest = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guest)
+        files = {}
+        pins = {}
+        for name in guest.RUNTIME_FILES:
+            item = self.root / (name + ".py")
+            item.write_bytes(("reviewed-" + name).encode())
+            item.chmod(0o644)
+            files[name] = str(item)
+            pins[name] = hashlib.sha256(item.read_bytes()).hexdigest()
+        manifest = {"release_id": "ABIT-ORCH-21-fixture-12345678",
+                    "containers": {}, "runtime_files": pins}
+        with patch.object(guest, "RUNTIME_FILES", files), \
+             patch.object(guest, "RUNTIME_OWNER_UID", os.geteuid()):
+            receipt = guest.runtime_read(manifest, "a" * 64, "b" * 64)
+            self.assertEqual(receipt["mode"], "runtime-read")
+            self.assertEqual(set(receipt["journal"]["runtime_files"]), set(files))
+            item = Path(files["module"])
+            item.write_bytes(b"drifted")
+            with self.assertRaisesRegex(RuntimeError, "digest changed"):
+                guest.runtime_read(manifest, "a" * 64, "b" * 64)
+            item.write_bytes(b"reviewed-module")
+            target = self.root / "other-runtime.py"
+            target.write_bytes(b"changed")
+            item.unlink()
+            item.symlink_to(target)
+            with self.assertRaisesRegex(RuntimeError, "path changed"):
+                guest.runtime_read(manifest, "a" * 64, "b" * 64)
+
     def test_v2_service_readback_uses_fixed_core_and_guest_units(self):
         path = SOURCE.with_name("v2_operator_transport.py")
         spec = importlib.util.spec_from_file_location("v2_unit_read_fixture", path)
@@ -2369,6 +2401,67 @@ class ReleaseControllerTests(unittest.TestCase):
                 with self.assertRaisesRegex(transport.OperatorRouteDenied,
                                             "status differs"):
                     route.read_new_v2_services()
+
+    def test_v2_transport_rejects_unpinned_guest_runtime_receipt(self):
+        path = SOURCE.with_name("v2_operator_transport.py")
+        spec = importlib.util.spec_from_file_location("v2_runtime_transport_fixture", path)
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        config = self.root / "runtime-ssh-config"
+        hosts = self.root / "runtime-known-hosts"
+        for item in (config, hosts):
+            item.write_bytes(b"pinned")
+            item.chmod(0o600)
+        config_sha = hashlib.sha256(config.read_bytes()).hexdigest()
+        hosts_sha = hashlib.sha256(hosts.read_bytes()).hexdigest()
+        helper = self.root / "runtime-helper.py"
+        helper.write_bytes(b"helper")
+        release_id = "ABIT-ORCH-21-fixture-12345678"
+        receipt = {
+            "schema": transport.GUEST_OPERATOR_SCHEMA,
+            "mode": "runtime-read", "release_id": release_id,
+            "manifest_sha256": "a" * 64,
+            "command_sha256": "b" * 64,
+            "preimage_sha256": "c" * 64,
+            "result_sha256": hashlib.sha256(b"{}").hexdigest(),
+            "original_request_replayed": False,
+            "image_roles": {}, "container_roles": {},
+            "journal": {"runtime_files": {
+                name: {"path": path, "sha256": "d" * 64,
+                       "owner_uid": 0, "mode": 0o644}
+                for name, path in transport.GUEST_RUNTIME_FILES.items()}},
+        }
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        route.ssh_config_sha256 = config_sha
+        def run(argv, **kwargs):
+            return types.SimpleNamespace(returncode=0, stderr=b"",
+                                         stdout=json.dumps(receipt).encode())
+        with patch.object(transport, "SSH_CONFIG", config), \
+             patch.object(transport, "SSH_KNOWN_HOSTS", hosts), \
+             patch.object(transport, "APPROVED_SSH_KNOWN_HOSTS_SHA256", hosts_sha), \
+             patch.object(transport.subprocess, "run", side_effect=run):
+            self.assertEqual(route.guest_operator(
+                "runtime-read", release_id=release_id,
+                manifest_sha256="a" * 64, operator_sha256="b" * 64), receipt)
+            source_hashes = {label: "d" * 64
+                             for label in transport.FixedV2GuestRuntimeReadback._SOURCE_LABELS.values()}
+            reader = transport.FixedV2GuestRuntimeReadback(
+                route=route, release_id=release_id,
+                manifest_sha256="a" * 64, operator_sha256="b" * 64,
+                preimage_sha256="c" * 64, source_sha256=source_hashes)
+            self.assertEqual(set(reader.read_installed_files()),
+                             set(transport.GUEST_RUNTIME_FILES))
+            receipt["journal"]["runtime_files"]["module"]["sha256"] = "e" * 64
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "runtime source differs: module"):
+                reader.read_installed_files()
+            receipt["journal"]["runtime_files"]["module"]["sha256"] = "d" * 64
+            receipt["journal"]["runtime_files"]["module"]["mode"] = 0o666
+            with self.assertRaisesRegex(transport.OperatorRouteDenied,
+                                        "runtime source readback differs"):
+                route.guest_operator(
+                    "runtime-read", release_id=release_id,
+                    manifest_sha256="a" * 64, operator_sha256="b" * 64)
 
     def test_v2_guest_journal_readback_checks_rows_and_private_backup_bytes(self):
         path = SOURCE.with_name("v2_operator_transport.py")

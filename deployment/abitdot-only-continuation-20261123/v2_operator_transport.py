@@ -39,11 +39,19 @@ OPERATOR_SIGNER_OWNER_UID = 0
 OPERATOR_SIGNER_PUBLIC_SHA256 = "9e624a8de177b899f5576df191b61a285bc046229b217d16309b5c9d8ef85b3e"
 GUEST_OPERATOR_PATH = "/root/erp_eight_service_operator.py"
 GUEST_OPERATOR_SCHEMA = "abit.orch21.erp-eight-service-operator.v1"
-GUEST_OPERATOR_MODES = frozenset(("preflight", "install", "readback", "rollback", "journal-read"))
+GUEST_OPERATOR_MODES = frozenset(("preflight", "install", "readback", "rollback", "journal-read", "runtime-read"))
 GUEST_JOURNAL_PATH = "/var/lib/abit-erp-agentic-channel-v2/post.sqlite"
 GUEST_JOURNAL_SCHEMA_SHA256 = "4aa320ef038837fe8c60fe1172d6a6a3fef845f9cbcf5209b0781cde4e569411"
 CORE_V2_SERVICES = ("abit-ai-owner-route-v2.service", "abit-ai-owner-worker-v2.service")
 GUEST_V2_SERVICE = "abit-erp-agentic-channel-v2.service"
+GUEST_RUNTIME_FILES = {
+    "module": "/srv/erp/channel-v2-separate/erp_channel_client_v2.py",
+    "launcher": "/srv/erp/channel-v2-separate/run_client_v2.py",
+    "stop": "/srv/erp/channel-v2-separate/stop_client_v2.py",
+    "unit": "/etc/systemd/system/abit-erp-agentic-channel-v2.service",
+    "bridge": "/opt/abit-erp-agentic-channel-v2/guest_bridge_forwarder_v2.py",
+    "bridge_unit": "/etc/systemd/system/abit-erp-owner-route-v2-forwarder.service",
+}
 MAX_GUEST_SNAPSHOT_BYTES = 64 * 1024 * 1024
 GUEST_IMAGE_ROLES = frozenset(("backend_worker", "scheduler", "frontend"))
 GUEST_CONTAINER_ROLES = frozenset((
@@ -325,6 +333,24 @@ class FixedV2OperatorCommandRoute:
                     or set(counts) != {"prepared", "sent", "confirmed", "uncertain"}
                     or any(type(value) is not int or value < 0 for value in counts.values())):
                 raise OperatorRouteDenied("guest operator journal readback differs")
+        elif mode == "runtime-read":
+            detail = receipt["journal"]
+            files = detail.get("runtime_files") if type(detail) is dict else None
+            if (receipt["image_roles"] != {} or receipt["container_roles"] != {}
+                    or receipt["result_sha256"] != hashlib.sha256(b"{}").hexdigest()
+                    or type(detail) is not dict or set(detail) != {"runtime_files"}
+                    or type(files) is not dict or set(files) != set(GUEST_RUNTIME_FILES)):
+                raise OperatorRouteDenied("guest runtime source readback differs")
+            for name, path in GUEST_RUNTIME_FILES.items():
+                item = files[name]
+                if (type(item) is not dict
+                        or set(item) != {"path", "sha256", "owner_uid", "mode"}
+                        or item["path"] != path or item["owner_uid"] != 0
+                        or type(item["mode"]) is not int
+                        or item["mode"] & 0o022 or not 0 < item["mode"] <= 0o777
+                        or type(item["sha256"]) is not str
+                        or _SHA256.fullmatch(item["sha256"]) is None):
+                    raise OperatorRouteDenied("guest runtime source readback differs")
         elif (set(receipt["image_roles"]) != GUEST_IMAGE_ROLES
               or set(receipt["container_roles"]) != GUEST_CONTAINER_ROLES
               or receipt["journal"] != {}):
@@ -716,3 +742,50 @@ class FixedV2GuestJournalReadback:
             "confirmed_count": counts["confirmed"],
             "uncertain_count": counts["uncertain"],
         }
+
+
+class FixedV2GuestRuntimeReadback:
+    """Compare direct guest file identities to the exact source-reviewed plan."""
+
+    _SOURCE_LABELS = {
+        "module": "erp_client",
+        "launcher": "erp_launcher",
+        "stop": "erp_stop",
+        "unit": "erp_unit",
+        "bridge": "guest_bridge_forwarder",
+        "bridge_unit": "guest_bridge_forwarder_unit",
+    }
+
+    def __init__(self, *, route: FixedV2OperatorCommandRoute,
+                 release_id: str, manifest_sha256: str, operator_sha256: str,
+                 preimage_sha256: str, source_sha256: dict):
+        if (not isinstance(route, FixedV2OperatorCommandRoute)
+                or type(release_id) is not str
+                or _RELEASE_ID.fullmatch(release_id) is None
+                or any(type(value) is not str or _SHA256.fullmatch(value) is None
+                       for value in (manifest_sha256, operator_sha256,
+                                     preimage_sha256))
+                or type(source_sha256) is not dict
+                or any(type(source_sha256.get(label)) is not str
+                       or _SHA256.fullmatch(source_sha256[label]) is None
+                       for label in self._SOURCE_LABELS.values())):
+            raise OperatorRouteDenied("fixed guest runtime release identity differs")
+        self.route = route
+        self.release_id = release_id
+        self.manifest_sha256 = manifest_sha256
+        self.operator_sha256 = operator_sha256
+        self.preimage_sha256 = preimage_sha256
+        self.source_sha256 = dict(source_sha256)
+
+    def read_installed_files(self) -> dict:
+        receipt = self.route.guest_operator(
+            "runtime-read", release_id=self.release_id,
+            manifest_sha256=self.manifest_sha256,
+            operator_sha256=self.operator_sha256)
+        if receipt["preimage_sha256"] != self.preimage_sha256:
+            raise OperatorRouteDenied("fixed guest runtime preimage differs")
+        observed = receipt["journal"]["runtime_files"]
+        for name, label in self._SOURCE_LABELS.items():
+            if observed[name]["sha256"] != self.source_sha256[label]:
+                raise OperatorRouteDenied("fixed guest runtime source differs: " + name)
+        return observed

@@ -1083,6 +1083,24 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             or _v2_source_literal(transport_source, "CORE_OWNER_UID") !=
                plan["core"]["owner_uid"]):
         raise ReleaseBlocked("owner route v2 Core operator transport points outside staged runtime")
+    guest_runtime_files = {
+        "module": plan["guest"]["module_path"],
+        "launcher": plan["guest"]["launcher_path"],
+        "stop": plan["guest"]["stop_path"],
+        "unit": plan["guest"]["unit_path"],
+        "bridge": "/opt/abit-erp-agentic-channel-v2/guest_bridge_forwarder_v2.py",
+        "bridge_unit": "/etc/systemd/system/abit-erp-owner-route-v2-forwarder.service",
+    }
+    if (_v2_source_literal(transport_source, "GUEST_RUNTIME_FILES") !=
+            guest_runtime_files
+            or _v2_source_literal(
+                _safe_release_path(repo, V2_SOURCE_PATHS["erp_eight_operator"]),
+                "RUNTIME_FILES") != guest_runtime_files):
+        raise ReleaseBlocked("owner route v2 guest runtime readback paths differ")
+    if _v2_source_literal(
+            _safe_release_path(repo, V2_SOURCE_PATHS["erp_eight_operator"]),
+            "RUNTIME_OWNER_UID") != 0:
+        raise ReleaseBlocked("owner route v2 guest runtime readback owner differs")
     worker_launcher = _safe_release_path(repo, V2_SOURCE_PATHS["core_worker_launcher"])
     if (_v2_source_literal(worker_launcher, "APPROVED_RUNTIME_ROOT") != v2_runtime
             or _v2_source_literal(worker_launcher, "APPROVED_WORKER_MODULE") !=

@@ -91,9 +91,25 @@ jobs:
             done
           fi
           if [[ "$script" = erp_stage_completion_reconcile_controller.py ]]; then
-            manifest_basename=erp-stage-reconciliation-ORCH21-ERP-RECONCILE-20261205-06-$ERP_STAGE_MANIFEST_SHA256.manifest.json
             cmp deployment/abitdot-only-continuation-20261123/erp_stage_completion_reconcile_controller.py \
               "$source_root/deployment/abitdot-only-continuation-20261123/erp_stage_completion_reconcile_controller.py"
+            ERP_RECONCILIATION_COMMAND="$(
+              python3 - "$source_root/deployment/abitdot-only-continuation-20261123/$script" <<'ERP_RECONCILIATION_IDENTITY'
+          import ast, pathlib, re, sys
+          tree = ast.parse(pathlib.Path(sys.argv[1]).read_bytes(), filename=sys.argv[1])
+          declarations = [
+              node for node in tree.body if isinstance(node, ast.Assign)
+              and any(isinstance(target, ast.Name) and target.id == 'RECONCILIATION_COMMAND'
+                      for target in node.targets)
+          ]
+          assert len(declarations) == 1 and len(declarations[0].targets) == 1
+          command = ast.literal_eval(declarations[0].value)
+          assert type(command) is str and re.fullmatch(r'ORCH21-ERP-RECONCILE-[0-9]{8}-[0-9]{2}', command)
+          print(command)
+          ERP_RECONCILIATION_IDENTITY
+            )"
+            export ERP_RECONCILIATION_COMMAND
+            manifest_basename=erp-stage-reconciliation-$ERP_RECONCILIATION_COMMAND-$ERP_STAGE_MANIFEST_SHA256.manifest.json
           fi
           evidence=/etc/abit-ai/orch21-release-trust
           operation_status=0
@@ -187,7 +203,7 @@ jobs:
               assert data['schema'] == 'abit.orch21.erp-completion-readonly-reconciliation.result.v1'
               assert data['purpose'] == 'reconcile_erp_frontend_readonly'
               assert data['manifest_sha256'] == os.environ['ERP_STAGE_MANIFEST_SHA256']
-              assert data['reconciliation_command_id'] == 'ORCH21-ERP-RECONCILE-20261205-06'
+              assert data['reconciliation_command_id'] == os.environ['ERP_RECONCILIATION_COMMAND']
               assert data['read_only'] is True
               for key in (
                   'original_completion_acknowledged', 'original_stage_confirmed', 'prior_recovery_confirmed',

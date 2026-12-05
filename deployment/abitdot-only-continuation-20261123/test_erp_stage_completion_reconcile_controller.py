@@ -17,6 +17,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import time
 from types import SimpleNamespace
@@ -448,6 +449,7 @@ class ReconciliationAuthorityTests(ReconciliationCase):
     def test_no_cross_command_or_path_receipt_lookup(self):
         for command in ("../" + reconcile.RECONCILIATION_COMMAND, completion.COMPLETION_COMMAND,
                         "ORCH21-ERP-RECONCILE-20261205-06",
+                        "ORCH21-ERP-RECONCILE-20261205-07",
                         reconcile.RECONCILIATION_COMMAND + "-OTHER"):
             self.denied(lambda command=command: reconcile._receipt_path(
                 self.fixture.receipts_dir, command, "release_approval"))
@@ -852,6 +854,205 @@ class ReconciliationReadOnlyFlowTests(ReconciliationCase):
         self.assertEqual(result, 2)
         self.assertEqual(json.loads(out.getvalue()), value)
         self.assert_no_effect_claims(value)
+
+
+
+class PipelineReconciliationBindingTests(unittest.TestCase):
+    """Run the actual YAML routing/summary fragments with isolated files only."""
+
+    def setUp(self):
+        yaml_source = (HERE.parents[1] / "azure-erp-stage.yml").read_text()
+        marker = "      - bash: |\n"
+        self.assertEqual(yaml_source.count(marker), 1)
+        body = yaml_source.split(marker, 1)[1].split(
+            "        displayName: Execute the exact signed ERP operation once", 1)[0]
+        lines = body.splitlines()
+        self.assertTrue(all(not line.strip() or line.startswith(" " * 10) for line in lines))
+        script = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in lines) + "\n"
+        assembly_start = script.index("script=erp_stage_controller.py\n")
+        assembly_end = script.index("evidence=/etc/abit-ai/orch21-release-trust\n")
+        self.assembly = script[assembly_start:assembly_end]
+        summary_start = script.index("python3 - <<'ERP_STAGE_RESULT'\n")
+        summary_end = script.index("\nERP_STAGE_RESULT\n", summary_start) + len("\nERP_STAGE_RESULT\n")
+        self.summary = script[summary_start:summary_end]
+        self.assertNotIn("sudo ", self.assembly)
+        self.assertNotIn("az ", self.assembly)
+        self.manifest_sha = digest(b"isolated-pipeline-manifest")
+        self.commit = "a" * 40
+
+    def result(self, command, *, held=False):
+        proof_time = 1700000000
+        data = {
+            "schema": reconcile.RESULT_SCHEMA, "purpose": reconcile.PURPOSE,
+            "release_id": completion.ORIGINAL_RELEASE,
+            "command_id": completion.ORIGINAL_COMMAND,
+            "recovery_command_id": completion.PRIOR_COMMAND,
+            "completion_command_id": completion.COMPLETION_COMMAND,
+            "reconciliation_command_id": command, "commit": self.commit,
+            "manifest_sha256": self.manifest_sha,
+            "authorization_sha256": digest(b"isolated-authority"),
+            "historical_commit": reconcile.HISTORICAL_COMMIT,
+            "historical_manifest_sha256": reconcile.HISTORICAL_MANIFEST_SHA,
+            "historical_authorization_sha256": reconcile.HISTORICAL_APPROVAL_SHA,
+            "historical_journal_sha256": reconcile.HISTORICAL_JOURNAL_SHA,
+            "historical_saved_preflight_sha256": reconcile.HISTORICAL_PREFLIGHT_SHA,
+            "historical_request_sha256": reconcile.HISTORICAL_REQUEST_SHA,
+            "normalization_certificate_sha256": digest(b"isolated-certificate"),
+            "reconciliation_ci_sha256": digest(b"isolated-ci"),
+            "read_only": True, "status": "held" if held else "verified",
+            "reconciliation_verified": not held, "guest_completion_confirmed": not held,
+            "postdeployment_verified": not held,
+            "guest_proof_verified_at_unix": None if held else proof_time,
+            "normalization_proof": None if held else {"guest_proof_verified_at_unix": proof_time},
+            "postdeployment": None if held else {"passed": True},
+            "host_failure": {"check_code": "READONLY_RECONCILIATION_HELD"} if held else None,
+            "guest_receipt_sha256": None if held else digest(b"isolated-receipt"),
+        }
+        for key in (
+            "original_completion_acknowledged", "original_stage_confirmed", "prior_recovery_confirmed",
+            "mutation_dispatched", "mutation_outcome_unknown", "mutation_performed",
+            "prefix_replayed", "migration_replayed", "original_journals_modified",
+            "v2_activation_performed", "production_acceptance_proven",
+            "v1_registration_proven", "automatic_retry_permitted"):
+            data[key] = False
+        return data
+
+    def run_pipeline_fragments(self, command, data, *, controller_source=None, mismatch=False):
+        with tempfile.TemporaryDirectory(prefix="orch21-pipeline-binding-") as directory:
+            base = Path(directory)
+            checkout, source_root = base / "checkout", base / "reviewed-source"
+            artifacts, trust = base / "artifacts", base / "trust"
+            for path in (checkout, source_root, artifacts, trust):
+                path.mkdir(mode=0o700)
+            relatives = (
+                "deployment/abitdot-only-continuation-20261123/erp_stage_recovery_controller.py",
+                "deployment/abitdot-only-continuation-20261123/erp_stage_recovery_postcheck.py",
+                "deployment/linux/abit-ai/erp_postmigration_recovery_operator.py",
+                "deployment/abitdot-only-continuation-20261123/erp_stage_completion_controller.py",
+                "deployment/linux/abit-ai/erp_postmigration_completion_operator.py",
+                "deployment/abitdot-only-continuation-20261123/erp_stage_completion_reconcile_controller.py",
+            )
+            declaration = (controller_source if controller_source is not None else
+                "RECONCILIATION_COMMAND = " + repr(command) + "\n"
+                "raise AssertionError('the pipeline must inspect the AST without importing this file')\n")
+            for relative in relatives:
+                content = declaration if relative == relatives[-1] else "# isolated compared source\n"
+                for root in (checkout, source_root):
+                    path = root / relative
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(content)
+            if mismatch:
+                path = source_root / relatives[-1]
+                path.write_text(path.read_text() + "# mismatched source bytes\n")
+            basename = "erp-stage-reconciliation-" + command + "-" + self.manifest_sha + ".manifest.json"
+            private_write(trust / basename, b"{}\n")
+            raw_result = canonical(data) + b"\n"
+            private_write(artifacts / "erp-stage-result.json", raw_result)
+            environment = dict(os.environ,
+                PIPELINE_FIXTURE_SOURCE_ROOT=str(source_root), PIPELINE_FIXTURE_TRUST=str(trust),
+                ERP_STAGE_ACTION="completion-reconcile",
+                ERP_STAGE_RELEASE_ID=completion.ORIGINAL_RELEASE,
+                ERP_STAGE_MANIFEST_SHA256=self.manifest_sha,
+                ERP_STAGE_EXPECTED_COMMIT=self.commit,
+                # A preexisting environment value must never select the identity.
+                ERP_RECONCILIATION_COMMAND="ORCH21-ERP-RECONCILE-20261205-06",
+                BUILD_ARTIFACTSTAGINGDIRECTORY=str(artifacts), BUILD_BUILDID="12345",
+                AGENT_ID="258", PYTHONDONTWRITEBYTECODE="1")
+            capture = """python3 - "$script" "$operation" "$manifest_basename" <<'PIPELINE_BINDING_CAPTURE'
+import json, os, sys
+print(json.dumps({"script": sys.argv[1], "operation": sys.argv[2],
+                  "manifest_basename": sys.argv[3],
+                  "exported_command": os.environ.get("ERP_RECONCILIATION_COMMAND")}))
+PIPELINE_BINDING_CAPTURE
+"""
+            script = ('set -euo pipefail\nsource_root="$PIPELINE_FIXTURE_SOURCE_ROOT"\n'
+                      + self.assembly
+                      + 'test -f "$PIPELINE_FIXTURE_TRUST/$manifest_basename"\n'
+                      + capture + self.summary)
+            observed = subprocess.run(["bash", "-c", script], cwd=checkout,
+                env=environment, capture_output=True, text=True, timeout=30)
+            summary_path = artifacts / "erp-stage-summary.json"
+            summary = json.loads(summary_path.read_text()) if summary_path.exists() else None
+            stdout_rows = [json.loads(line) for line in observed.stdout.splitlines() if line.startswith("{")]
+            return {
+                "returncode": observed.returncode, "stdout_rows": stdout_rows,
+                "summary": summary, "expected_basename": basename,
+                "raw_result_sha256": digest(raw_result),
+            }
+
+    def test_actual_yaml_uses_controller08_for_manifest_and_summary(self):
+        command = reconcile.RECONCILIATION_COMMAND
+        observed = self.run_pipeline_fragments(command, self.result(command))
+        self.assertEqual(observed["returncode"], 0)
+        binding = observed["stdout_rows"][0]
+        self.assertEqual(binding, {
+            "script": "erp_stage_completion_reconcile_controller.py",
+            "operation": "--reconcile-completion",
+            "manifest_basename": observed["expected_basename"], "exported_command": command})
+        self.assertEqual(observed["summary"]["reconciliation_command_id"], command)
+        self.assertEqual(observed["summary"]["result_sha256"], observed["raw_result_sha256"])
+        self.assertTrue(observed["summary"]["reconciliation_verified"])
+
+    def test_actual_yaml_propagates_a_future_controller_rotation_without_another_literal(self):
+        command = "ORCH21-ERP-RECONCILE-20261206-09"
+        observed = self.run_pipeline_fragments(command, self.result(command))
+        self.assertEqual(observed["returncode"], 0)
+        self.assertEqual(observed["stdout_rows"][0]["exported_command"], command)
+        self.assertEqual(observed["stdout_rows"][0]["manifest_basename"], observed["expected_basename"])
+        self.assertEqual(observed["summary"]["reconciliation_command_id"], command)
+
+    def test_actual_summary_rejects_old06_old07_and_mutation_claims(self):
+        command = reconcile.RECONCILIATION_COMMAND
+        cases = [
+            ("reconciliation_command_id", "ORCH21-ERP-RECONCILE-20261205-06"),
+            ("reconciliation_command_id", "ORCH21-ERP-RECONCILE-20261205-07"),
+            ("mutation_performed", True), ("read_only", False),
+        ]
+        for key, value in cases:
+            with self.subTest(key=key, value=value):
+                data = self.result(command)
+                data[key] = value
+                observed = self.run_pipeline_fragments(command, data)
+                self.assertNotEqual(observed["returncode"], 0)
+                self.assertEqual(observed["stdout_rows"][0]["exported_command"], command)
+                self.assertIsNone(observed["summary"])
+
+    def test_actual_identity_extraction_rejects_missing_duplicate_or_unsafe_command(self):
+        command = reconcile.RECONCILIATION_COMMAND
+        declarations = (
+            "OTHER_COMMAND = " + repr(command) + "\n",
+            "RECONCILIATION_COMMAND = " + repr(command) + "\nRECONCILIATION_COMMAND = " + repr(command) + "\n",
+            "RECONCILIATION_COMMAND = '../unapproved'\n",
+            "RECONCILIATION_COMMAND = 8\n",
+        )
+        for declaration in declarations:
+            with self.subTest(source=declaration):
+                observed = self.run_pipeline_fragments(command, self.result(command),
+                                                        controller_source=declaration)
+                self.assertNotEqual(observed["returncode"], 0)
+                self.assertEqual(observed["stdout_rows"], [])
+                self.assertIsNone(observed["summary"])
+
+    def test_actual_controller_cmp_rejects_drift_before_identity_or_summary(self):
+        command = reconcile.RECONCILIATION_COMMAND
+        observed = self.run_pipeline_fragments(command, self.result(command), mismatch=True)
+        self.assertNotEqual(observed["returncode"], 0)
+        self.assertEqual(observed["stdout_rows"], [])
+        self.assertIsNone(observed["summary"])
+
+    def test_actual_summary_preserves_held_without_claiming_completion(self):
+        command = reconcile.RECONCILIATION_COMMAND
+        observed = self.run_pipeline_fragments(command, self.result(command, held=True))
+        self.assertEqual(observed["returncode"], 0)
+        summary = observed["summary"]
+        self.assertEqual(summary["status"], "held")
+        self.assertFalse(summary["reconciliation_verified"])
+        self.assertFalse(summary["guest_completion_confirmed"])
+        self.assertFalse(summary["postdeployment_verified"])
+        self.assertFalse(summary["mutation_performed"])
+        self.assertIsNone(summary["guest_proof_verified_at_unix"])
+        self.assertIsNone(summary["normalization_proof_sha256"])
+        self.assertEqual(summary["reconciliation_command_id"], command)
 
 
 class AuthenticatedInspectionTests(unittest.TestCase):

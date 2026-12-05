@@ -773,6 +773,10 @@ STAGE_RUNTIME = STAGE_SITES / (
     "erp.abit.ai/private/agentic-governance/channel-runtime/"
     "pm-pickup-1417dc43-20261117-v1")
 STAGE_UNIT_DIR = Path("/etc/systemd/system")
+# Existing codex-owned worker supervisor, observed on the exact live guest.
+# It resolves the fixed backend NAME after replacement; its bytes stay untouched.
+STAGE_RQ_SUPERVISOR = Path("/home/codex/erp-abit-worker-recovery/worker_service.py")
+STAGE_RQ_SUPERVISOR_SHA256 = "49998c6fc236448604720acbd154754d017a1131b0a6d363a17636fca03ce522"
 STAGE_CHANNEL = "abit-erp-agentic-channel.service"
 STAGE_RQ_UNITS = (
     "erp-abit-queue-default.service", "erp-abit-queue-short-long.service",
@@ -980,6 +984,39 @@ def _stage_unit_state(unit):
     return value
 
 
+
+def _stage_supervised_unit(unit, raw):
+    """Recognize only the observed existing supervisor run/stop contract."""
+    if unit not in STAGE_RQ_UNITS or str(STAGE_RQ_SUPERVISOR).encode() not in raw:
+        return False
+    mode = unit.removeprefix("erp-abit-queue-").removesuffix(".service")
+    text = raw.decode("utf-8")
+    lines = text.splitlines()
+    expected = (
+        "User=codex",
+        "WorkingDirectory=/home/codex/erp-abit-worker-recovery",
+        "ExecStart=/usr/bin/python3 " + str(STAGE_RQ_SUPERVISOR) + " run " + mode,
+        "ExecStop=/usr/bin/python3 " + str(STAGE_RQ_SUPERVISOR) + " stop " + mode,
+    )
+    require(all(lines.count(line) == 1 for line in expected)
+            and text.count(str(STAGE_RQ_SUPERVISOR)) == 2,
+            "ERP stage existing worker supervisor command differs")
+    return True
+
+
+def _stage_supervisor_readback(units):
+    supervised = [_stage_supervised_unit(unit, units[unit][0]) for unit in STAGE_RQ_UNITS]
+    if not any(supervised):
+        return None
+    require(all(supervised), "ERP stage existing worker supervisor inventory is mixed")
+    raw, info = _stage_regular(STAGE_RQ_SUPERVISOR, uid=1000, modes={0o700}, limit=65536)
+    require(hashlib.sha256(raw).hexdigest() == STAGE_RQ_SUPERVISOR_SHA256
+            and info.st_gid == 1001,
+            "ERP stage existing name-bound worker supervisor changed")
+    return {"path": str(STAGE_RQ_SUPERVISOR), "sha256": STAGE_RQ_SUPERVISOR_SHA256,
+            "uid": info.st_uid, "gid": info.st_gid, "mode": stat.S_IMODE(info.st_mode)}
+
+
 def _stage_unit_files(plan):
     result = {}
     for unit in STAGE_UNITS:
@@ -998,6 +1035,7 @@ def _stage_unit_files(plan):
                 {"FragmentPath": str(path), "DropInPaths": ""},
                 "ERP stage effective unit has an unreviewed drop-in")
         result[unit] = (raw, info)
+    _stage_supervisor_readback(result)
     return result
 
 
@@ -1243,7 +1281,9 @@ def stage_preflight(api, manifest, manifest_sha, command_sha):
     check_mtls_files(manifest)
     for role in APP_ROLES:
         validate_original_mount_sources(api.inspect_container(NAMES[role]))
-    _stage_unit_files(plan)
+    units = _stage_unit_files(plan)
+    for unit, (raw, _) in units.items():
+        _stage_render_unit(unit, raw, manifest["containers"]["backend"]["id"], "0" * 64)
     _stage_file_inputs(plan)
     _stage_config_inputs(plan)
     require(all(_stage_unit_state(unit) == "active" for unit in STAGE_UNITS)
@@ -1261,6 +1301,9 @@ def _stage_render_unit(unit, original, old_id, new_id):
     text = original.decode("utf-8")
     require(text.count("[Service]") == 1 and "ExecStart=" in text,
             "ERP stage worker unit shape differs")
+    if _stage_supervised_unit(unit, original):
+        require(old_id not in text, "ERP stage name-bound worker unexpectedly pins an old ID")
+        return original
     for line in text.splitlines():
         if old_id in line:
             require(line.startswith(("ExecStart=", "ExecStop=", "ExecStartPre=")),
@@ -1343,7 +1386,7 @@ def _stage_native_readback(backend_id, manifest, *, require_worker):
     plan = validate_erp_stage_plan(manifest)
     result = _stage_run([
         "/usr/bin/docker", "exec", "--user", "frappe", "--workdir",
-        "/home/frappe/frappe-bench", backend_id,
+        "/home/frappe/frappe-bench/sites", backend_id,
         "/home/frappe/frappe-bench/env/bin/python", "-B", "-c", _STAGE_NATIVE_PROBE,
     ], timeout=90)
     require(not result["stderr"], "ERP stage native readback emitted diagnostics")
@@ -1681,9 +1724,10 @@ def _stage_once(api, manifest, manifest_sha, command_sha):
         current["channel_files"][role] = item["candidate_sha256"]
     for unit, (original, info) in units.items():
         rendered = _stage_render_unit(unit, original, originals["backend"]["Id"], backend_id)
-        effect("install-unit:" + unit, lambda u=unit, b=rendered, old=original:
-               _stage_target_write(STAGE_UNIT_DIR / u, b, uid=0, gid=0, mode=0o644,
-                                   expected_sha=hashlib.sha256(old).hexdigest()))
+        if rendered != original:
+            effect("install-unit:" + unit, lambda u=unit, b=rendered, old=original:
+                   _stage_target_write(STAGE_UNIT_DIR / u, b, uid=0, gid=0, mode=0o644,
+                                       expected_sha=hashlib.sha256(old).hexdigest()))
         current["unit_sha256"][unit] = hashlib.sha256(rendered).hexdigest()
     effect("daemon-reload", lambda: _stage_run(["/usr/bin/systemctl", "daemon-reload"]))
     # Workers start only after the exact migration and queue configuration were
@@ -1764,8 +1808,10 @@ def stage_readback(api, manifest, manifest_sha, command_sha, *, mode="stage-read
         require(hashlib.sha256(raw).hexdigest() == item["candidate_sha256"]
                 == intent["channel_files"].get(role),
                 "ERP stage installed channel bytes drifted")
+    observed_units = {}
     for unit in STAGE_UNITS:
-        raw, _ = _stage_regular(STAGE_UNIT_DIR / unit, uid=0, modes={0o644})
+        raw, info = _stage_regular(STAGE_UNIT_DIR / unit, uid=0, modes={0o600, 0o644})
+        observed_units[unit] = (raw, info)
         require(hashlib.sha256(raw).hexdigest() == intent["unit_sha256"].get(unit)
                 and _stage_unit_state(unit) == "active",
                 "ERP stage installed worker/channel unit drifted")
@@ -1787,7 +1833,8 @@ def stage_readback(api, manifest, manifest_sha, command_sha, *, mode="stage-read
               "migration_readback": intent["migration"],
               "drain_readback": intent.get("drain"),
               "legacy_channel_readback": {"files": intent["channel_files"],
-                                          "units": intent["unit_sha256"]},
+                                          "units": intent["unit_sha256"],
+                                          "worker_supervisor": _stage_supervisor_readback(observed_units)},
               "native_queue_registration_verified": True,
               "http_queue_readback": http,
               "governance_queue_readback": _stage_governance_receipt(native, manifest, http)}

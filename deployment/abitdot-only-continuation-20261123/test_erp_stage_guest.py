@@ -21,6 +21,9 @@ guest = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guest)
 
 
+WORKER_SUPERVISOR_SOURCE = "\"\"\"Supervise native Frappe workers in erp.abit.ai's exact running backend runtime.\nThis does not modify Frappe, queue contents, limits, permissions, or business records.\n\"\"\"\nimport json,subprocess,sys\nTARGET='erpnext-abit-backend-1'\nMODES={'default':'default','short-long':'short,long','webhook-a':'abit_webhooks','webhook-b':'abit_webhooks'}\naction,mode=sys.argv[1:]\nassert action in ('run','stop') and mode in MODES\nmarker='erp-abit-queue-'+mode\nmetadata=json.loads(subprocess.check_output(['docker','inspect',TARGET],text=True))[0]\nassert metadata['Config']['Labels'].get('com.docker.compose.project')=='erpnext-abit'\nassert any(m.get('Name')=='erpnext-abit_sites' and m['Destination']=='/home/frappe/frappe-bench/sites' for m in metadata['Mounts'])\nbase=['docker','exec','-i','--user','frappe','-e','ABIT_QUEUE_RECOVERY_SERVICE='+marker,'-w','/home/frappe/frappe-bench/sites',TARGET,'/home/frappe/frappe-bench/env/bin/python','-']\ncommon=\"import os,json,pathlib,sys,time,signal,fcntl\\nmarker=\"+repr(marker)+\"\\nmode=\"+repr(mode)+\"\\npidfile=pathlib.Path('/tmp/'+marker+'.pid')\\n\"\nif action=='run':\n code=common+\"\"\"\nlock=open('/tmp/'+marker+'.lock','a')\ntry: fcntl.flock(lock.fileno(),fcntl.LOCK_EX|fcntl.LOCK_NB)\nexcept BlockingIOError: raise SystemExit(75)\npidfile.write_text(json.dumps({'pid':os.getpid(),'mode':mode}))\npidfile.chmod(0o600)\ntry:\n from frappe.utils.background_jobs import start_worker\n from rq.worker import DequeueStrategy\n start_worker(queue=QUEUES,quiet=True,strategy=DequeueStrategy.ROUND_ROBIN)\nfinally:\n if pidfile.exists(): pidfile.unlink()\n\"\"\".replace('QUEUES',repr(MODES[mode]))\nelse:\n code=common+\"\"\"\nif not pidfile.exists(): raise SystemExit(0)\npid=int(json.loads(pidfile.read_text())['pid'])\nproc=pathlib.Path('/proc')/str(pid)\nif not proc.exists(): raise SystemExit(0)\nexpected=('ABIT_QUEUE_RECOVERY_SERVICE='+marker).encode()\nassert expected in (proc/'environ').read_bytes().split(b'\\\\0'),'Refusing to signal unrelated process'\nos.kill(pid,signal.SIGTERM)\n# RQ warm shutdown: allow the active job to finish; never force-kill business work.\nfor _ in range(1750):\n if not proc.exists(): raise SystemExit(0)\n time.sleep(1)\nraise SystemExit('Worker is still completing a job; no force kill performed')\n\"\"\"\nresult=subprocess.run(base,input=code,text=True)\nsys.exit(result.returncode)\n".encode()
+
+
 def sha(value):
     return hashlib.sha256(value if isinstance(value, bytes) else value.encode()).hexdigest()
 
@@ -198,7 +201,9 @@ class StageFixture:
         uid = kwargs.get("uid", 1000)
         modes = kwargs.get("modes") or {0o600}
         mode = min(modes)
-        return data, types.SimpleNamespace(st_uid=uid, st_gid=uid, st_mode=stat.S_IFREG | mode)
+        return data, types.SimpleNamespace(st_uid=uid,
+            st_gid=1001 if key == str(guest.STAGE_RQ_SUPERVISOR) else uid,
+            st_mode=stat.S_IFREG | mode)
 
     def write(self, path, raw, *, expected_sha=None, absent=False, **kwargs):
         key = str(path)
@@ -755,6 +760,70 @@ class ERPStageGuestTests(unittest.TestCase):
                         stage_intent_sha256=stage_sha)
             self.assertTrue(result["journal"]["erp_stage"]["drain_cancelled"])
             self.assertFalse(any(e[0] in ("create", "rename") for e in f.events))
+
+
+
+    def configure_observed_supervisor(self, f):
+        f.files[str(guest.STAGE_RQ_SUPERVISOR)] = WORKER_SUPERVISOR_SOURCE
+        for unit in guest.STAGE_RQ_UNITS:
+            mode = unit.removeprefix("erp-abit-queue-").removesuffix(".service")
+            raw = ("[Service]\nUser=codex\n"
+                   "WorkingDirectory=/home/codex/erp-abit-worker-recovery\n"
+                   "ExecStart=/usr/bin/python3 " + str(guest.STAGE_RQ_SUPERVISOR) +
+                   " run " + mode + "\nExecStop=/usr/bin/python3 " +
+                   str(guest.STAGE_RQ_SUPERVISOR) + " stop " + mode +
+                   "\nTimeoutStopSec=1800\nKillMode=process\n").encode()
+            f.files[str(guest.STAGE_UNIT_DIR / unit)] = raw
+            f.manifest["erp_stage"]["legacy_channel"]["unit_preimages"][unit] = sha(raw)
+
+    def test_observed_name_bound_worker_units_are_preserved_and_supervisor_pinned(self):
+        with StageFixture() as f:
+            self.configure_observed_supervisor(f)
+            originals = {unit: f.files[str(guest.STAGE_UNIT_DIR / unit)]
+                         for unit in guest.STAGE_RQ_UNITS}
+            result = guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            evidence = result["journal"]["erp_stage"]["legacy_channel_readback"]["worker_supervisor"]
+            self.assertEqual(evidence["sha256"], guest.STAGE_RQ_SUPERVISOR_SHA256)
+            self.assertEqual(evidence["path"], str(guest.STAGE_RQ_SUPERVISOR))
+            for unit, raw in originals.items():
+                path = str(guest.STAGE_UNIT_DIR / unit)
+                self.assertEqual(f.files[path], raw)
+                self.assertNotIn(("write", path), f.events)
+            f.files[str(guest.STAGE_RQ_SUPERVISOR)] += b"drift"
+            with self.assertRaisesRegex(RuntimeError, "supervisor changed"):
+                guest.stage_readback(f.api, f.manifest, "a" * 64, "b" * 64)
+
+    def test_unreviewed_worker_supervisor_is_rejected_before_stage_effects(self):
+        with StageFixture() as f:
+            self.configure_observed_supervisor(f)
+            f.files[str(guest.STAGE_RQ_SUPERVISOR)] += b"drift"
+            with self.assertRaisesRegex(RuntimeError, "supervisor changed"):
+                guest.stage_preflight(f.api, f.manifest, "a" * 64, "b" * 64)
+            self.assertFalse(f.intents)
+            self.assertFalse(any(e[0] in ("write", "stop", "start", "create") for e in f.events))
+
+    def test_unsupported_worker_commands_fail_preflight_before_migration(self):
+        with StageFixture() as f:
+            unit = guest.STAGE_RQ_UNITS[0]
+            raw = b"[Service]\nExecStart=/usr/bin/python3 /tmp/unreviewed_worker.py\n"
+            f.files[str(guest.STAGE_UNIT_DIR / unit)] = raw
+            f.manifest["erp_stage"]["legacy_channel"]["unit_preimages"][unit] = sha(raw)
+            with self.assertRaisesRegex(RuntimeError, "not bound"):
+                guest.stage_preflight(f.api, f.manifest, "a" * 64, "b" * 64)
+            self.assertFalse(f.intents)
+
+
+
+    def test_native_frappe_probe_runs_from_sites_for_bench_log_paths(self):
+        with StageFixture() as f:
+            guest._stage_native_readback(f.manifest["containers"]["backend"]["id"],
+                                         f.manifest, require_worker=True)
+            argv = next(e[1] for e in f.events if e[0] == "command"
+                        and e[1][-1] == guest._STAGE_NATIVE_PROBE)
+            self.assertEqual(argv[argv.index("--workdir") + 1],
+                             "/home/frappe/frappe-bench/sites")
+            self.assertEqual(argv[argv.index("--workdir") + 3],
+                             "/home/frappe/frappe-bench/env/bin/python")
 
 
 if __name__ == "__main__":

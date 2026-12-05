@@ -286,15 +286,27 @@ def verify_stage_envelope(path: Path, trust_dir: Path, *, role: str,
     return receipt, release.sha256_bytes(raw)
 
 
+def _stage_receipt_path(receipts_dir: Path, release_id: str, role: str) -> Path:
+    """Each release owns distinct receipts; legacy global files are never read."""
+    require(type(release_id) is str
+            and transport._RELEASE_ID.fullmatch(release_id) is not None
+            and type(role) is str
+            and role in (*STAGE_RECEIPTS, "rollback-release_approval"),
+            "ERP stage receipt release or role identity differs")
+    return receipts_dir / ("erp-stage-" + release_id + "." + role + ".json")
+
+
 def verify_erp_stage_authorization(manifest: dict, digest: str, commit: str,
                                    receipts_dir: Path, trust_dir: Path,
                                    guest: dict, *, now: int | None = None) -> dict:
+    paths = {role: _stage_receipt_path(receipts_dir, manifest.get("release_id"), role)
+             for role in STAGE_RECEIPTS}
     _private_directory(receipts_dir)
     policy = release._v2_signoff_policy(manifest, manifest["source_sha256"])
     receipts, hashes = {}, {}
     for role in STAGE_RECEIPTS:
         receipt, envelope_sha = verify_stage_envelope(
-            receipts_dir / ("erp-stage-" + role + ".json"), trust_dir,
+            paths[role], trust_dir,
             role=role, manifest=manifest, digest=digest, commit=commit, now=now)
         if role == "operator_recovery":
             require(receipt.get("old_primary_identity") == manifest["old_primary_identity"]
@@ -787,11 +799,12 @@ def verify_rollback_authorization(manifest: dict, digest: str, commit: str,
                                    historical_authorization: dict,
                                    *, now: int | None = None) -> tuple[dict, str]:
     """Fresh rollback authority cannot be inferred from the original stage grant."""
+    path = _stage_receipt_path(
+        receipts_dir, manifest.get("release_id"), "rollback-release_approval")
     _private_directory(receipts_dir)
     raw_journal, rows = _original_stage_journal(receipts_dir, manifest, digest, commit)
     require(any(row.get("phase") == "erp_stage_intent" for row in rows),
             "there is no original ERP stage command to roll back")
-    path = receipts_dir / "erp-stage-rollback-release_approval.json"
     envelope, envelope_sha = _private_json(path, 65536)
     require(set(envelope) == {"receipt", "signature"},
             "invalid ERP stage rollback envelope")

@@ -168,6 +168,38 @@ class ERPArtifactPreparationTests(unittest.TestCase):
         self.assertEqual(self.snapshot(), snapshot)
         self.assertEqual(self.journal().read_bytes(), journal)
 
+    def test_preparation_preserves_coexisting_release_and_legacy_receipts(self):
+        f = self.fixture
+        own = {f.receipt_path(role): f.receipt_path(role).read_bytes()
+               for role in stage.STAGE_RECEIPTS}
+        legacy = f.global_receipt_copies()
+        other = f.coexisting_release()
+        self.assertTrue(self.run_prepare()["artifacts_prepared"])
+        guest_before, journal_before = self.snapshot(), self.journal().read_bytes()
+        with patch.object(stage.time, "time", return_value=f.now + 7200):
+            observed = self.run_prepare(verify_only=True)
+        self.assertTrue(observed["artifacts_prepared"])
+        self.assertFalse(observed["mutation_performed"])
+        self.assertEqual(self.calls, ["prepare", "verify"])
+        self.assertEqual(self.snapshot(), guest_before)
+        self.assertEqual(self.journal().read_bytes(), journal_before)
+        for path, raw in {**own, **legacy, **other["raw_files"]}.items():
+            self.assertEqual(path.read_bytes(), raw)
+
+    def test_preparation_cannot_substitute_global_or_foreign_scoped_authority(self):
+        f = self.fixture
+        legacy = f.global_receipt_copies()
+        other = f.coexisting_release()
+        path = f.receipt_path("qa")
+        original = path.read_bytes()
+        path.unlink()
+        self.assert_host_denied()
+        core.private_write(path, other["paths"]["qa"].read_bytes())
+        self.assert_host_denied()
+        core.private_write(path, original)
+        for path, raw in {**legacy, **other["raw_files"]}.items():
+            self.assertEqual(path.read_bytes(), raw)
+
     def test_bad_signature_and_wrong_purpose_never_reach_guest(self):
         f = self.fixture
         original = f.receipt_path("release_approval").read_bytes()

@@ -1582,8 +1582,10 @@ def _stage_redis(api, argv):
 
 
 def _stage_queues(api, *, require_workers=True):
-    """Observe queues, worker state/current jobs and started-job registries."""
+    """Observe work separately from RQ 2.6.1's expiring first-seen metadata."""
+    import math
     lengths, states, active = {}, {}, {}
+    first_seen, expired_metadata, unstable = {}, [], []
     for pattern in ("rq:queue:*", "rq:wip:*", "rq:started:*", "rq:worker:*"):
         keys = _stage_redis(api, ["--scan", "--pattern", pattern]).splitlines()
         require(len(keys) <= 4096 and len(set(keys)) == len(keys),
@@ -1599,16 +1601,60 @@ def _stage_queues(api, *, require_workers=True):
                     active[key] = 1
             else:
                 kind = _stage_redis(api, ["TYPE", key])
+                metadata_key = (pattern == "rq:queue:*" and re.fullmatch(
+                    r"rq:queue:.+:intermediate:first_seen:.+", key) is not None)
+                if metadata_key:
+                    # Installed RQ IntermediateQueue.set_first_seen stores a
+                    # Unix float timestamp with NX and a 24-hour expiry. It is
+                    # not a work item; the separate :intermediate list is.
+                    if kind == "none":
+                        expired_metadata.append(key)
+                        continue
+                    require(kind == "string",
+                            "ERP stage intermediate metadata type differs")
+                    value = _stage_redis(api, ["GET", key])
+                    ttl = _stage_redis(api, ["PTTL", key])
+                    if not value or ttl == "-2":
+                        # GET/PTTL may cross legitimate expiry. Only an actual
+                        # absence confirms it; a changed/recreated key is held.
+                        require(_stage_redis(api, ["TYPE", key]) == "none",
+                                "ERP stage intermediate metadata changed during read")
+                        expired_metadata.append(key)
+                        continue
+                    require(len(value) <= 64 and ttl.isdigit()
+                            and 0 < int(ttl) <= 86400000,
+                            "ERP stage intermediate metadata expiry differs")
+                    try:
+                        timestamp = float(value)
+                    except (ValueError, OverflowError) as exc:
+                        raise RuntimeError(
+                            "ERP stage intermediate metadata timestamp differs") from exc
+                    require(math.isfinite(timestamp) and timestamp > 0,
+                            "ERP stage intermediate metadata timestamp differs")
+                    first_seen[key] = {"first_seen_unix": timestamp, "pttl_ms": int(ttl)}
+                    continue
+                if kind == "none":
+                    # A last job can move to a newly created intermediate list
+                    # after SCAN. Absence of the old work key is not idle proof.
+                    unstable.append(key)
+                    continue
                 require(kind in ("list", "zset"), "ERP stage queue key type differs")
                 size = _stage_redis(api, ["LLEN" if kind == "list" else "ZCARD", key])
                 require(size.isdigit(), "ERP stage queue length differs")
                 lengths[key] = int(size)
-    idle = (all(value == 0 for value in lengths.values())
+                if lengths[key] == 0:
+                    # Redis removes empty lists/zsets. A zero after TYPE can
+                    # therefore be the same in-transit disappearance race.
+                    unstable.append(key)
+    idle = (not unstable and all(value == 0 for value in lengths.values())
             and all(value == "idle" for value in states.values()) and not active
             and (bool(states) or not require_workers))
     return {"idle": idle, "queue_lengths": lengths, "worker_states": states,
             "inflight_count": sum(active.values()),
-            "queued_jobs": sum(lengths.values())}
+            "queued_jobs": sum(lengths.values()),
+            "intermediate_first_seen": first_seen,
+            "expired_metadata_keys": sorted(expired_metadata),
+            "unstable_keys": sorted(unstable)}
 
 
 def _stage_file_inputs(plan):

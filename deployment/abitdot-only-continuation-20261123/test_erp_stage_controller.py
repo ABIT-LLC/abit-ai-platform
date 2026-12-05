@@ -402,7 +402,56 @@ class Fixture:
         self.manifest_sha = digest(self.manifest_path.read_bytes())
 
     def receipt_path(self, role):
-        return self.receipts_dir / ("erp-stage-" + role + ".json")
+        return self.receipts_dir / (
+            "erp-stage-" + self.manifest["release_id"] + "." + role + ".json")
+
+    def global_receipt_copies(self):
+        """Preserved legacy files must remain irrelevant to scoped authority."""
+        result = {}
+        for role in stage.STAGE_RECEIPTS:
+            path = self.receipts_dir / ("erp-stage-" + role + ".json")
+            raw = self.receipt_path(role).read_bytes()
+            private_write(path, raw)
+            result[path] = raw
+        return result
+
+    def coexisting_release(self, suffix="-r2"):
+        """Sign a second identity with the same trusted roles and real artifacts."""
+        release_id = self.manifest["release_id"] + suffix
+        command_id = "separate-stage-fixture-0002"
+        guest = copy.deepcopy(self.guest)
+        guest["release_id"] = release_id
+        guest["erp_stage"]["command_id"] = command_id
+        legacy = guest["erp_stage"]["legacy_channel"]
+        legacy["rollback_archive_path"] = legacy["rollback_archive_path"].replace(
+            self.manifest["release_id"], release_id)
+        for item in legacy["files"].values():
+            item["source_path"] = item["source_path"].replace(
+                self.manifest["release_id"], release_id)
+        manifest = copy.deepcopy(self.manifest)
+        manifest.update(release_id=release_id, command_id=command_id,
+                        guest_manifest_sha256=data_hash(guest))
+        manifest_sha = data_hash(manifest)
+        paths, hashes, raw_files = {}, {}, {}
+        for role in stage.STAGE_RECEIPTS:
+            receipt = copy.deepcopy(self.receipts[role])
+            receipt.update(release_id=release_id, command_id=command_id,
+                           manifest_sha256=manifest_sha)
+            if role in ("operator_recovery", "release_approval"):
+                receipt["guest_manifest_sha256"] = manifest["guest_manifest_sha256"]
+            if role == "release_approval":
+                receipt["guest_stage_plan_sha256"] = data_hash(guest["erp_stage"])
+                receipt["evidence_envelope_sha256"] = dict(hashes)
+            raw = release.canonical_json({
+                "receipt": receipt,
+                "signature": base64.b64encode(self.keys[role].sign(
+                    release.canonical_json(receipt))).decode("ascii"),
+            })
+            path = self.receipts_dir / ("erp-stage-" + release_id + "." + role + ".json")
+            private_write(path, raw)
+            paths[role], hashes[role], raw_files[path] = path, digest(raw), raw
+        return {"manifest": manifest, "manifest_sha": manifest_sha, "guest": guest,
+                "paths": paths, "raw_files": raw_files}
 
     def seal(self, role, key=None):
         receipt = self.receipts[role]
@@ -701,6 +750,95 @@ class ERPStageSecurityTests(unittest.TestCase):
                          (f.manifest, f.manifest_sha, f.commit))
         result = f.authorize()
         self.assertEqual(set(result["receipts"]), set(stage.STAGE_RECEIPTS))
+
+    def test_receipt_paths_require_canonical_release_and_exact_role(self):
+        f = self.fixture
+        roles = ("operator_recovery", "backup", "independent_review", "azure_ci",
+                 "qa", "release_approval", "rollback-release_approval")
+        for role in roles:
+            expected = f.receipts_dir / (
+                "erp-stage-" + f.manifest["release_id"] + "." + role + ".json")
+            self.assertEqual(stage._stage_receipt_path(
+                f.receipts_dir, f.manifest["release_id"], role), expected)
+        invalid_ids = (
+            None, True, 7, "", "ANOTHER-RELEASE",
+            "../ABIT-ORCH-21-20261205-fixture",
+            "/root/ABIT-ORCH-21-20261205-fixture",
+            "ABIT-ORCH-21-20261205/../other",
+            "ABIT-ORCH-21-20261205\\other",
+            "ABIT-ORCH-21-20261205-fixture\n",
+            "ABIT-ORCH-21-20261205-fixture\x00",
+            "ABIT-ORCH-21-20261205-fixturé",
+            "ABIT-ORCH-21-" + "x" * 81,
+        )
+        for release_id in invalid_ids:
+            with self.subTest(release_id=release_id), self.assertRaises(stage.StageBlocked):
+                stage._stage_receipt_path(f.receipts_dir, release_id, "qa")
+        for role in (None, True, 7, "../qa", "qa/receipt", "qa.json",
+                     "rollback_release_approval", "activate_production"):
+            with self.subTest(role=role), self.assertRaises(stage.StageBlocked):
+                stage._stage_receipt_path(f.receipts_dir, f.manifest["release_id"], role)
+        self.assertEqual(self.actions.calls, [])
+
+    def test_two_release_receipt_sets_coexist_and_preserve_legacy_envelopes(self):
+        f = self.fixture
+        own = {f.receipt_path(role): f.receipt_path(role).read_bytes()
+               for role in stage.STAGE_RECEIPTS}
+        legacy = f.global_receipt_copies()
+        other = f.coexisting_release()
+        f.authorize()
+        checked = stage.verify_erp_stage_authorization(
+            other["manifest"], other["manifest_sha"], f.commit,
+            f.receipts_dir, f.trust_dir, other["guest"])
+        self.assertEqual(checked["receipts"]["release_approval"]["release_id"],
+                         other["manifest"]["release_id"])
+        for path, raw in {**own, **legacy, **other["raw_files"]}.items():
+            self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(self.actions.calls, [])
+
+    def test_missing_scoped_receipt_never_falls_back_to_global_or_other_release(self):
+        f = self.fixture
+        legacy = f.global_receipt_copies()
+        other = f.coexisting_release()
+        for role in stage.STAGE_RECEIPTS:
+            with self.subTest(role=role):
+                path = f.receipt_path(role)
+                raw = path.read_bytes()
+                path.unlink()
+                self.assert_no_remote_effects(self.run_stage)
+                private_write(path, raw)
+        for path, raw in {**legacy, **other["raw_files"]}.items():
+            self.assertEqual(path.read_bytes(), raw)
+
+    def test_foreign_release_envelopes_cannot_be_renamed_into_current_authority(self):
+        f = self.fixture
+        other = f.coexisting_release()
+        for role in stage.STAGE_RECEIPTS:
+            with self.subTest(role=role):
+                path = f.receipt_path(role)
+                original = path.read_bytes()
+                private_write(path, other["paths"][role].read_bytes())
+                self.assert_no_remote_effects(self.run_stage)
+                private_write(path, original)
+        f.authorize()
+        self.assertEqual(self.actions.calls, [])
+
+    def test_historical_reconciliation_reads_only_its_original_scoped_receipts(self):
+        f = self.fixture
+        self.run_stage()
+        journal = self.journal().read_bytes()
+        own = {f.receipt_path(role): f.receipt_path(role).read_bytes()
+               for role in stage.STAGE_RECEIPTS}
+        legacy = f.global_receipt_copies()
+        other = f.coexisting_release()
+        self.actions.calls.clear()
+        with patch.object(stage.time, "time", return_value=f.now + 7200):
+            result = self.reconcile()
+        self.assertTrue(result["original_stage_confirmed"])
+        self.assertEqual(self.actions.calls, ["stage-reconcile"])
+        self.assertEqual(self.journal().read_bytes(), journal)
+        for path, raw in {**own, **legacy, **other["raw_files"]}.items():
+            self.assertEqual(path.read_bytes(), raw)
 
     def test_tampered_signature_fails_before_any_guest_call(self):
         f = self.fixture
@@ -1300,7 +1438,7 @@ class ERPStageSecurityTests(unittest.TestCase):
         receipt = f.rollback_approval
         signature = (key or f.keys["release_approval"]).sign(release.canonical_json(receipt))
         private_write(
-            f.receipts_dir / "erp-stage-rollback-release_approval.json",
+            f.receipt_path("rollback-release_approval"),
             release.canonical_json({
                 "receipt": receipt,
                 "signature": base64.b64encode(signature).decode("ascii"),
@@ -1344,6 +1482,51 @@ class ERPStageSecurityTests(unittest.TestCase):
         self.assertEqual(original, self.journal().read_bytes())
         rows = [json.loads(line) for line in self.rollback_journal().read_text().splitlines()]
         self.assertEqual(rows[-1]["phase"], "erp_stage_rollback_verified")
+
+    def test_rollback_uses_only_current_scoped_approval_and_preserves_other_files(self):
+        f = self.fixture
+        self.prepare_rollback()
+        path = f.receipt_path("rollback-release_approval")
+        raw = path.read_bytes()
+        legacy = f.receipts_dir / "erp-stage-rollback-release_approval.json"
+        foreign = f.receipts_dir / (
+            "erp-stage-" + f.manifest["release_id"] + "-r2.rollback-release_approval.json")
+        private_write(legacy, raw)
+        private_write(foreign, raw)
+        path.unlink()
+        self.assert_no_rollback_effect()
+        self.assertEqual(self.actions.calls, [])
+        private_write(path, raw)
+        self.assertTrue(self.run_rollback()["rollback_completed"])
+        self.assertEqual(legacy.read_bytes(), raw)
+        self.assertEqual(foreign.read_bytes(), raw)
+
+    def test_release_suffix_cannot_collide_with_rollback_approval_path(self):
+        f = self.fixture
+        self.prepare_rollback()
+        rollback_path = f.receipt_path("rollback-release_approval")
+        original = rollback_path.read_bytes()
+        other = f.coexisting_release(suffix="-rollback")
+        foreign_path = other["paths"]["release_approval"]
+        self.assertNotEqual(rollback_path, foreign_path)
+        self.assertEqual(rollback_path, stage._stage_receipt_path(
+            f.receipts_dir, f.manifest["release_id"], "rollback-release_approval"))
+        self.assertEqual(foreign_path, stage._stage_receipt_path(
+            f.receipts_dir, other["manifest"]["release_id"], "release_approval"))
+        self.assertEqual(rollback_path.read_bytes(), original)
+        stage.verify_erp_stage_authorization(
+            other["manifest"], other["manifest_sha"], f.commit,
+            f.receipts_dir, f.trust_dir, other["guest"])
+        self.assertTrue(self.run_rollback()["rollback_completed"])
+        self.assertEqual(rollback_path.read_bytes(), original)
+        self.assertEqual(foreign_path.read_bytes(), other["raw_files"][foreign_path])
+
+    def test_valid_rollback_signature_for_other_release_cannot_authorize_current(self):
+        self.prepare_rollback()
+        self.fixture.rollback_approval["release_id"] += "-r2"
+        self.seal_rollback()
+        self.assert_no_rollback_effect()
+        self.assertEqual(self.actions.calls, [])
 
     def test_rollback_requires_fresh_distinct_purpose_command_and_exact_original(self):
         self.prepare_rollback()

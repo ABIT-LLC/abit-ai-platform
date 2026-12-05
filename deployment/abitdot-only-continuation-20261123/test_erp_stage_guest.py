@@ -957,6 +957,183 @@ class ERPStageGuestTests(unittest.TestCase):
 
 
 
+class StageQueueObserverTests(unittest.TestCase):
+    """Exercise the real observer against the installed RQ Redis key contract."""
+
+    queue = "rq:queue:home-frappe-frappe-bench:default"
+    worker = "rq:worker:fixture"
+    marker = queue + ":intermediate:first_seen:erp.example.test||scheduled_job||fixture"
+
+    def responses(self, *, queues=(), wip=(), started=(), workers=None):
+        if workers is None:
+            workers = {self.worker: ("idle", "")}
+        values = {
+            ("--scan", "--pattern", "rq:queue:*"): "\n".join(queues),
+            ("--scan", "--pattern", "rq:wip:*"): "\n".join(wip),
+            ("--scan", "--pattern", "rq:started:*"): "\n".join(started),
+            ("--scan", "--pattern", "rq:worker:*"): "\n".join(workers),
+        }
+        for key, (state, job) in workers.items():
+            values[("HGET", key, "state")] = state
+            values[("HGET", key, "current_job")] = job
+        return values
+
+    def observe(self, values, **kwargs):
+        values = copy.deepcopy(values)
+        calls = []
+        def redis(api, argv):
+            command = tuple(argv)
+            calls.append(command)
+            self.assertIn(argv[0], {"--scan", "TYPE", "GET", "PTTL", "LLEN", "ZCARD", "HGET"})
+            self.assertIn(command, values, "Unexpected Redis command")
+            value = values[command]
+            if isinstance(value, list):
+                self.assertTrue(value, "Redis observation was unexpectedly repeated")
+                return value.pop(0)
+            return value
+        with patch.object(guest, "_stage_redis", redis):
+            result = guest._stage_queues(object(), **kwargs)
+        return result, calls
+
+    def metadata(self, *, value="1796451412.125", ttl="74098000", kind="string"):
+        values = self.responses(queues=[self.marker])
+        values.update({("TYPE", self.marker): kind,
+                       ("GET", self.marker): value,
+                       ("PTTL", self.marker): ttl})
+        return values
+
+    def test_rq261_first_seen_markers_do_not_hide_actual_queued_and_started_work(self):
+        queued = self.queue
+        wip = "rq:wip:home-frappe-frappe-bench:default"
+        markers = [self.marker + str(i) for i in range(13)]
+        workers = {"rq:worker:fixture" + str(i): ("idle", "") for i in range(6)}
+        workers[self.worker] = ("busy", "fixture-execution")
+        values = self.responses(queues=[queued, *markers], wip=[wip], workers=workers)
+        values.update({("TYPE", queued): "list", ("LLEN", queued): "11",
+                       ("TYPE", wip): "zset", ("ZCARD", wip): "1"})
+        for marker in markers:
+            values.update({("TYPE", marker): "string", ("GET", marker): "1796451412.125",
+                           ("PTTL", marker): "74098000"})
+        observed, _ = self.observe(values)
+        self.assertFalse(observed["idle"])
+        self.assertEqual(observed["queue_lengths"], {queued: 11, wip: 1})
+        self.assertEqual(observed["queued_jobs"], 12)
+        self.assertEqual(observed["inflight_count"], 1)
+        self.assertEqual(len(observed["intermediate_first_seen"]), 13)
+        self.assertFalse(observed["unstable_keys"])
+
+    def test_intermediate_list_remains_work_despite_valid_first_seen_metadata(self):
+        intermediate = self.queue + ":intermediate"
+        values = self.metadata()
+        values[("--scan", "--pattern", "rq:queue:*")] = intermediate + "\n" + self.marker
+        values.update({("TYPE", intermediate): "list", ("LLEN", intermediate): "2"})
+        observed, _ = self.observe(values)
+        self.assertFalse(observed["idle"])
+        self.assertEqual(observed["queue_lengths"], {intermediate: 2})
+        self.assertEqual(observed["queued_jobs"], 2)
+        self.assertEqual(len(observed["intermediate_first_seen"]), 1)
+
+    def test_valid_first_seen_metadata_alone_does_not_prevent_idle(self):
+        observed, calls = self.observe(self.metadata())
+        self.assertTrue(observed["idle"])
+        self.assertEqual(observed["queued_jobs"], 0)
+        self.assertEqual(observed["intermediate_first_seen"], {
+            self.marker: {"first_seen_unix": 1796451412.125, "pttl_ms": 74098000}})
+        self.assertIn(("GET", self.marker), calls)
+        self.assertIn(("PTTL", self.marker), calls)
+
+    def test_unknown_scalar_key_and_invalid_metadata_shapes_fail_closed(self):
+        keys = [self.queue + ":unknown", "rq:queue::intermediate:first_seen:job",
+                self.queue + ":intermediate:first_seen:",
+                "rq:wip:default:intermediate:first_seen:job"]
+        for key in keys:
+            with self.subTest(key=key):
+                values = self.responses(queues=[key] if key.startswith("rq:queue:") else [],
+                                        wip=[key] if key.startswith("rq:wip:") else [])
+                values[("TYPE", key)] = "string"
+                with self.assertRaisesRegex(RuntimeError, "queue key type differs"):
+                    self.observe(values)
+
+    def test_first_seen_wrong_types_fail_closed_even_if_work_bearing(self):
+        for kind in ("list", "zset", "hash", "set", "stream"):
+            with self.subTest(kind=kind):
+                with self.assertRaisesRegex(RuntimeError, "metadata type differs"):
+                    self.observe(self.metadata(kind=kind))
+
+    def test_first_seen_timestamp_must_be_finite_positive_and_bounded(self):
+        for value in ("nan", "NaN", "inf", "-inf", "1e1000", "0", "-1", "invalid", "1" * 65):
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(RuntimeError, "intermediate metadata"):
+                    self.observe(self.metadata(value=value))
+
+    def test_first_seen_requires_a_positive_at_most_24_hour_expiry(self):
+        for ttl in ("-1", "0", "86400001", "invalid"):
+            with self.subTest(ttl=ttl):
+                with self.assertRaisesRegex(RuntimeError, "metadata expiry differs"):
+                    self.observe(self.metadata(ttl=ttl))
+        for ttl in ("1", "86400000"):
+            with self.subTest(valid_ttl=ttl):
+                observed, _ = self.observe(self.metadata(ttl=ttl))
+                self.assertTrue(observed["idle"])
+
+    def test_first_seen_expired_before_type_is_observed_as_absent(self):
+        observed, calls = self.observe(self.metadata(kind="none"))
+        self.assertTrue(observed["idle"])
+        self.assertEqual(observed["expired_metadata_keys"], [self.marker])
+        self.assertFalse(observed["intermediate_first_seen"])
+        self.assertNotIn(("GET", self.marker), calls)
+
+    def test_first_seen_expiry_between_get_and_ttl_needs_confirmed_absence(self):
+        for value, ttl in (("", "-2"), ("1796451412.125", "-2"), ("", "74098000")):
+            with self.subTest(value=value, ttl=ttl):
+                values = self.metadata(value=value, ttl=ttl, kind=["string", "none"])
+                observed, _ = self.observe(values)
+                self.assertTrue(observed["idle"])
+                self.assertEqual(observed["expired_metadata_keys"], [self.marker])
+
+    def test_missing_first_seen_value_or_ttl_is_rejected_if_key_still_exists(self):
+        for value, ttl in (("", "-2"), ("1796451412.125", "-2"), ("", "74098000")):
+            for second_type in ("string", "list", "hash"):
+                with self.subTest(value=value, ttl=ttl, second_type=second_type):
+                    values = self.metadata(value=value, ttl=ttl, kind=["string", second_type])
+                    with self.assertRaisesRegex(RuntimeError, "metadata changed during read"):
+                        self.observe(values)
+
+    def test_vanished_work_key_does_not_claim_idle_during_blmove_race(self):
+        keys = (self.queue, self.queue + ":intermediate",
+                "rq:wip:home-frappe-frappe-bench:default", "rq:started:default")
+        for key in keys:
+            with self.subTest(key=key):
+                values = self.responses(
+                    queues=[key] if key.startswith("rq:queue:") else [],
+                    wip=[key] if key.startswith("rq:wip:") else [],
+                    started=[key] if key.startswith("rq:started:") else [])
+                values[("TYPE", key)] = "none"
+                observed, _ = self.observe(values)
+                self.assertFalse(observed["idle"])
+                self.assertEqual(observed["unstable_keys"], [key])
+                self.assertEqual(observed["queued_jobs"], 0)
+
+    def test_work_key_disappearing_after_type_also_keeps_observation_non_idle(self):
+        for kind, count_command in (("list", "LLEN"), ("zset", "ZCARD")):
+            with self.subTest(kind=kind):
+                values = self.responses(queues=[self.queue])
+                values.update({("TYPE", self.queue): kind, (count_command, self.queue): "0"})
+                observed, _ = self.observe(values)
+                self.assertFalse(observed["idle"])
+                self.assertEqual(observed["unstable_keys"], [self.queue])
+
+    def test_missing_worker_or_active_job_cannot_be_idle(self):
+        for state, job in (("", ""), ("idle", "fixture-job"), ("busy", "")):
+            with self.subTest(state=state, job=job):
+                observed, _ = self.observe(self.responses(workers={self.worker: (state, job)}))
+                self.assertFalse(observed["idle"])
+        observed, _ = self.observe(self.responses(workers={}))
+        self.assertFalse(observed["idle"])
+        observed, _ = self.observe(self.responses(workers={}), require_workers=False)
+        self.assertTrue(observed["idle"])
+
+
 class MetadataPreservationTests(unittest.TestCase):
     def test_signed_metadata_scope_rejects_expanded_exports_or_bytecode_policy(self):
         with StageFixture() as f:

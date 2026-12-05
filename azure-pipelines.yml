@@ -320,7 +320,50 @@ jobs:
           npm run test:frontend -- --run 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend.log"
           node --test deployment/windows/aibit-relay/tests/*.test.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/relay.log"
           "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_release_controller.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/release-controller.log"
-        displayName: Verify frontend, Relay and fail-closed release controller
+          "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p 'test_erp_stage*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erp-stage.log"
+          "$ABIT_PYTHON" - <<'ERP_STAGE_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          log = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs' / 'erp-stage.log'
+          raw = log.read_bytes()
+          data = raw.decode()
+          counts = re.findall(r'^Ran (\d+) tests? in ', data, re.M)
+          assert len(counts) == 1 and int(counts[0]) >= 89, 'ERP stage suite missing tests'
+          assert re.search(r'^OK$', data, re.M), 'ERP stage suite did not pass completely'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', data, re.M)
+          paths = [
+              'deployment/abitdot-only-continuation-20261123/erp_stage_controller.py',
+              'deployment/abitdot-only-continuation-20261123/erp_stage_artifact_prepare.py',
+              'deployment/abitdot-only-continuation-20261123/v2_operator_transport.py',
+              'deployment/linux/abit-ai/erp_eight_service_operator.py',
+              'deployment/abitdot-only-continuation-20261123/test_erp_stage_controller.py',
+              'deployment/abitdot-only-continuation-20261123/test_erp_stage_guest.py',
+              'deployment/abitdot-only-continuation-20261123/test_erp_stage_prepare.py',
+          ]
+          modules = sorted(path.name for path in
+                           (root / 'deployment/abitdot-only-continuation-20261123').glob('test_erp_stage*.py'))
+          assert modules == ['test_erp_stage_controller.py', 'test_erp_stage_guest.py', 'test_erp_stage_prepare.py']
+          observed_modules = re.findall(r'^test_[A-Za-z0-9_]+ \((test_erp_stage_[A-Za-z0-9_]+)\.', data, re.M)
+          test_counts = {pathlib.Path(name).stem: observed_modules.count(pathlib.Path(name).stem)
+                         for name in modules}
+          assert all(count > 0 for count in test_counts.values()), test_counts
+          assert sum(test_counts.values()) == int(counts[0]), test_counts
+          summary = {
+              'schema': 'abit.orch21.erp-stage-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_build_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'modules': modules, 'test_counts_by_module': test_counts,
+              'tests': int(counts[0]), 'passed': True,
+              'failed': 0, 'skipped': 0, 'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
+                                for path in paths},
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21' / 'erp-stage-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          ERP_STAGE_SUMMARY
+        displayName: Verify frontend, Relay, release controller and signed ERP staging
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)
       # Detailed test output remains in Azure run logs. Publish only aggregate and identity data.

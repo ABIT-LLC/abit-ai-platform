@@ -56,7 +56,9 @@ OPERATOR_SIGNER_OWNER_UID = 0
 OPERATOR_SIGNER_PUBLIC_SHA256 = "9e624a8de177b899f5576df191b61a285bc046229b217d16309b5c9d8ef85b3e"
 GUEST_OPERATOR_PATH = "/root/erp_eight_service_operator.py"
 GUEST_OPERATOR_SCHEMA = "abit.orch21.erp-eight-service-operator.v1"
-GUEST_OPERATOR_MODES = frozenset(("preflight", "install", "readback", "rollback", "journal-read", "runtime-read"))
+GUEST_STAGE_MODES = frozenset(("stage-preflight", "stage", "stage-readback", "stage-reconcile",
+                               "stage-rollback", "stage-rollback-readback"))
+GUEST_OPERATOR_MODES = frozenset(("preflight", "install", "readback", "rollback", "journal-read", "runtime-read")) | GUEST_STAGE_MODES
 GUEST_JOURNAL_PATH = "/var/lib/abit-erp-agentic-channel-v2/post.sqlite"
 GUEST_JOURNAL_SCHEMA_SHA256 = "4aa320ef038837fe8c60fe1172d6a6a3fef845f9cbcf5209b0781cde4e569411"
 CORE_V2_SERVICES = ("abit-ai-owner-route-v2.service", "abit-ai-owner-worker-v2.service")
@@ -344,7 +346,9 @@ class FixedV2OperatorCommandRoute:
         return result
 
     def guest_operator(self, mode: str, *, release_id: str,
-                       manifest_sha256: str, operator_sha256: str) -> dict:
+                       manifest_sha256: str, operator_sha256: str,
+                       rollback_command_id: str | None = None,
+                       stage_intent_sha256: str | None = None) -> dict:
         """One fixed Laldin operator call; timeout or malformed receipt is unknown.
 
         The guest source performs its own O_EXCL intent fencing for install and
@@ -355,6 +359,14 @@ class FixedV2OperatorCommandRoute:
                 or type(manifest_sha256) is not str or _SHA256.fullmatch(manifest_sha256) is None
                 or type(operator_sha256) is not str or _SHA256.fullmatch(operator_sha256) is None):
             raise OperatorRouteDenied("unreviewed guest operator command identity")
+        if mode == "stage-rollback":
+            if (type(rollback_command_id) is not str
+                    or re.fullmatch(r"[A-Za-z0-9_.-]{8,80}", rollback_command_id) is None
+                    or type(stage_intent_sha256) is not str
+                    or _SHA256.fullmatch(stage_intent_sha256) is None):
+                raise OperatorRouteDenied("ERP stage rollback command binding is incomplete")
+        elif rollback_command_id is not None or stage_intent_sha256 is not None:
+            raise OperatorRouteDenied("rollback arguments cannot change another guest operation")
         if (_sha(SSH_CONFIG) != self.ssh_config_sha256
                 or _sha(SSH_KNOWN_HOSTS) != APPROVED_SSH_KNOWN_HOSTS_SHA256):
             raise OperatorRouteDenied("guest SSH route changed")
@@ -365,9 +377,13 @@ class FixedV2OperatorCommandRoute:
             + " --manifest " + guest_manifest
             + " --manifest-sha256 " + manifest_sha256
         )
+        if mode == "stage-rollback":
+            remote += (" --rollback-command-id " + rollback_command_id
+                       + " --stage-intent-sha256 " + stage_intent_sha256)
         argv = self._ssh_argv(remote)
         result = subprocess.run(argv, input=b"", capture_output=True,
-                                timeout=900 if mode in ("install", "rollback") else 90,
+                                timeout=2700 if mode == "stage" else
+                                    900 if mode in ("install", "rollback", "stage-rollback") else 90,
                                 check=False)
         if result.returncode != 0 or result.stderr or len(result.stdout) > 262144:
             raise OperatorRouteDenied("guest operator outcome is unknown")
@@ -400,7 +416,42 @@ class FixedV2OperatorCommandRoute:
             raise OperatorRouteDenied("guest operator result digest is invalid") from error
         if receipt["result_sha256"] != actual_result_sha256:
             raise OperatorRouteDenied("guest operator result digest differs")
-        if mode == "journal-read":
+        if mode in GUEST_STAGE_MODES:
+            detail = receipt["journal"]
+            stage = detail.get("erp_stage") if type(detail) is dict else None
+            if (type(detail) is not dict or set(detail) != {"erp_stage"}
+                    or type(stage) is not dict
+                    or type(stage.get("command_id")) is not str
+                    or re.fullmatch(r"[A-Za-z0-9_.-]{8,80}", stage["command_id"]) is None
+                    or stage.get("site_id") != "erp.abit.ai"
+                    or type(stage.get("source_commit")) is not str
+                    or re.fullmatch(r"[0-9a-f]{40}", stage["source_commit"]) is None
+                    or type(stage.get("plan_sha256")) is not str
+                    or _SHA256.fullmatch(stage["plan_sha256"]) is None
+                    or stage.get("v2_activation_performed") is not False
+                    or not set(receipt["image_roles"]) <= GUEST_IMAGE_ROLES
+                    or not set(receipt["container_roles"]) <= GUEST_CONTAINER_ROLES):
+                raise OperatorRouteDenied("guest ERP stage receipt identity differs")
+            if mode != "stage-reconcile" and (
+                    set(receipt["image_roles"]) != GUEST_IMAGE_ROLES
+                    or set(receipt["container_roles"]) != GUEST_CONTAINER_ROLES):
+                raise OperatorRouteDenied("guest ERP stage inventory is incomplete")
+            if mode in ("stage-preflight", "stage-readback", "stage-reconcile", "stage-rollback-readback") and (
+                    stage.get("mutation_performed") is not False):
+                raise OperatorRouteDenied("guest ERP stage observation is not read-only")
+            if mode in ("stage-rollback", "stage-rollback-readback"):
+                if (type(stage.get("rollback_command_id")) is not str
+                        or re.fullmatch(r"[A-Za-z0-9_.-]{8,80}", stage["rollback_command_id"]) is None
+                        or any(type(stage.get(key)) is not str
+                               or _SHA256.fullmatch(stage[key]) is None
+                               for key in ("original_stage_intent_sha256", "rollback_intent_sha256"))
+                        or stage.get("database_rollback_performed") is not False):
+                    raise OperatorRouteDenied("guest ERP stage rollback result is unbound")
+                if mode == "stage-rollback" and (
+                        stage["rollback_command_id"] != rollback_command_id
+                        or stage["original_stage_intent_sha256"] != stage_intent_sha256):
+                    raise OperatorRouteDenied("guest ERP stage rollback command differs")
+        elif mode == "journal-read":
             detail = receipt["journal"]
             counts = detail.get("row_counts") if type(detail) is dict else None
             if (receipt["image_roles"] != {} or receipt["container_roles"] != {}

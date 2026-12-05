@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import argparse
 import copy
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import json
 import os
@@ -358,6 +360,8 @@ def verify_replacements(api, originals, images, result, mtls, release_id):
 
 
 def install(api, manifest, manifest_sha, command_sha):
+    require("erp_stage" not in manifest,
+            "ERP stage manifests require the purpose-signed stage operation")
     before = inventory(api)
     before_sha = check_preimage(manifest, before)
     images = check_images(api, manifest)
@@ -436,6 +440,10 @@ def readback(api, manifest, manifest_sha, command_sha):
                     for role in set(NAMES) - set(APP_ROLES))
             and intent.get("result_sha256") == digest(current),
             "Installed eight-container result differs")
+    # The shared verifier checks all eight roles. Preserve the exact infrastructure
+    # entries already compared with the manifest instead of omitting their IDs.
+    originals.update({role: api.inspect_container(original[role]["id"])
+                      for role in set(NAMES) - set(APP_ROLES)})
     images = check_images(api, manifest)
     mtls = check_mtls_files(manifest)
     verify_replacements(api, originals, images, current, mtls, release_id)
@@ -474,10 +482,15 @@ def load_install_intent(path):
     return json.loads(path.read_text()), file_sha(path)
 
 
-def rollback(api, manifest, manifest_sha, command_sha):
+def rollback(api, manifest, manifest_sha, command_sha, *, _stage_context=None,
+             _stage_before_frontend=None):
     release_id = manifest["release_id"]
     install_path = Path("/root/orch21-erp-" + release_id + "-install.intent.json")
     installed, install_sha = load_install_intent(install_path)
+    require(not installed.get("stage_command_id") or _stage_context is _STAGE_ROLLBACK_CONTEXT,
+            "ERP staged install requires separately authorized stage-aware rollback")
+    require(_stage_before_frontend is None or _stage_context is _STAGE_ROLLBACK_CONTEXT,
+            "Only stage-aware rollback may defer original frontend ingress")
     require(installed.get("manifest_sha256") == manifest_sha and
             installed.get("command_sha256") == command_sha,
             "Install intent binding changed")
@@ -541,7 +554,11 @@ def rollback(api, manifest, manifest_sha, command_sha):
         if old["Name"].lstrip("/") != NAMES[role]:
             action(api, intent_path, intent, "restore-name:" + role,
                    lambda i=old_id, r=role: api.rename(i, NAMES[r]))
-    for role in START_ROLES:
+    start_roles = (("backend", "scheduler", "agentic_governance_worker", "frontend")
+                   if _stage_before_frontend is not None else START_ROLES)
+    for role in start_roles:
+        if role == "frontend" and _stage_before_frontend is not None:
+            action(api, intent_path, intent, "prepare-original-ingress", _stage_before_frontend)
         old_id = installed["old_ids"][role]
         if not api.inspect_container(old_id)["State"]["Running"]:
             action(api, intent_path, intent, "start-old:" + role,
@@ -744,12 +761,1570 @@ def runtime_read(manifest, manifest_sha, command_sha):
                    journal={"runtime_files": observed})
 
 
+
+# The ERP stage is a different, purpose-signed operation from final owner-route
+# activation. Only the host controller verifies that signature; this fixed guest
+# operation verifies every private manifest input again before its first effect.
+STAGE_SCHEMA = "abit.orch21.erp-stage-plan.v1"
+STAGE_SITE = "erp.abit.ai"
+STAGE_SHARED_SITES = ("erp.abit.ai", "megabuild.abit.ai")
+STAGE_SITES = Path("/var/lib/docker/volumes/erpnext-abit_sites/_data")
+STAGE_RUNTIME = STAGE_SITES / (
+    "erp.abit.ai/private/agentic-governance/channel-runtime/"
+    "pm-pickup-1417dc43-20261117-v1")
+STAGE_UNIT_DIR = Path("/etc/systemd/system")
+STAGE_CHANNEL = "abit-erp-agentic-channel.service"
+STAGE_RQ_UNITS = (
+    "erp-abit-queue-default.service", "erp-abit-queue-short-long.service",
+    "erp-abit-queue-webhook-a.service", "erp-abit-queue-webhook-b.service",
+)
+STAGE_UNITS = (STAGE_CHANNEL,) + STAGE_RQ_UNITS
+STAGE_TARGETS = {
+    "client": STAGE_RUNTIME / "erp_channel_client.py",
+    "launcher": STAGE_RUNTIME / "run_client.py",
+    "native_guard": STAGE_RUNTIME / "native_guard.py",
+    "runtime_manifest": STAGE_RUNTIME / "runtime-file-manifest.json",
+    "host_guard": Path("/usr/local/libexec/abit-erp-agentic-channel/orch21_v1_candidate_guard.py"),
+    "site_config": STAGE_SITES / STAGE_SITE / "site_config.json",
+}
+STAGE_NATIVE_FILES = frozenset(("agentic_control.py", "agentic_assignment_trigger.py", "hooks.py"))
+STAGE_MODES = frozenset(("stage-preflight", "stage", "stage-readback", "stage-reconcile",
+                         "stage-rollback", "stage-rollback-readback"))
+_STAGE_ROLLBACK_CONTEXT = object()
+STAGE_MAX_AGE = 86400
+STAGE_MAX_OUTPUT = 262144
+STAGE_SHA = re.compile(r"[0-9a-f]{64}\Z")
+
+
+def _stage_hash(value):
+    return type(value) is str and STAGE_SHA.fullmatch(value) is not None
+
+
+def _stage_exact(value, keys):
+    return type(value) is dict and set(value) == set(keys)
+
+
+def validate_erp_stage_plan(manifest):
+    """Pure validation shared by the signed host controller and fixed guest."""
+    plan = manifest.get("erp_stage") if type(manifest) is dict else None
+    require(_stage_exact(plan, (
+        "schema", "command_id", "site_id", "shared_sites", "source_ci_sha256",
+        "backup", "rollback", "native_source_sha256", "site_config_preimages",
+        "legacy_channel",
+    )), "ERP stage plan shape differs")
+    release_id = manifest.get("release_id")
+    require(type(release_id) is str and ID.fullmatch(release_id)
+            and plan["schema"] == STAGE_SCHEMA
+            and type(plan["command_id"]) is str and ID.fullmatch(plan["command_id"])
+            and plan["site_id"] == STAGE_SITE
+            and plan["shared_sites"] == list(STAGE_SHARED_SITES)
+            and _stage_hash(plan["source_ci_sha256"]),
+            "ERP stage scope or command identity differs")
+    backup = plan["backup"]
+    require(_stage_exact(backup, (
+        "guest_path", "sha256", "created_at_unix", "max_age_seconds",
+        "restore_probe_sha256", "offguest_copy_sha256",
+    )) and type(backup["guest_path"]) is str
+            and re.fullmatch(r"/root/orch21-site-cold-snapshot-[0-9]{8}\.tar\.zst",
+                             backup["guest_path"]) is not None
+            and all(_stage_hash(backup[key]) for key in (
+                "sha256", "restore_probe_sha256", "offguest_copy_sha256"))
+            and type(backup["created_at_unix"]) is int and backup["created_at_unix"] > 0
+            and type(backup["max_age_seconds"]) is int
+            and 0 < backup["max_age_seconds"] <= STAGE_MAX_AGE,
+            "ERP stage current backup binding differs")
+    rollback = plan["rollback"]
+    require(_stage_exact(rollback, (
+        "policy", "compatibility_evidence_sha256", "compatible_sites",
+    )) and rollback["policy"] == "schema_compatible_images_only"
+            and _stage_hash(rollback["compatibility_evidence_sha256"])
+            and rollback["compatible_sites"] == list(STAGE_SHARED_SITES),
+            "ERP stage schema-compatible rollback must cover both shared sites")
+    for key, expected in (("native_source_sha256", STAGE_NATIVE_FILES),
+                          ("site_config_preimages", STAGE_SHARED_SITES)):
+        require(_stage_exact(plan[key], expected)
+                and all(_stage_hash(value) for value in plan[key].values()),
+                "ERP stage source/config preimage inventory differs")
+    channel = plan["legacy_channel"]
+    require(_stage_exact(channel, (
+        "service", "unit_preimages", "files",
+        "rollback_archive_path", "rollback_archive_sha256",
+    )) and channel["service"] == STAGE_CHANNEL
+            and _stage_exact(channel["unit_preimages"], STAGE_UNITS)
+            and all(_stage_hash(value) for value in channel["unit_preimages"].values())
+            and _stage_exact(channel["files"], STAGE_TARGETS)
+            and channel["rollback_archive_path"] ==
+                "/root/orch21-erp-stage-" + release_id + "-legacy-rollback.tar"
+            and _stage_hash(channel["rollback_archive_sha256"]),
+            "ERP stage legacy channel or worker-unit inventory differs")
+    for role, target in STAGE_TARGETS.items():
+        item = channel["files"][role]
+        require(_stage_exact(item, (
+            "source_path", "target_path", "preimage_sha256", "candidate_sha256",
+        )) and item["source_path"] ==
+                    "/root/orch21-erp-stage-" + release_id + "-" + role + ".candidate"
+                and item["target_path"] == str(target)
+                and _stage_hash(item["candidate_sha256"])
+                and (_stage_hash(item["preimage_sha256"])
+                     or role == "host_guard" and item["preimage_sha256"] is None),
+                "ERP stage fixed file binding differs: " + role)
+    require(channel["files"]["site_config"]["preimage_sha256"] ==
+            plan["site_config_preimages"][STAGE_SITE],
+            "ERP stage site-config preimages disagree")
+    return plan
+
+
+def _stage_regular(path, *, uid=None, modes=None, limit=2 * 1024 * 1024):
+    """Read one exact non-linked file without following mutable path aliases."""
+    path = Path(path)
+    require(path.is_absolute() and path.resolve(strict=True) == path,
+            "ERP stage artifact path is not canonical")
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            and 0 < info.st_size <= limit
+            and (uid is None or info.st_uid == uid)
+            and (modes is None or stat.S_IMODE(info.st_mode) in modes),
+            "ERP stage file custody differs")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        before = os.fstat(fd)
+        raw = b""
+        while len(raw) <= limit:
+            block = os.read(fd, min(65536, limit + 1 - len(raw)))
+            if not block:
+                break
+            raw += block
+        after = os.fstat(fd)
+        require(len(raw) == info.st_size
+                and all(getattr(before, field) == getattr(after, field)
+                        == getattr(info, field)
+                        for field in ("st_dev", "st_ino", "st_size", "st_mtime_ns")),
+                "ERP stage file changed during read")
+        return raw, info
+    finally:
+        os.close(fd)
+
+
+def _stage_private_sha(path):
+    """Large backup hash with custody and before/after identity checks."""
+    path = Path(path)
+    require(path.parent == Path("/root") and path.resolve(strict=True) == path,
+            "ERP stage private artifact path changed")
+    info = path.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0
+            and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1
+            and info.st_size > 0, "ERP stage private artifact custody changed")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        before = os.fstat(fd)
+        result = hashlib.sha256()
+        while True:
+            data = os.read(fd, 1024 * 1024)
+            if not data:
+                break
+            result.update(data)
+        after = os.fstat(fd)
+        require(all(getattr(info, key) == getattr(before, key) == getattr(after, key)
+                    for key in ("st_dev", "st_ino", "st_size", "st_mtime_ns")),
+                "ERP stage private artifact changed during read")
+        return result.hexdigest()
+    finally:
+        os.close(fd)
+
+
+def _stage_run(argv, *, timeout=60, check=True):
+    """Run a fixed argv with bounded output; timeout leaves remote effects unknown."""
+    import selectors
+    import time
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    selector = selectors.DefaultSelector()
+    output = {"stdout": bytearray(), "stderr": bytearray()}
+    deadline = time.monotonic() + timeout
+    try:
+        for label, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
+            os.set_blocking(pipe.fileno(), False)
+            selector.register(pipe, selectors.EVENT_READ, label)
+        while selector.get_map():
+            remaining = deadline - time.monotonic()
+            require(remaining > 0, "ERP stage command outcome is unknown: timeout")
+            for key, _ in selector.select(min(remaining, 1)):
+                block = os.read(key.fileobj.fileno(), 65536)
+                if not block:
+                    selector.unregister(key.fileobj)
+                    continue
+                output[key.data].extend(block)
+                require(sum(len(value) for value in output.values()) <= STAGE_MAX_OUTPUT,
+                        "ERP stage command outcome is unknown: output limit")
+        code = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+        require(not check or code == 0, "ERP stage command outcome is unknown")
+        return {"returncode": code, "stdout": bytes(output["stdout"]),
+                "stderr": bytes(output["stderr"])}
+    finally:
+        selector.close()
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+        for pipe in (process.stdout, process.stderr):
+            pipe.close()
+
+
+def _stage_unit_state(unit):
+    require(unit in STAGE_UNITS + ("abit-erp-agentic-channel-v2.service",),
+            "ERP stage unit is outside the fixed scope")
+    result = _stage_run(["/usr/bin/systemctl", "is-active", unit], check=False)
+    value = result["stdout"].decode("utf-8").strip()
+    require(not result["stderr"] and value in ("active", "inactive")
+            and result["returncode"] == (0 if value == "active" else 3),
+            "ERP stage unit state is unavailable")
+    return value
+
+
+def _stage_unit_files(plan):
+    result = {}
+    for unit in STAGE_UNITS:
+        path = STAGE_UNIT_DIR / unit
+        raw, info = _stage_regular(path, uid=0, modes={0o600, 0o644}, limit=32768)
+        require(hashlib.sha256(raw).hexdigest() ==
+                plan["legacy_channel"]["unit_preimages"][unit],
+                "ERP stage original worker/channel unit changed")
+        live = _stage_run([
+            "/usr/bin/systemctl", "show", "-p", "FragmentPath", "-p", "DropInPaths",
+            "--no-pager", unit,
+        ])
+        fields = dict(line.split("=", 1) for line in
+                      live["stdout"].decode().splitlines() if "=" in line)
+        require(not live["stderr"] and fields ==
+                {"FragmentPath": str(path), "DropInPaths": ""},
+                "ERP stage effective unit has an unreviewed drop-in")
+        result[unit] = (raw, info)
+    return result
+
+
+def _stage_redis(api, argv):
+    identity = api.inspect_container(NAMES["redis_queue"])["Id"]
+    result = _stage_run(["/usr/bin/docker", "exec", identity, "redis-cli", "--raw", *argv])
+    require(not result["stderr"], "ERP stage queue readback failed")
+    return result["stdout"].decode("utf-8").strip()
+
+
+def _stage_queues(api, *, require_workers=True):
+    """Observe queues, worker state/current jobs and started-job registries."""
+    lengths, states, active = {}, {}, {}
+    for pattern in ("rq:queue:*", "rq:wip:*", "rq:started:*", "rq:worker:*"):
+        keys = _stage_redis(api, ["--scan", "--pattern", pattern]).splitlines()
+        require(len(keys) <= 4096 and len(set(keys)) == len(keys),
+                "ERP stage queue inventory is unbounded")
+        for key in keys:
+            require(key.startswith(pattern[:-1]) and 0 < len(key) <= 512,
+                    "ERP stage queue key differs")
+            if pattern == "rq:worker:*":
+                state = _stage_redis(api, ["HGET", key, "state"])
+                job = _stage_redis(api, ["HGET", key, "current_job"])
+                states[key] = state
+                if job:
+                    active[key] = 1
+            else:
+                kind = _stage_redis(api, ["TYPE", key])
+                require(kind in ("list", "zset"), "ERP stage queue key type differs")
+                size = _stage_redis(api, ["LLEN" if kind == "list" else "ZCARD", key])
+                require(size.isdigit(), "ERP stage queue length differs")
+                lengths[key] = int(size)
+    idle = (all(value == 0 for value in lengths.values())
+            and all(value == "idle" for value in states.values()) and not active
+            and (bool(states) or not require_workers))
+    return {"idle": idle, "queue_lengths": lengths, "worker_states": states,
+            "inflight_count": sum(active.values()),
+            "queued_jobs": sum(lengths.values())}
+
+
+def _stage_file_inputs(plan):
+    result = {}
+    for role, item in plan["legacy_channel"]["files"].items():
+        candidate, _ = _stage_regular(item["source_path"], uid=0, modes={0o600})
+        require(hashlib.sha256(candidate).hexdigest() == item["candidate_sha256"],
+                "ERP stage candidate file changed: " + role)
+        target = Path(item["target_path"])
+        if item["preimage_sha256"] is None:
+            require(role == "host_guard" and not target.exists() and not target.is_symlink(),
+                    "ERP stage new guard target already exists")
+            old, info = None, None
+        else:
+            old, info = _stage_regular(target, uid=1000 if role != "host_guard" else 0,
+                                       modes={0o600, 0o644})
+            require(hashlib.sha256(old).hexdigest() == item["preimage_sha256"],
+                    "ERP stage runtime preimage changed: " + role)
+        result[role] = (candidate, old, info)
+
+    # Only the reviewed governance queue registration may change site settings.
+    # Database credentials, connection details and unrelated queues are retained.
+    old_config = json.loads(result["site_config"][1], object_pairs_hook=_stage_unique)
+    new_config = json.loads(result["site_config"][0], object_pairs_hook=_stage_unique)
+    require(type(old_config) is dict and type(new_config) is dict
+            and {k: v for k, v in old_config.items() if k != "workers"} ==
+                {k: v for k, v in new_config.items() if k != "workers"},
+            "ERP stage site-config candidate changes unrelated settings")
+    old_workers = old_config.get("workers", {})
+    new_workers = new_config.get("workers")
+    require(type(old_workers) is dict and type(new_workers) is dict
+            and {k: v for k, v in old_workers.items() if k != "agentic-governance"} ==
+                {k: v for k, v in new_workers.items() if k != "agentic-governance"}
+            and type(new_workers.get("agentic-governance")) is dict
+            and set(new_workers["agentic-governance"]) == {"timeout"}
+            and type(new_workers["agentic-governance"]["timeout"]) is int
+            and new_workers["agentic-governance"]["timeout"] >= 600,
+            "ERP stage queue config changes unrelated workers or lacks a valid timeout")
+    return result
+
+
+def _stage_config_inputs(plan):
+    result = {}
+    for site in STAGE_SHARED_SITES:
+        path = STAGE_SITES / site / "site_config.json"
+        raw, info = _stage_regular(path, uid=1000, modes={0o600, 0o644})
+        require(hashlib.sha256(raw).hexdigest() == plan["site_config_preimages"][site],
+                "ERP stage shared site configuration changed")
+        config = json.loads(raw, object_pairs_hook=_stage_unique)
+        require(type(config) is dict and config.get("maintenance_mode", 0) in (0, False)
+                and type(config.get("pause_scheduler", 0)) in (int, bool)
+                and config.get("pause_scheduler", 0) in (0, 1),
+                "ERP stage site is already owned by another maintenance operation")
+        result[site] = (raw, info)
+    return result
+
+
+def _stage_unique(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "Duplicate key in ERP stage evidence")
+        result[key] = value
+    return result
+
+
+def _stage_fenced_config(raw):
+    value = json.loads(raw, object_pairs_hook=_stage_unique)
+    require(type(value) is dict, "ERP stage site configuration differs")
+    return canonical({**value, "maintenance_mode": 1, "pause_scheduler": 1}) + b"\n"
+
+
+def _stage_open_parent(path):
+    """Anchor every path component with openat/O_NOFOLLOW, including writable site dirs."""
+    path = Path(path)
+    require(path.is_absolute() and ".." not in path.parts,
+            "ERP stage target path is not absolute")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in path.parent.parts[1:]:
+            following = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                dir_fd=fd)
+            os.close(fd)
+            fd = following
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _stage_target_write(path, raw, *, uid, gid, mode, expected_sha=None, absent=False):
+    path = Path(path)
+    directory = _stage_open_parent(path)
+    temp = path.name + ".orch21-stage-" + str(os.getpid())
+    temp_created = False
+
+    def read_current():
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and info.st_uid == uid and 0 < info.st_size <= 2 * 1024 * 1024,
+                    "ERP stage target custody changed")
+            value = b""
+            while len(value) <= 2 * 1024 * 1024:
+                block = os.read(fd, 65536)
+                if not block:
+                    break
+                value += block
+            after = os.fstat(fd)
+            require(len(value) == info.st_size
+                    and all(getattr(info, key) == getattr(after, key)
+                            for key in ("st_dev", "st_ino", "st_size", "st_mtime_ns")),
+                    "ERP stage target changed during read")
+            return hashlib.sha256(value).hexdigest(), info
+        finally:
+            os.close(fd)
+
+    try:
+        original = None
+        if absent:
+            try:
+                os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise RuntimeError("ERP stage target already exists")
+        else:
+            current_sha, original = read_current()
+            require(expected_sha is not None and current_sha == expected_sha,
+                    "ERP stage file changed before atomic replacement")
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory)
+        temp_created = True
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(raw)
+            stream.flush()
+            os.fchown(stream.fileno(), uid, gid)
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        if absent:
+            # linkat is exclusive for a new target; a raced-in path is never
+            # overwritten. Both names are within the already anchored directory.
+            os.link(temp, path.name, src_dir_fd=directory, dst_dir_fd=directory,
+                    follow_symlinks=False)
+            os.unlink(temp, dir_fd=directory)
+            temp_created = False
+        else:
+            current_sha, observed = read_current()
+            require(current_sha == expected_sha
+                    and (observed.st_dev, observed.st_ino) ==
+                        (original.st_dev, original.st_ino),
+                    "ERP stage file drifted before rename")
+            os.replace(temp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            temp_created = False
+        os.fsync(directory)
+    finally:
+        if temp_created:
+            os.unlink(temp, dir_fd=directory)
+        os.close(directory)
+
+
+def _stage_private_write(path, raw):
+    require(Path(path).parent == Path("/root"), "ERP stage evidence path differs")
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    dfd = os.open("/root", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _stage_paths(manifest):
+    prefix = "/root/orch21-erp-" + manifest["release_id"]
+    return Path(prefix + "-stage.intent.json"), Path(prefix + "-install.intent.json")
+
+
+def _stage_base_detail(manifest, plan):
+    return {"command_id": plan["command_id"], "site_id": STAGE_SITE,
+            "source_commit": manifest["source_commit"], "plan_sha256": digest(plan),
+            "v2_activation_performed": False, "database_rollback_performed": False}
+
+
+def stage_preflight(api, manifest, manifest_sha, command_sha):
+    import time
+    plan = validate_erp_stage_plan(manifest)
+    now = int(time.time())
+    backup = plan["backup"]
+    require(backup["created_at_unix"] <= now + 30
+            and backup["created_at_unix"] >= now - backup["max_age_seconds"],
+            "ERP stage stopped-writer backup is stale or future-dated")
+    require(_stage_private_sha(backup["guest_path"]) == backup["sha256"]
+            and _stage_private_sha(plan["legacy_channel"]["rollback_archive_path"])
+                == plan["legacy_channel"]["rollback_archive_sha256"],
+            "ERP stage backup or legacy rollback bytes changed")
+    require(all(not path.exists() and not path.is_symlink()
+                for path in _stage_paths(manifest)),
+            "ERP stage original intent already exists; read-only reconciliation required")
+    before = inventory(api)
+    before_sha = check_preimage(manifest, before)
+    images = check_images(api, manifest)
+    check_mtls_files(manifest)
+    for role in APP_ROLES:
+        validate_original_mount_sources(api.inspect_container(NAMES[role]))
+    _stage_unit_files(plan)
+    _stage_file_inputs(plan)
+    _stage_config_inputs(plan)
+    require(all(_stage_unit_state(unit) == "active" for unit in STAGE_UNITS)
+            and _stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
+            "ERP stage original workers or v2 hold state differs")
+    queues = _stage_queues(api)
+    detail = {**_stage_base_detail(manifest, plan), "status": "ready", "ready": True,
+              "mutation_performed": False, "intent_phase": "absent",
+              "intent_sha256": None, "queues": queues, "drain_required": not queues["idle"]}
+    return receipt("stage-preflight", manifest, manifest_sha, command_sha,
+                   before_sha, before, images, journal={"erp_stage": detail})
+
+
+def _stage_render_unit(unit, original, old_id, new_id):
+    text = original.decode("utf-8")
+    require(text.count("[Service]") == 1 and "ExecStart=" in text,
+            "ERP stage worker unit shape differs")
+    for line in text.splitlines():
+        if old_id in line:
+            require(line.startswith(("ExecStart=", "ExecStop=", "ExecStartPre=")),
+                    "ERP stage old backend occurs outside fixed command fields")
+    if unit == STAGE_CHANNEL:
+        old_pre = ("ExecStartPre=/usr/bin/python3 "
+                   "/usr/local/libexec/abit-erp-agentic-channel/host_guard.py")
+        new_pre = ("ExecStartPre=/usr/bin/python3 -B "
+                   + str(STAGE_TARGETS["host_guard"]))
+        require(text.count(old_pre) == 1 and text.count(old_id) == 2,
+                "ERP stage original v1 channel command differs")
+        text = text.replace(old_pre, new_pre)
+    elif old_id not in text:
+        # An existing fixed backend name may be retained; never accept an
+        # unrelated container or shell-chosen runtime as a worker substitute.
+        require("erpnext-abit-backend-1" in text
+                and "/usr/bin/docker exec " in text,
+                "ERP stage worker is not bound to the approved backend")
+    changed = text.replace(old_id, new_id)
+    require(old_id not in changed and
+            ("erpnext-abit-backend-1" in changed or new_id in changed),
+            "ERP stage rendered worker backend differs")
+    return changed.encode()
+
+
+_STAGE_NATIVE_PROBE = r'''
+import hashlib,json,time
+from pathlib import Path
+import frappe,abit_ai_assistant
+from frappe.utils.background_jobs import get_queue,get_queues_timeout,generate_qname
+from rq.utils import utcparse
+site="erp.abit.ai"
+frappe.init(site=site,sites_path="/home/frappe/frappe-bench/sites")
+frappe.connect()
+try:
+    root=Path(abit_ai_assistant.__file__).resolve().parent
+    files={name:hashlib.sha256((root/name).read_bytes()).hexdigest()
+           for name in ("agentic_control.py","agentic_assignment_trigger.py","hooks.py")}
+    workers=frappe.conf.get("workers") or {}
+    configured=(workers.get("agentic-governance") or {}).get("timeout")
+    effective=get_queues_timeout().get("agentic-governance")
+    q=get_queue("agentic-governance")
+    now=int(time.time()); serving=[]
+    keys=q.connection.smembers("rq:workers")
+    if len(keys)>1024:raise ValueError("WORKER_REGISTRY_LIMIT")
+    for key in sorted(keys):
+        if not isinstance(key,bytes) or not key.startswith(b"rq:worker:") or len(key)>512:
+            raise ValueError("WORKER_REGISTRY_IDENTITY")
+        # RQ Worker.all() removes stale registrations. These direct Redis reads
+        # deliberately preserve every missing/stale registry entry.
+        raw=q.connection.hgetall(key)
+        if not raw:continue
+        if len(raw)>64 or sum(len(k)+len(v) for k,v in raw.items())>32768:
+            raise ValueError("WORKER_READBACK_LIMIT")
+        names=raw.get(b"queues",b"").decode().split(",")
+        heartbeat=raw.get(b"last_heartbeat",b"").decode()
+        stamp=int(utcparse(heartbeat).timestamp()) if heartbeat else 0
+        if generate_qname("agentic-governance") in names and now-120<=stamp<=now+30:
+            serving.append({"name":key.decode(),"queues":names,"heartbeat":stamp})
+    metadata=all(frappe.db.exists("DocType",name) for name in
+                 ("AI Governance Record","AI Project Agent Binding","AI Project SRS Revision"))
+    print(json.dumps({"site_id":str(frappe.local.site),"source_sha256":files,
+        "app_installed":"abit_ai_assistant" in frappe.get_installed_apps(),
+        "metadata_ready":metadata,"queue_name":str(q.name),
+        "expected_queue_name":generate_qname("agentic-governance"),
+        "queue_timeout_seconds":configured,"effective_timeout_seconds":effective,
+        "worker_count":len(serving),"workers":serving,"observed_at_unix":now},
+        sort_keys=True))
+finally:
+    frappe.db.rollback()
+    frappe.destroy()
+'''
+
+
+class _StageWorkerPending(RuntimeError):
+    pass
+
+
+def _stage_native_readback(backend_id, manifest, *, require_worker):
+    plan = validate_erp_stage_plan(manifest)
+    result = _stage_run([
+        "/usr/bin/docker", "exec", "--user", "frappe", "--workdir",
+        "/home/frappe/frappe-bench", backend_id,
+        "/home/frappe/frappe-bench/env/bin/python", "-B", "-c", _STAGE_NATIVE_PROBE,
+    ], timeout=90)
+    require(not result["stderr"], "ERP stage native readback emitted diagnostics")
+    value = json.loads(result["stdout"], object_pairs_hook=_stage_unique)
+    require(type(value) is dict and value.get("site_id") == STAGE_SITE
+            and value.get("source_sha256") == plan["native_source_sha256"]
+            and value.get("app_installed") is True and value.get("metadata_ready") is True
+            and type(value.get("queue_timeout_seconds")) is int
+            and value["queue_timeout_seconds"] >= 600
+            and value.get("effective_timeout_seconds") == value["queue_timeout_seconds"]
+            and value.get("queue_name") == value.get("expected_queue_name")
+            and type(value.get("worker_count")) is int
+            and value["worker_count"] >= 0,
+            "ERP stage native dependency, source or worker readback differs")
+    if require_worker and value["worker_count"] == 0:
+        raise _StageWorkerPending("ERP governance worker heartbeat is not ready")
+    require(require_worker or value["worker_count"] == 0,
+            "ERP governance worker escaped the migration fence")
+    return value
+
+
+
+def _stage_wait_worker(backend_id, manifest):
+    """Bounded read-only heartbeat warmup; the start command is never repeated."""
+    import time
+    deadline = time.monotonic() + 45
+    while True:
+        try:
+            return _stage_native_readback(backend_id, manifest, require_worker=True)
+        except _StageWorkerPending:
+            require(time.monotonic() < deadline,
+                    "ERP governance worker heartbeat unavailable after original start")
+            time.sleep(1)
+
+
+
+_STAGE_HTTP_QUEUE_PROBE = r'''
+import hashlib,json,os,re,stat,sys
+from pathlib import Path
+import urllib.request,urllib.error
+BASE=Path("/home/frappe/frappe-bench/sites/erp.abit.ai/private/agentic-governance")
+def private(name):
+    path=BASE/name
+    if path.resolve()!=path:raise ValueError("PRIVATE_PROFILE_PATH")
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW)
+    try:
+        info=os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_uid!=os.geteuid() or stat.S_IMODE(info.st_mode)!=0o600 or info.st_nlink!=1 or not 0<info.st_size<=16384:
+            raise ValueError("PRIVATE_PROFILE_CUSTODY")
+        raw=os.read(fd,16385)
+        after=os.fstat(fd)
+        if len(raw)!=info.st_size or any(getattr(info,k)!=getattr(after,k) for k in ("st_dev","st_ino","st_size","st_mtime_ns")):
+            raise ValueError("PRIVATE_PROFILE_CHANGED")
+        return json.loads(raw)
+    finally:os.close(fd)
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self,req,fp,code,msg,headers,newurl):return None
+try:
+    if os.geteuid()!=1000:raise ValueError("NATIVE_USER")
+    expected={"bridge_id":"erp-abit-ai-agentic-v1-20261114","local_base":"http://127.0.0.1:8000",
+        "native_token_file":str(BASE/"api-credentials.json"),"control_token_file":str(BASE/"control-token"),
+        "site":"erp.abit.ai","service_user":"ai-developer@abitcons.com"}
+    if private("channel-client-config.json")!=expected:raise ValueError("FIXED_PROFILE")
+    value=private("api-credentials.json")
+    if not isinstance(value,dict) or set(value)!={"schema_version","erp_user","api_key","api_secret"} or type(value["schema_version"]) is not int or value["schema_version"]!=1 or value["erp_user"]!="ai-developer@abitcons.com" or any(type(value[k]) is not str or re.fullmatch(r"[A-Za-z0-9_-]{8,256}",value[k]) is None for k in ("api_key","api_secret")):
+        raise ValueError("NATIVE_API_IDENTITY")
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect())
+    url="http://127.0.0.1:8000/api/method/abit_ai_assistant.agentic_control.governance_queue_request_readback?expected_site_id=erp.abit.ai"
+    request=urllib.request.Request(url,method="GET",headers={
+        "Authorization":"token "+value["api_key"]+":"+value["api_secret"],
+        "Host":"erp.abit.ai","Accept":"application/json"})
+    try:
+        response=opener.open(request,timeout=10)
+    except urllib.error.HTTPError as error:
+        if error.code==503:
+            print(json.dumps({"ready":False,"status_code":503}));sys.exit(0)
+        raise ValueError("AUTHENTICATED_READBACK_REJECTED") from None
+    with response:
+        if response.status!=200:raise ValueError("HTTP_STATUS")
+        raw=response.read(16385)
+    if len(raw)>16384:raise ValueError("HTTP_LIMIT")
+    result=json.loads(raw)
+    message=result.get("message") if isinstance(result,dict) else None
+    if not isinstance(message,dict) or set(message)!={"site_id","queue_name","queue_timeout_seconds","observed_at_unix"}:
+        raise ValueError("HTTP_SCHEMA")
+    if message["site_id"]!="erp.abit.ai" or message["queue_name"]!="agentic-governance" or type(message["queue_timeout_seconds"]) is not int or message["queue_timeout_seconds"]<600 or type(message["observed_at_unix"]) is not int:
+        raise ValueError("HTTP_IDENTITY")
+    print(json.dumps({**message,"ready":True,"authenticated_request":True,
+                      "response_sha256":hashlib.sha256(raw).hexdigest()},sort_keys=True))
+except Exception as error:
+    print(json.dumps({"ready":False,"error_type":type(error).__name__},sort_keys=True))
+    sys.exit(78)
+'''
+
+
+def _stage_http_queue_readback(backend_id, native):
+    """Only bounded authenticated GETs; never enqueues, signs in or writes ERP."""
+    import time
+    deadline = time.monotonic() + 45
+    while True:
+        result = _stage_run([
+            "/usr/bin/docker", "exec", "--user", "frappe", "--workdir",
+            "/home/frappe/frappe-bench", backend_id,
+            "/home/frappe/frappe-bench/env/bin/python", "-B", "-c", _STAGE_HTTP_QUEUE_PROBE,
+        ], timeout=20)
+        require(not result["stderr"], "ERP serving HTTP readback emitted diagnostics")
+        value = json.loads(result["stdout"], object_pairs_hook=_stage_unique)
+        if value == {"ready": False, "status_code": 503}:
+            require(time.monotonic() < deadline, "ERP serving HTTP readback is still in maintenance")
+            time.sleep(1)
+            continue
+        now = int(time.time())
+        require(_stage_exact(value, (
+            "site_id", "queue_name", "queue_timeout_seconds", "observed_at_unix",
+            "ready", "authenticated_request", "response_sha256",
+        )) and value["ready"] is True and value["authenticated_request"] is True
+                and value["site_id"] == STAGE_SITE
+                and value["queue_name"] == "agentic-governance"
+                and value["queue_timeout_seconds"] == native["queue_timeout_seconds"]
+                and type(value["observed_at_unix"]) is int
+                and now - 60 <= value["observed_at_unix"] <= now + 30
+                and _stage_hash(value["response_sha256"]),
+                "ERP serving authenticated HTTP queue readback differs")
+        return value
+
+
+def _stage_governance_receipt(native, manifest, http):
+    require(http.get("authenticated_request") is True
+            and http.get("queue_timeout_seconds") == native["queue_timeout_seconds"],
+            "ERP queue receipt requires actual serving HTTP request evidence")
+    return {"site_id": STAGE_SITE, "deployed_app_commit": manifest["source_commit"],
+            "queue_name": "agentic-governance",
+            "queue_timeout_seconds": native["queue_timeout_seconds"],
+            "request_queue_registered": True, "worker_count": native["worker_count"],
+            "worker_subscription_verified": True, "worker_heartbeat_verified": True,
+            "worker_observed_at_unix": native["observed_at_unix"],
+            "queue_config_sha256": digest({
+                "name": native["queue_name"], "timeout": native["queue_timeout_seconds"],
+                "serving_request": http}),
+            "worker_readback_sha256": digest(native)}
+
+
+
+class _StageDrainTimeout(RuntimeError):
+    def __init__(self, queues):
+        super().__init__("ERP stage drain timed out; original workers retained for signed cancellation")
+        self.queues = queues
+
+
+def _stage_wait_for_drain(api):
+    """Wait only on reads; producers are fenced and original workers stay alive."""
+    import time
+    deadline = time.monotonic() + 300
+    while True:
+        queues = _stage_queues(api)
+        if queues["idle"]:
+            return queues
+        if time.monotonic() >= deadline:
+            raise _StageDrainTimeout(queues)
+        time.sleep(2)
+
+
+def _stage_once(api, manifest, manifest_sha, command_sha):
+    """One original stage. Any uncertain effect remains held for reconciliation."""
+    before = stage_preflight(api, manifest, manifest_sha, command_sha)
+    plan = validate_erp_stage_plan(manifest)
+    units = _stage_unit_files(plan)
+    files = _stage_file_inputs(plan)
+    configs = _stage_config_inputs(plan)
+    originals = {role: api.inspect_container(NAMES[role]) for role in NAMES}
+    images = before["image_roles"]
+    mtls = check_mtls_files(manifest)
+    stage_path, install_path = _stage_paths(manifest)
+    current = {**_stage_base_detail(manifest, plan), "schema": STAGE_SCHEMA,
+               "release_id": manifest["release_id"], "manifest_sha256": manifest_sha,
+               "command_sha256": command_sha, "phase": "prepared",
+               "preimage_sha256": before["preimage_sha256"], "new_ids": {},
+               "migration": None, "channel_files": {}, "unit_sha256": {},
+               "preimage_metadata": {
+                   **{"config:" + site: {"uid": info.st_uid, "gid": info.st_gid,
+                                        "mode": stat.S_IMODE(info.st_mode)}
+                      for site, (_, info) in configs.items()},
+                   **{"unit:" + unit: {"uid": info.st_uid, "gid": info.st_gid,
+                                      "mode": stat.S_IMODE(info.st_mode)}
+                      for unit, (_, info) in units.items()},
+                   **{"runtime:" + role: ({"uid": info.st_uid, "gid": info.st_gid,
+                                          "mode": stat.S_IMODE(info.st_mode)}
+                                         if info is not None else None)
+                      for role, (_, _, info) in files.items()},
+               },
+               "original_request_replayed": False}
+    install_intent = {"schema": SCHEMA, "mode": "install",
+                      "release_id": manifest["release_id"], "manifest_sha256": manifest_sha,
+                      "command_sha256": command_sha, "preimage_sha256": before["preimage_sha256"],
+                      "phase": "prepared",
+                      "old_ids": {role: originals[role]["Id"] for role in APP_ROLES},
+                      "new_ids": {}, "stage_command_id": plan["command_id"]}
+    atomic_intent(stage_path, current, first=True)
+    atomic_intent(install_path, install_intent, first=True)
+
+    def effect(name, call):
+        current["phase"] = "before:" + name
+        atomic_intent(stage_path, current)
+        value = action(api, install_path, install_intent, name, call)
+        current["phase"] = "after:" + name
+        atomic_intent(stage_path, current)
+        return value
+
+    prefix = "/root/orch21-erp-stage-" + manifest["release_id"] + "-"
+    # Capture exact private preimages once before editing. Never print their
+    # contents; site configuration can contain credentials.
+    for site, (raw, _) in configs.items():
+        effect("save-config:" + site,
+               lambda s=site, b=raw: _stage_private_write(prefix + s + ".preimage", b))
+    for unit, (raw, _) in units.items():
+        effect("save-unit:" + unit,
+               lambda u=unit, b=raw: _stage_private_write(prefix + u + ".preimage", b))
+    for role, (_, old, _) in files.items():
+        if old is not None:
+            effect("save-runtime:" + role,
+                   lambda r=role, b=old: _stage_private_write(prefix + r + ".preimage", b))
+    # Site maintenance fences apply to both sites sharing the application
+    # containers; native database migration remains restricted to erp.abit.ai.
+    effective_configs = {}
+    for site, (raw, info) in configs.items():
+        candidate = files["site_config"][0] if site == STAGE_SITE else raw
+        effective = _stage_fenced_config(candidate)
+        effective_configs[site] = effective
+        effect("maintenance-on:" + site, lambda s=site, b=effective, st=info, old=raw:
+               _stage_target_write(STAGE_SITES / s / "site_config.json", b,
+                   uid=st.st_uid, gid=st.st_gid, mode=stat.S_IMODE(st.st_mode),
+                   expected_sha=hashlib.sha256(old).hexdigest()))
+    # Stop producers before the second idle proof. No queued item is removed.
+    effect("stop-v1-channel",
+           lambda: _stage_run(["/usr/bin/systemctl", "stop", STAGE_CHANNEL], timeout=60))
+    for role in ("frontend", "scheduler"):
+        effect("stop:" + role, lambda r=role: api.stop(originals[r]["Id"], timeout=30))
+    import time
+    current["phase"] = "drain_wait"
+    current["drain"] = {"status": "waiting", "timeout_seconds": 300,
+                        "started_at_unix": int(time.time())}
+    atomic_intent(stage_path, current)
+    try:
+        queues = _stage_wait_for_drain(api)
+    except _StageDrainTimeout as exc:
+        current["phase"] = "drain_timeout"
+        current["drain"].update(status="timed_out",
+                                observed_at_unix=int(time.time()),
+                                queue_readback=exc.queues)
+        atomic_intent(stage_path, current)
+        raise
+    current["phase"] = "drain_idle"
+    current["drain"].update(status="idle", observed_at_unix=int(time.time()),
+                            queue_readback=queues)
+    atomic_intent(stage_path, current)
+    for unit in STAGE_RQ_UNITS:
+        effect("stop-unit:" + unit,
+               lambda u=unit: _stage_run(["/usr/bin/systemctl", "stop", u], timeout=60))
+    for role in ("agentic_governance_worker", "backend"):
+        effect("stop:" + role, lambda r=role: api.stop(originals[r]["Id"], timeout=30))
+    require(_stage_queues(api, require_workers=False)["idle"],
+            "ERP stage in-flight work remains; held without migration")
+    require(all(_stage_unit_state(unit) == "inactive" for unit in STAGE_UNITS)
+            and _stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
+            "ERP stage service fence was lost")
+    for role in APP_ROLES:
+        hold = NAMES[role] + ".orch21-hold-" + manifest["release_id"]
+        effect("rename-old:" + role,
+               lambda r=role, h=hold: api.rename(originals[r]["Id"], h))
+    for role in APP_ROLES:
+        image = images[IMAGE_ROLE[role]]
+        labels = api.inspect_image(manifest["images"][IMAGE_ROLE[role]]["tag"])["Config"].get("Labels")
+        payload = replacement_payload(originals[role], image["guest_image_id"], labels,
+                                      role, mtls, manifest["release_id"])
+        created = effect("create:" + role,
+                         lambda p=payload, r=role: api.create_container_from_config(p, name=NAMES[r]))
+        install_intent["new_ids"][role] = created["Id"]
+        current["new_ids"][role] = created["Id"]
+        atomic_intent(install_path, install_intent)
+        atomic_intent(stage_path, current)
+        verify_staged_mounts(role, originals[role], api.inspect_container(created["Id"]),
+                             mtls, image["guest_image_id"], manifest["release_id"])
+    backend_id = current["new_ids"]["backend"]
+    effect("start:backend", lambda: api.start(backend_id))
+    migration_cmd = ["/usr/bin/docker", "exec", "--user", "frappe", "--workdir",
+                     "/home/frappe/frappe-bench", backend_id,
+                     "bench", "--site", STAGE_SITE, "migrate", "--skip-search-index"]
+    migrated = effect("native-migration", lambda: _stage_run(migration_cmd, timeout=600))
+    current["migration"] = {
+        "command_sha256": digest(migration_cmd), "exit_code": migrated["returncode"],
+        "stdout_sha256": hashlib.sha256(migrated["stdout"]).hexdigest(),
+        "stderr_sha256": hashlib.sha256(migrated["stderr"]).hexdigest(),
+    }
+    effect("save-migration-stdout",
+           lambda: _stage_private_write(prefix + "migration.stdout", migrated["stdout"] or b"\n"))
+    effect("save-migration-stderr",
+           lambda: _stage_private_write(prefix + "migration.stderr", migrated["stderr"] or b"\n"))
+    # Frappe's migration can update its maintenance flags. Re-establish the
+    # exact planned fence before checking dependencies or starting any worker.
+    for site, expected in effective_configs.items():
+        path = STAGE_SITES / site / "site_config.json"
+        raw, info = _stage_regular(path, uid=1000, modes={0o600, 0o644})
+        require(json.loads(_stage_fenced_config(raw), object_pairs_hook=_stage_unique) ==
+                json.loads(expected, object_pairs_hook=_stage_unique),
+                "ERP migration changed unapproved site configuration")
+        if raw != expected:
+            effect("maintenance-reassert:" + site, lambda p=path, b=expected, st=info, old=raw:
+                   _stage_target_write(p, b, uid=st.st_uid, gid=st.st_gid,
+                       mode=stat.S_IMODE(st.st_mode),
+                       expected_sha=hashlib.sha256(old).hexdigest()))
+    native = _stage_native_readback(backend_id, manifest, require_worker=False)
+    current["migration"]["native_readback_sha256"] = digest(native)
+    index_cmd = ["/usr/bin/docker", "exec", "--user", "frappe", "--workdir",
+                 "/home/frappe/frappe-bench", backend_id,
+                 "bench", "--site", STAGE_SITE, "build-search-index"]
+    indexed = effect("search-index", lambda: _stage_run(index_cmd, timeout=600))
+    current["migration"]["search_index"] = {
+        "command_sha256": digest(index_cmd), "exit_code": indexed["returncode"],
+        "stdout_sha256": hashlib.sha256(indexed["stdout"]).hexdigest(),
+        "stderr_sha256": hashlib.sha256(indexed["stderr"]).hexdigest(),
+    }
+    require(_stage_queues(api, require_workers=False)["idle"],
+            "ERP migration enqueued work; stage held for original queue reconciliation")
+    for role, (candidate, old, info) in files.items():
+        if role == "site_config":
+            continue
+        item = plan["legacy_channel"]["files"][role]
+        effect("install-channel:" + role, lambda r=role, b=candidate, st=info, old=old, it=item:
+               _stage_target_write(it["target_path"], b,
+                   uid=0 if r == "host_guard" else 1000,
+                   gid=0 if r == "host_guard" else st.st_gid,
+                   mode=0o644 if r == "host_guard" else 0o600,
+                   expected_sha=hashlib.sha256(old).hexdigest() if old is not None else None,
+                   absent=old is None))
+        current["channel_files"][role] = item["candidate_sha256"]
+    for unit, (original, info) in units.items():
+        rendered = _stage_render_unit(unit, original, originals["backend"]["Id"], backend_id)
+        effect("install-unit:" + unit, lambda u=unit, b=rendered, old=original:
+               _stage_target_write(STAGE_UNIT_DIR / u, b, uid=0, gid=0, mode=0o644,
+                                   expected_sha=hashlib.sha256(old).hexdigest()))
+        current["unit_sha256"][unit] = hashlib.sha256(rendered).hexdigest()
+    effect("daemon-reload", lambda: _stage_run(["/usr/bin/systemctl", "daemon-reload"]))
+    # Workers start only after the exact migration and queue configuration were
+    # verified. The shared site maintenance fence and frontend stop still hold.
+    effect("start:agentic_governance_worker",
+           lambda: api.start(current["new_ids"]["agentic_governance_worker"]))
+    native = _stage_wait_worker(backend_id, manifest)
+    # Start and prove all legacy worker/channel units while the site fence
+    # still holds. Frontend ingress is restored only after authenticated proof.
+    for unit in STAGE_UNITS:
+        effect("start-unit:" + unit,
+               lambda u=unit: _stage_run(["/usr/bin/systemctl", "start", u], timeout=60))
+    effect("start:scheduler", lambda: api.start(current["new_ids"]["scheduler"]))
+    require(all(_stage_unit_state(unit) == "active" for unit in STAGE_UNITS),
+            "ERP stage workers/channel are not ready before releasing maintenance")
+    # Restore only the two explicitly pinned site configurations. Existing
+    # unrelated secrets/settings stay in the reviewed bytes.
+    for site, (original, info) in configs.items():
+        final = files["site_config"][0] if site == STAGE_SITE else original
+        effect("maintenance-off:" + site, lambda s=site, b=final, st=info:
+               _stage_target_write(STAGE_SITES / s / "site_config.json", b,
+                   uid=st.st_uid, gid=st.st_gid, mode=stat.S_IMODE(st.st_mode),
+                   expected_sha=hashlib.sha256(effective_configs[s]).hexdigest()))
+    current["channel_files"]["site_config"] = plan["legacy_channel"]["files"]["site_config"]["candidate_sha256"]
+    http = _stage_http_queue_readback(backend_id, native)
+    current["http_queue_readback"] = http
+    current["governance_queue_readback"] = _stage_governance_receipt(native, manifest, http)
+    effect("start:frontend", lambda: api.start(current["new_ids"]["frontend"]))
+    after = inventory(api)
+    verify_replacements(api, originals, images, after, mtls, manifest["release_id"])
+    require(all(_stage_unit_state(unit) == "active" for unit in STAGE_UNITS)
+            and _stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
+            "ERP stage final worker/channel or v2 hold state differs")
+    install_intent["phase"] = "confirmed"
+    install_intent["result_sha256"] = digest(after)
+    atomic_intent(install_path, install_intent)
+    current["phase"] = "confirmed"
+    current["result_sha256"] = digest(after)
+    current["migration_verified"] = True
+    current["legacy_channel_verified"] = True
+    atomic_intent(stage_path, current)
+    return stage_readback(api, manifest, manifest_sha, command_sha, mode="stage")
+
+
+def _stage_load_intent(manifest, manifest_sha, command_sha):
+    path, _ = _stage_paths(manifest)
+    raw, _ = _stage_regular(path, uid=0, modes={0o600})
+    value = json.loads(raw, object_pairs_hook=_stage_unique)
+    plan = validate_erp_stage_plan(manifest)
+    require(type(value) is dict and value.get("schema") == STAGE_SCHEMA
+            and value.get("release_id") == manifest["release_id"]
+            and value.get("manifest_sha256") == manifest_sha
+            and value.get("command_sha256") == command_sha
+            and value.get("command_id") == plan["command_id"]
+            and value.get("plan_sha256") == digest(plan)
+            and value.get("preimage_sha256") == digest(manifest["containers"])
+            and value.get("original_request_replayed") is False,
+            "ERP stage original intent binding differs")
+    return value, hashlib.sha256(raw).hexdigest()
+
+
+def stage_readback(api, manifest, manifest_sha, command_sha, *, mode="stage-readback"):
+    plan = validate_erp_stage_plan(manifest)
+    intent, intent_sha = _stage_load_intent(manifest, manifest_sha, command_sha)
+    require(intent.get("phase") == "confirmed"
+            and intent.get("migration_verified") is True
+            and intent.get("legacy_channel_verified") is True,
+            "ERP stage original outcome is not confirmed")
+    require(_stage_load_rollback(manifest, manifest_sha, command_sha) is None,
+            "ERP stage rollback has begun; use read-only reconciliation")
+    installed = readback(api, manifest, manifest_sha, command_sha)
+    require(installed["result_sha256"] == intent.get("result_sha256"),
+            "ERP stage installed result drifted")
+    for role, item in plan["legacy_channel"]["files"].items():
+        raw, _ = _stage_regular(item["target_path"],
+                               uid=0 if role == "host_guard" else 1000,
+                               modes={0o644} if role == "host_guard" else {0o600, 0o644})
+        require(hashlib.sha256(raw).hexdigest() == item["candidate_sha256"]
+                == intent["channel_files"].get(role),
+                "ERP stage installed channel bytes drifted")
+    for unit in STAGE_UNITS:
+        raw, _ = _stage_regular(STAGE_UNIT_DIR / unit, uid=0, modes={0o644})
+        require(hashlib.sha256(raw).hexdigest() == intent["unit_sha256"].get(unit)
+                and _stage_unit_state(unit) == "active",
+                "ERP stage installed worker/channel unit drifted")
+    for site in STAGE_SHARED_SITES:
+        raw, _ = _stage_regular(STAGE_SITES / site / "site_config.json",
+                               uid=1000, modes={0o600, 0o644})
+        expected = (plan["legacy_channel"]["files"]["site_config"]["candidate_sha256"]
+                    if site == STAGE_SITE else plan["site_config_preimages"][site])
+        require(hashlib.sha256(raw).hexdigest() == expected,
+                "ERP stage shared site configuration drifted")
+    require(_stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
+            "ERP stage cannot claim v2 route activation")
+    native = _stage_native_readback(intent["new_ids"]["backend"], manifest, require_worker=True)
+    http = _stage_http_queue_readback(intent["new_ids"]["backend"], native)
+    detail = {**_stage_base_detail(manifest, plan), "status": "completed",
+              "ready": False, "mutation_performed": mode == "stage",
+              "intent_phase": "confirmed", "intent_sha256": intent_sha,
+              "migration_verified": True, "legacy_channel_verified": True,
+              "migration_readback": intent["migration"],
+              "drain_readback": intent.get("drain"),
+              "legacy_channel_readback": {"files": intent["channel_files"],
+                                          "units": intent["unit_sha256"]},
+              "native_queue_registration_verified": True,
+              "http_queue_readback": http,
+              "governance_queue_readback": _stage_governance_receipt(native, manifest, http)}
+    return receipt(mode, manifest, manifest_sha, command_sha,
+                   digest(manifest["containers"]), installed["container_roles"],
+                   installed["image_roles"], journal={"erp_stage": detail})
+
+
+def stage_reconcile(api, manifest, manifest_sha, command_sha):
+    """Observe only. An incomplete original intent never resumes effects."""
+    plan = validate_erp_stage_plan(manifest)
+    intent, intent_sha = _stage_load_intent(manifest, manifest_sha, command_sha)
+    rollback_value = _stage_load_rollback(manifest, manifest_sha, command_sha)
+    if rollback_value is not None and rollback_value[0].get("phase") == "confirmed":
+        return stage_rollback_readback(api, manifest, manifest_sha, command_sha,
+                                       mode="stage-reconcile")
+    if rollback_value is None and intent.get("phase") == "confirmed":
+        return stage_readback(api, manifest, manifest_sha, command_sha, mode="stage-reconcile")
+    # Partial replacement may leave fixed names absent. Report only the roles
+    # actually observed; host reconciliation cannot promote this to completion.
+    observed = {}
+    for role, name in NAMES.items():
+        item = optional_container(api, name)
+        if item is not None:
+            observed[role] = container_identity(item)
+    detail = {**_stage_base_detail(manifest, plan), "status": "held",
+              "ready": False, "mutation_performed": False,
+              "intent_phase": intent.get("phase"), "intent_sha256": intent_sha,
+              "migration_verified": False, "legacy_channel_verified": False,
+              "drain_readback": intent.get("drain")}
+    if rollback_value is not None:
+        detail.update(rollback_intent_phase=rollback_value[0].get("phase"),
+                      rollback_intent_sha256=rollback_value[1],
+                      rollback_command_id=rollback_value[0]["rollback_command_id"],
+                      original_stage_intent_sha256=rollback_value[0]["original_stage_intent_sha256"])
+    return receipt("stage-reconcile", manifest, manifest_sha, command_sha,
+                   digest(manifest["containers"]), observed, {},
+                   journal={"erp_stage": detail})
+
+
+
+def _stage_operation_lock_path(manifest):
+    return Path("/root/orch21-erp-stage.operation.lock")
+
+
+@contextmanager
+def _stage_operation_lock(manifest):
+    """One active mutator; persistent intents remain the replay boundary."""
+    path = _stage_operation_lock_path(manifest)
+    require(path.parent == Path("/root") and os.geteuid() == 0,
+            "ERP stage operation lock requires private root custody")
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and info.st_uid == 0 and stat.S_IMODE(info.st_mode) == 0o600,
+                "ERP stage operation lock custody differs")
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("Original ERP stage operation is still running") from exc
+        yield
+    finally:
+        os.close(fd)
+
+
+def stage(api, manifest, manifest_sha, command_sha):
+    validate_erp_stage_plan(manifest)
+    with _stage_operation_lock(manifest):
+        return _stage_once(api, manifest, manifest_sha, command_sha)
+
+
+def _stage_rollback_path(manifest):
+    return Path("/root/orch21-erp-" + manifest["release_id"] + "-stage-rollback.intent.json")
+
+
+def _stage_optional_regular(path, **kwargs):
+    try:
+        return _stage_regular(path, **kwargs)
+    except FileNotFoundError:
+        require(not Path(path).is_symlink(), "ERP stage path became a broken symlink")
+        return None
+
+
+def _stage_load_rollback(manifest, manifest_sha, command_sha):
+    found = _stage_optional_regular(_stage_rollback_path(manifest), uid=0, modes={0o600})
+    if found is None:
+        return None
+    raw, _ = found
+    value = json.loads(raw, object_pairs_hook=_stage_unique)
+    plan = validate_erp_stage_plan(manifest)
+    require(type(value) is dict and value.get("schema") == STAGE_SCHEMA
+            and value.get("mode") == "stage-rollback"
+            and value.get("release_id") == manifest["release_id"]
+            and value.get("manifest_sha256") == manifest_sha
+            and value.get("command_sha256") == command_sha
+            and value.get("command_id") == plan["command_id"]
+            and value.get("plan_sha256") == digest(plan)
+            and type(value.get("rollback_command_id")) is str
+            and ID.fullmatch(value["rollback_command_id"])
+            and value["rollback_command_id"] != plan["command_id"]
+            and _stage_hash(value.get("original_stage_intent_sha256"))
+            and value.get("database_rollback_performed") is False
+            and value.get("v2_activation_performed") is False
+            and value.get("original_request_replayed") is False,
+            "ERP stage rollback intent binding differs")
+    return value, hashlib.sha256(raw).hexdigest()
+
+
+def _stage_restore_inputs(manifest, stage_intent):
+    """Validate every pinned preimage before admitting the rollback mutation."""
+    plan = validate_erp_stage_plan(manifest)
+    prefix = "/root/orch21-erp-stage-" + manifest["release_id"] + "-"
+    metadata = stage_intent.get("preimage_metadata")
+    require(type(metadata) is dict, "ERP stage preimage metadata unavailable")
+    specs = []
+    for site in STAGE_SHARED_SITES:
+        specs.append(("config:" + site, str(STAGE_SITES / site / "site_config.json"),
+                      prefix + site + ".preimage", plan["site_config_preimages"][site], 1000))
+    for unit in STAGE_UNITS:
+        specs.append(("unit:" + unit, str(STAGE_UNIT_DIR / unit),
+                      prefix + unit + ".preimage",
+                      plan["legacy_channel"]["unit_preimages"][unit], 0))
+    for role, item in plan["legacy_channel"]["files"].items():
+        if role != "site_config":
+            specs.append(("runtime:" + role, item["target_path"],
+                          prefix + role + ".preimage", item["preimage_sha256"],
+                          0 if role == "host_guard" else 1000))
+    result = {}
+    for key, target, source, pin, uid in specs:
+        info = metadata.get(key)
+        current = _stage_optional_regular(target, uid=uid, modes={0o600, 0o644})
+        if pin is None:
+            require(key == "runtime:host_guard" and info is None,
+                    "ERP stage absent preimage differs")
+            if current is not None:
+                require(hashlib.sha256(current[0]).hexdigest() ==
+                        plan["legacy_channel"]["files"]["host_guard"]["candidate_sha256"],
+                        "ERP stage new guard changed before rollback")
+            result[key] = {"target": target, "raw": None, "metadata": None,
+                           "current": current[0] if current else None}
+            continue
+        require(_stage_exact(info, ("uid", "gid", "mode")) and info["uid"] == uid
+                and type(info["gid"]) is int and 0 <= info["gid"] <= 65535
+                and type(info["mode"]) is int and info["mode"] in {0o600, 0o644},
+                "ERP stage original file metadata differs")
+        saved = _stage_optional_regular(source, uid=0, modes={0o600})
+        original = saved[0] if saved else current[0] if current else None
+        require(original is not None and hashlib.sha256(original).hexdigest() == pin,
+                "ERP stage exact original file bytes unavailable")
+        require(current is not None, "ERP stage restore target unexpectedly disappeared")
+        raw = current[0]
+        if key.startswith("config:"):
+            site = key.split(":", 1)[1]
+            allowed = {_stage_fenced_config(original)}
+            if site == STAGE_SITE:
+                candidate, _ = _stage_regular(
+                    plan["legacy_channel"]["files"]["site_config"]["source_path"],
+                    uid=0, modes={0o600})
+                require(hashlib.sha256(candidate).hexdigest() ==
+                        plan["legacy_channel"]["files"]["site_config"]["candidate_sha256"],
+                        "ERP stage site config candidate changed before rollback")
+                allowed.add(_stage_fenced_config(candidate))
+            require(_stage_fenced_config(raw) in allowed,
+                    "ERP stage site config contains unrelated drift before rollback")
+        elif key.startswith("unit:"):
+            unit = key.split(":", 1)[1]
+            allowed = {pin}
+            backend_id = stage_intent.get("new_ids", {}).get("backend")
+            if backend_id:
+                rendered = _stage_render_unit(unit, original,
+                            manifest["containers"]["backend"]["id"], backend_id)
+                allowed.add(hashlib.sha256(rendered).hexdigest())
+            require(hashlib.sha256(raw).hexdigest() in allowed,
+                    "ERP stage unit changed outside the original operation")
+        else:
+            role = key.split(":", 1)[1]
+            require(hashlib.sha256(raw).hexdigest() in {
+                pin, plan["legacy_channel"]["files"][role]["candidate_sha256"]},
+                "ERP stage runtime file changed outside the original operation")
+        result[key] = {"target": target, "raw": original, "metadata": info, "current": raw}
+    return result
+
+
+def _stage_retire_new_guard(path, expected_sha, release_id):
+    """Keep the new guard as evidence while restoring its original absence."""
+    path = Path(path)
+    directory = _stage_open_parent(path)
+    retained = path.name + ".orch21-postrollback-" + release_id
+    try:
+        fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == 0
+                    and stat.S_IMODE(info.st_mode) == 0o644
+                    and 0 < info.st_size <= 2 * 1024 * 1024,
+                    "ERP stage new guard custody changed")
+            raw = b""
+            while len(raw) <= 2 * 1024 * 1024:
+                block = os.read(fd, 65536)
+                if not block:
+                    break
+                raw += block
+            require(hashlib.sha256(raw).hexdigest() == expected_sha,
+                    "ERP stage new guard bytes changed")
+            current = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            require((current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) ==
+                    (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns),
+                    "ERP stage new guard changed before retention")
+            os.link(path.name, retained, src_dir_fd=directory, dst_dir_fd=directory,
+                    follow_symlinks=False)
+            os.unlink(path.name, dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+
+
+def _stage_verify_restored_files(manifest, stage_intent):
+    plan = validate_erp_stage_plan(manifest)
+    restored = _stage_restore_inputs(manifest, stage_intent)
+    for key, item in restored.items():
+        if item["raw"] is None:
+            require(item["current"] is None, "ERP stage new guard was not retained away")
+            continue
+        require(item["current"] == item["raw"],
+                "ERP stage original file bytes were not restored: " + key)
+        _, info = _stage_regular(item["target"], uid=item["metadata"]["uid"],
+                                 modes={item["metadata"]["mode"]})
+        require(info.st_gid == item["metadata"]["gid"],
+                "ERP stage original file group was not restored")
+    _stage_unit_files(plan)
+    return restored
+
+
+def _stage_rollback_containers(api, manifest, stage_intent, images):
+    """Validate retained originals and each current name without starting any."""
+    observed = {}
+    for role, pin in manifest["containers"].items():
+        old = api.inspect_container(pin["id"])
+        identity = container_identity(old)
+        if role not in APP_ROLES:
+            require(identity == pin and old["Name"].lstrip("/") == NAMES[role],
+                    "ERP stage infrastructure changed before rollback")
+        else:
+            require({**identity, "running": True} == pin
+                    and old["Name"].lstrip("/") in {
+                        NAMES[role], NAMES[role] + ".orch21-hold-" + manifest["release_id"]},
+                    "ERP stage retained original identity changed")
+            current = optional_container(api, NAMES[role])
+            if current is not None and current["Id"] != pin["id"]:
+                require(current["Id"] == stage_intent.get("new_ids", {}).get(role),
+                        "ERP stage current replacement was not recorded")
+                verify_partial_candidate(role, current, old, images, manifest["release_id"])
+                require(optional_container(api, NAMES[role] + ".orch21-postrollback-" +
+                                           manifest["release_id"]) is None,
+                        "ERP stage replacement retention name already exists")
+        observed[role] = identity
+    return observed
+
+
+
+def _stage_cancel_drain(api, manifest, manifest_sha, command_sha,
+                        original, original_sha, rollback_command_id):
+    """Cancel only a proven pre-cutover drain; busy original workers are untouched."""
+    plan = validate_erp_stage_plan(manifest)
+    phase = original.get("phase")
+    require(phase in {"drain_wait", "drain_timeout"}
+            and original.get("new_ids") == {}
+            and original.get("migration") is None
+            and original.get("channel_files") == {}
+            and original.get("unit_sha256") == {}
+            and original.get("drain", {}).get("status") ==
+                ("waiting" if phase == "drain_wait" else "timed_out"),
+            "ERP stage drain cancellation is not a proven pre-cutover phase")
+    installed, _ = load_install_intent(_stage_paths(manifest)[1])
+    require(installed.get("schema") == SCHEMA and installed.get("mode") == "install"
+            and installed.get("manifest_sha256") == manifest_sha
+            and installed.get("command_sha256") == command_sha
+            and installed.get("release_id") == manifest["release_id"]
+            and installed.get("stage_command_id") == plan["command_id"]
+            and installed.get("old_ids") ==
+                {role: manifest["containers"][role]["id"] for role in APP_ROLES}
+            and installed.get("new_ids") == {}
+            and installed.get("phase") == "after:stop:scheduler",
+            "ERP stage drain install journal crossed the original producer fence")
+    require(_stage_load_rollback(manifest, manifest_sha, command_sha) is None,
+            "ERP stage rollback intent already exists; read-only reconciliation required")
+    after = inventory(api)
+    expected = copy.deepcopy(manifest["containers"])
+    for role in ("frontend", "scheduler"):
+        expected[role]["running"] = False
+    require(after == expected,
+            "ERP stage drain cancellation requires all eight exact original identities")
+    for role in APP_ROLES:
+        require(optional_container(api, NAMES[role] + ".orch21-hold-" +
+                                   manifest["release_id"]) is None
+                and optional_container(api, NAMES[role] + ".orch21-postrollback-" +
+                                       manifest["release_id"]) is None,
+                "ERP stage drain cancellation found a renamed container")
+    require(_stage_unit_state(STAGE_CHANNEL) == "inactive"
+            and all(_stage_unit_state(unit) == "active" for unit in STAGE_RQ_UNITS)
+            and _stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
+            "ERP stage drain cancellation found changed worker or v2 state")
+    require(_stage_private_sha(plan["legacy_channel"]["rollback_archive_path"]) ==
+            plan["legacy_channel"]["rollback_archive_sha256"],
+            "ERP stage drain cancellation rollback archive changed")
+    restore = _stage_restore_inputs(manifest, original)
+    require(all(entry["current"] == entry["raw"] for key, entry in restore.items()
+                if not key.startswith("config:")),
+            "ERP stage drain cancellation found changed runtime or unit bytes")
+    images = check_images(api, manifest)
+    queues = _stage_queues(api)  # busy queues are observed and retained, not cleared.
+    path = _stage_rollback_path(manifest)
+    current = {**_stage_base_detail(manifest, plan), "schema": STAGE_SCHEMA,
+               "mode": "stage-rollback", "kind": "drain_cancellation",
+               "release_id": manifest["release_id"],
+               "manifest_sha256": manifest_sha, "command_sha256": command_sha,
+               "rollback_command_id": rollback_command_id,
+               "original_stage_intent_sha256": original_sha,
+               "phase": "prepared", "queue_readback_before": queues,
+               "original_request_replayed": False}
+    atomic_intent(path, current, first=True)
+
+    def effect(name, call):
+        current["phase"] = "before:" + name
+        atomic_intent(path, current)
+        value = call()
+        current["phase"] = "after:" + name
+        atomic_intent(path, current)
+        return value
+
+    for site in STAGE_SHARED_SITES:
+        entry = restore["config:" + site]
+        info = entry["metadata"]
+        effect("restore-drain-config:" + site, lambda e=entry, st=info:
+               _stage_target_write(e["target"], e["raw"], uid=st["uid"], gid=st["gid"],
+                   mode=st["mode"], expected_sha=hashlib.sha256(e["current"]).hexdigest()))
+    _stage_verify_restored_files(manifest, original)
+    # No worker/backend stop, restart, image replacement, migration or queue
+    # mutation occurs in this compensation branch.
+    effect("start-original-v1",
+           lambda: _stage_run(["/usr/bin/systemctl", "start", STAGE_CHANNEL], timeout=60))
+    effect("start-original-scheduler",
+           lambda: api.start(manifest["containers"]["scheduler"]["id"]))
+    require(all(_stage_unit_state(unit) == "active" for unit in STAGE_UNITS),
+            "ERP stage original producers/workers are not ready for ingress")
+    effect("start-original-frontend",
+           lambda: api.start(manifest["containers"]["frontend"]["id"]))
+    after = inventory(api)
+    check_preimage(manifest, after)
+    _stage_verify_restored_files(manifest, original)
+    require(_stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
+            "ERP stage v2 hold changed during drain cancellation")
+    current["phase"] = "confirmed"
+    current["result_sha256"] = digest(after)
+    current["legacy_preimages_verified"] = True
+    atomic_intent(path, current)
+    return stage_rollback_readback(api, manifest, manifest_sha, command_sha,
+                                   mode="stage-rollback")
+
+
+def stage_rollback(api, manifest, manifest_sha, command_sha, *,
+                   rollback_command_id, stage_intent_sha256):
+    """Separately authorized compensation; never replays an uncertain stage."""
+    plan = validate_erp_stage_plan(manifest)
+    require(type(rollback_command_id) is str and ID.fullmatch(rollback_command_id)
+            and rollback_command_id != plan["command_id"]
+            and _stage_hash(stage_intent_sha256),
+            "ERP stage rollback command binding differs")
+    with _stage_operation_lock(manifest):
+        original, original_sha = _stage_load_intent(manifest, manifest_sha, command_sha)
+        require(original_sha == stage_intent_sha256,
+                "ERP stage original intent changed before rollback")
+        phase = original.get("phase")
+        if phase in {"drain_wait", "drain_timeout"}:
+            return _stage_cancel_drain(api, manifest, manifest_sha, command_sha,
+                                       original, original_sha, rollback_command_id)
+        require(type(phase) is str and
+                (phase == "confirmed" or phase == "prepared" or phase.startswith("after:")),
+                "ERP stage original effect is uncertain; rollback remains held")
+        # A docker-exec timeout may leave migration/index running inside the
+        # guest. Its before:* marker is deliberately not resumable or compensable.
+        require(_stage_load_rollback(manifest, manifest_sha, command_sha) is None,
+                "ERP stage rollback intent already exists; read-only reconciliation required")
+        require(_stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
+                "ERP stage rollback cannot undo an activated v2 route")
+        require(_stage_private_sha(plan["legacy_channel"]["rollback_archive_path"]) ==
+                plan["legacy_channel"]["rollback_archive_sha256"],
+                "ERP stage legacy rollback archive changed")
+        restore = _stage_restore_inputs(manifest, original)
+        images = check_images(api, manifest)
+        _stage_rollback_containers(api, manifest, original, images)
+        require(_stage_queues(api, require_workers=False)["idle"],
+                "ERP stage rollback queues are busy; no mutation performed")
+        path = _stage_rollback_path(manifest)
+        current = {**_stage_base_detail(manifest, plan), "schema": STAGE_SCHEMA,
+                   "mode": "stage-rollback", "release_id": manifest["release_id"],
+                   "manifest_sha256": manifest_sha, "command_sha256": command_sha,
+                   "rollback_command_id": rollback_command_id,
+                   "original_stage_intent_sha256": original_sha,
+                   "phase": "prepared", "original_request_replayed": False}
+        atomic_intent(path, current, first=True)
+
+        def effect(name, call):
+            current["phase"] = "before:" + name
+            atomic_intent(path, current)
+            value = call()
+            current["phase"] = "after:" + name
+            atomic_intent(path, current)
+            return value
+
+        for site in STAGE_SHARED_SITES:
+            entry = restore["config:" + site]
+            raw, info = _stage_regular(entry["target"], uid=1000, modes={0o600, 0o644})
+            fence = _stage_fenced_config(raw)
+            if raw != fence:
+                effect("maintenance-on:" + site, lambda e=entry, b=fence, old=raw, st=info:
+                       _stage_target_write(e["target"], b, uid=st.st_uid, gid=st.st_gid,
+                           mode=stat.S_IMODE(st.st_mode),
+                           expected_sha=hashlib.sha256(old).hexdigest()))
+        effect("stop-v1-channel",
+               lambda: _stage_run(["/usr/bin/systemctl", "stop", STAGE_CHANNEL], timeout=60))
+        for role in ("frontend", "scheduler"):
+            running = optional_container(api, NAMES[role])
+            if running is not None and running["State"]["Running"]:
+                effect("stop-current:" + role,
+                       lambda i=running["Id"]: api.stop(i, timeout=30))
+        require(_stage_queues(api, require_workers=False)["idle"],
+                "ERP stage rollback work arrived after fencing; held without replay")
+        for unit in STAGE_RQ_UNITS:
+            effect("stop-unit:" + unit,
+                   lambda u=unit: _stage_run(["/usr/bin/systemctl", "stop", u], timeout=60))
+        for role in ("agentic_governance_worker", "backend"):
+            running = optional_container(api, NAMES[role])
+            if running is not None and running["State"]["Running"]:
+                effect("stop-current:" + role,
+                       lambda i=running["Id"]: api.stop(i, timeout=30))
+        require(all(_stage_unit_state(unit) == "inactive" for unit in STAGE_UNITS)
+                and _stage_queues(api, require_workers=False)["idle"],
+                "ERP stage rollback service/queue fence was lost")
+        # Restore every file and unit before the first original container start.
+        # Site configs are restored last, while all application containers and
+        # legacy producers are still stopped.
+        ordered = sorted(restore, key=lambda key: key.startswith("config:"))
+        for key in ordered:
+            entry = restore[key]
+            found = _stage_optional_regular(entry["target"],
+                     uid=0 if key.startswith("unit:") or key == "runtime:host_guard" else 1000,
+                     modes={0o600, 0o644})
+            if entry["raw"] is None:
+                if found is not None:
+                    effect("retain-new-guard", lambda e=entry, raw=found[0]:
+                           _stage_retire_new_guard(e["target"],
+                               hashlib.sha256(raw).hexdigest(), manifest["release_id"]))
+                continue
+            require(found is not None, "ERP stage rollback target disappeared")
+            raw = found[0]
+            info = entry["metadata"]
+            if raw != entry["raw"] or stat.S_IMODE(found[1].st_mode) != info["mode"]:
+                effect("restore-file:" + key, lambda e=entry, old=raw, st=info:
+                       _stage_target_write(e["target"], e["raw"], uid=st["uid"], gid=st["gid"],
+                           mode=st["mode"], expected_sha=hashlib.sha256(old).hexdigest()))
+        effect("daemon-reload", lambda: _stage_run(["/usr/bin/systemctl", "daemon-reload"]))
+        _stage_verify_restored_files(manifest, original)
+        def prepare_original_ingress():
+            _stage_verify_restored_files(manifest, original)
+            for unit in STAGE_UNITS:
+                _stage_run(["/usr/bin/systemctl", "start", unit], timeout=60)
+            require(all(_stage_unit_state(unit) == "active" for unit in STAGE_UNITS)
+                    and _stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
+                    "ERP stage original worker/channel units are not ready for ingress")
+
+        effect("restore-original-containers",
+               lambda: rollback(api, manifest, manifest_sha, command_sha,
+                                _stage_context=_STAGE_ROLLBACK_CONTEXT,
+                                _stage_before_frontend=prepare_original_ingress))
+        after = inventory(api)
+        check_preimage(manifest, after)
+        _stage_verify_restored_files(manifest, original)
+        require(all(_stage_unit_state(unit) == "active" for unit in STAGE_UNITS)
+                and _stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
+                "ERP stage restored services or v2 hold state differs")
+        current["phase"] = "confirmed"
+        current["result_sha256"] = digest(after)
+        current["legacy_preimages_verified"] = True
+        atomic_intent(path, current)
+        return stage_rollback_readback(api, manifest, manifest_sha, command_sha,
+                                       mode="stage-rollback")
+
+
+def stage_rollback_readback(api, manifest, manifest_sha, command_sha, *,
+                            mode="stage-rollback-readback"):
+    plan = validate_erp_stage_plan(manifest)
+    rollback_value = _stage_load_rollback(manifest, manifest_sha, command_sha)
+    require(rollback_value is not None, "ERP stage rollback intent unavailable")
+    current, current_sha = rollback_value
+    original, original_sha = _stage_load_intent(manifest, manifest_sha, command_sha)
+    require(current.get("phase") == "confirmed"
+            and current.get("original_stage_intent_sha256") == original_sha
+            and current.get("legacy_preimages_verified") is True,
+            "ERP stage rollback original outcome is not confirmed")
+    after = inventory(api)
+    check_preimage(manifest, after)
+    require(current.get("result_sha256") == digest(after),
+            "ERP stage rollback container result drifted")
+    _stage_verify_restored_files(manifest, original)
+    require(all(_stage_unit_state(unit) == "active" for unit in STAGE_UNITS)
+            and _stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
+            "ERP stage restored services or v2 hold state drifted")
+    images = check_images(api, manifest)
+    detail = {**_stage_base_detail(manifest, plan), "status": "rolled_back",
+              "ready": False, "mutation_performed": mode == "stage-rollback",
+              "rollback_intent_phase": "confirmed", "rollback_intent_sha256": current_sha,
+              "rollback_command_id": current["rollback_command_id"],
+              "original_stage_intent_sha256": original_sha,
+              "legacy_preimages_verified": True,
+              "drain_cancelled": current.get("kind") == "drain_cancellation"}
+    return receipt(mode, manifest, manifest_sha, command_sha,
+                   digest(manifest["containers"]), after, images,
+                   journal={"erp_stage": detail})
+
+
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=("preflight", "install", "rollback", "readback", "snapshot-journal", "journal-read", "runtime-read"))
+    parser.add_argument("mode", choices=("preflight", "install", "rollback", "readback", "snapshot-journal", "journal-read", "runtime-read", *sorted(STAGE_MODES)))
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--rollback-command-id")
+    parser.add_argument("--stage-intent-sha256")
     args = parser.parse_args()
+    require((args.mode == "stage-rollback" and args.rollback_command_id is not None
+             and args.stage_intent_sha256 is not None)
+            or (args.mode != "stage-rollback" and args.rollback_command_id is None
+                and args.stage_intent_sha256 is None),
+            "Only the signed stage rollback accepts its separate command and intent binding")
     require(os.geteuid() == 0, "Guest operator must run under sudo -n")
     manifest, manifest_sha, command_sha = load_manifest(args)
     if args.mode == "snapshot-journal":
@@ -762,7 +2337,16 @@ def main():
         print(json.dumps(runtime_read(manifest, manifest_sha, command_sha), sort_keys=True))
         return
     api = api_client()
-    if args.mode == "preflight":
+    if args.mode == "stage-rollback":
+        result = stage_rollback(api, manifest, manifest_sha, command_sha,
+                                rollback_command_id=args.rollback_command_id,
+                                stage_intent_sha256=args.stage_intent_sha256)
+    elif args.mode in STAGE_MODES:
+        handler = {"stage-preflight": stage_preflight, "stage": stage,
+                   "stage-readback": stage_readback, "stage-reconcile": stage_reconcile,
+                   "stage-rollback-readback": stage_rollback_readback}[args.mode]
+        result = handler(api, manifest, manifest_sha, command_sha)
+    elif args.mode == "preflight":
         before = inventory(api)
         before_sha = check_preimage(manifest, before)
         images = check_images(api, manifest)

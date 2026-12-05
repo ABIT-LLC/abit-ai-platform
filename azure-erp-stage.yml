@@ -1,0 +1,109 @@
+# Manual ERP-only deployment. Azure CI is verified separately by signed receipts.
+trigger: none
+pr: none
+parameters:
+  - name: expectedCommit
+    type: string
+  - name: releaseId
+    type: string
+  - name: manifestSha256
+    type: string
+  - name: action
+    type: string
+    default: preflight
+    values:
+      - prepare
+      - verify-preparation
+      - preflight
+      - stage
+      - verify
+      - rollback
+pool:
+  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+  demands:
+    - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+jobs:
+  - job: signed_erp_stage
+    timeoutInMinutes: 55
+    steps:
+      - checkout: self
+        clean: true
+        fetchDepth: 1
+        persistCredentials: false
+      - bash: |
+          set -euo pipefail
+          umask 077
+          test "$(id -un)" = 'jimran@abitcons.com'
+          test "$(Agent.Id)" = 258
+          [[ "$ERP_STAGE_EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$ERP_STAGE_RELEASE_ID" =~ ^[A-Za-z0-9_.-]{8,100}$ ]]
+          [[ "$ERP_STAGE_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(Build.SourceVersion)" = "$ERP_STAGE_EXPECTED_COMMIT"
+          test "$(git rev-parse HEAD)" = "$ERP_STAGE_EXPECTED_COMMIT"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          source_root=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          test "$(git -C "$source_root" rev-parse HEAD)" = "$ERP_STAGE_EXPECTED_COMMIT"
+          test -z "$(git -C "$source_root" status --porcelain=v1 --untracked-files=all)"
+          cmp deployment/abitdot-only-continuation-20261123/erp_stage_controller.py \
+            "$source_root/deployment/abitdot-only-continuation-20261123/erp_stage_controller.py"
+          cmp deployment/abitdot-only-continuation-20261123/erp_stage_artifact_prepare.py \
+            "$source_root/deployment/abitdot-only-continuation-20261123/erp_stage_artifact_prepare.py"
+          script=erp_stage_controller.py
+          case "$ERP_STAGE_ACTION" in
+            prepare) script=erp_stage_artifact_prepare.py; operation=--prepare-artifacts ;;
+            verify-preparation) script=erp_stage_artifact_prepare.py; operation=--verify-artifacts ;;
+            preflight) operation=--preflight-erp-stage ;;
+            stage) operation=--stage-erp ;;
+            verify) operation=--verify-erp-stage ;;
+            rollback) operation=--rollback-erp-stage ;;
+            *) exit 2 ;;
+          esac
+          evidence=/etc/abit-ai/orch21-release-trust
+          sudo -n /srv/abit-dev-linux/abit-ai/venv/bin/python -B \
+            "$source_root/deployment/abitdot-only-continuation-20261123/$script" \
+            --manifest "$evidence/erp-stage-$ERP_STAGE_RELEASE_ID.manifest.json" \
+            --manifest-sha256 "$ERP_STAGE_MANIFEST_SHA256" \
+            --receipts-dir "$evidence" --trust-dir "$evidence" \
+            --source-root "$source_root/backend/open_webui" \
+            --guest-operator-manifest-copy "$evidence/erp-stage-$ERP_STAGE_RELEASE_ID.guest.json" \
+            "$operation" > "$(Build.ArtifactStagingDirectory)/erp-stage-result.json"
+          python3 - <<'ERP_STAGE_RESULT'
+          import hashlib, json, os, pathlib
+          path = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'erp-stage-result.json'
+          raw = path.read_bytes()
+          data = json.loads(raw)
+          assert data['release_id'] == os.environ['ERP_STAGE_RELEASE_ID']
+          assert data['commit'] == os.environ['ERP_STAGE_EXPECTED_COMMIT']
+          assert data.get('v2_activation_performed', False) is False
+          result = {
+              'schema': 'abit.orch21.erp-stage-azure-result.v1',
+              'source_commit': os.environ['ERP_STAGE_EXPECTED_COMMIT'],
+              'release_id': os.environ['ERP_STAGE_RELEASE_ID'],
+              'manifest_sha256': os.environ['ERP_STAGE_MANIFEST_SHA256'],
+              'action': os.environ['ERP_STAGE_ACTION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'agent_id': int(os.environ['AGENT_ID']),
+              'result_sha256': hashlib.sha256(raw).hexdigest(),
+              'ready': data.get('ready', False),
+              'drain_required': data.get('drain_required', False),
+              'artifacts_prepared': data.get('artifacts_prepared', False),
+              'stage_completed': data.get('stage_completed', False),
+              'rollback_completed': data.get('rollback_completed', False),
+              'original_stage_confirmed': data.get('original_stage_confirmed', False),
+              'rollback_confirmed': data.get('rollback_confirmed', False),
+              'status': data.get('status'),
+              'v2_activation_performed': False,
+          }
+          path.with_name('erp-stage-summary.json').write_text(json.dumps(result, indent=2) + '\n')
+          print(json.dumps(result))
+          ERP_STAGE_RESULT
+        displayName: Execute the exact signed ERP operation once
+        env:
+          ERP_STAGE_EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+          ERP_STAGE_RELEASE_ID: ${{ parameters.releaseId }}
+          ERP_STAGE_MANIFEST_SHA256: ${{ parameters.manifestSha256 }}
+          ERP_STAGE_ACTION: ${{ parameters.action }}
+      - publish: $(Build.ArtifactStagingDirectory)
+        artifact: orch21-signed-erp-stage-evidence
+        displayName: Preserve the exact ERP deployment readback
+        condition: always()

@@ -328,7 +328,7 @@ jobs:
           raw = log.read_bytes()
           data = raw.decode()
           counts = re.findall(r'^Ran (\d+) tests? in ', data, re.M)
-          assert len(counts) == 1 and int(counts[0]) >= 312, 'ERP stage/recovery suite missing tests'
+          assert len(counts) == 1 and int(counts[0]) >= 443, 'ERP stage/recovery/completion suite missing tests'
           assert re.search(r'^OK$', data, re.M), 'ERP stage suite did not pass completely'
           assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', data, re.M)
           paths = [
@@ -348,6 +348,10 @@ jobs:
               'deployment/linux/abit-ai/agentic-gateway/erp_channel_v1_candidate_host_guard.py',
               'deployment/abitdot-only-continuation-20261123/test_erp_stage_recovery_controller.py',
               'deployment/abitdot-only-continuation-20261123/test_erp_postmigration_recovery_guest.py',
+              'deployment/abitdot-only-continuation-20261123/erp_stage_completion_controller.py',
+              'deployment/linux/abit-ai/erp_postmigration_completion_operator.py',
+              'deployment/abitdot-only-continuation-20261123/test_erp_stage_completion_controller.py',
+              'deployment/abitdot-only-continuation-20261123/test_erp_postmigration_completion_guest.py',
           ]
           modules = sorted(path.name for path in
                            (root / 'deployment/abitdot-only-continuation-20261123').glob('test_erp_*.py'))
@@ -357,6 +361,8 @@ jobs:
               'test_erp_stage_guest': 63,
               'test_erp_stage_prepare': 17,
               'test_erp_stage_recovery_controller': 81,
+              'test_erp_stage_completion_controller': 75,
+              'test_erp_postmigration_completion_guest': 56,
           }
           assert modules == sorted(name + '.py' for name in required_counts), modules
           observed_modules = re.findall(r'^test_[A-Za-z0-9_]+ \((test_erp_[A-Za-z0-9_]+)\.', data, re.M)

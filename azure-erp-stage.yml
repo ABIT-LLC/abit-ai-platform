@@ -21,6 +21,9 @@ parameters:
       - recovery-preflight
       - recover
       - recovery-verify
+      - completion-preflight
+      - complete-frontend
+      - completion-verify
 pool:
   name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
   demands:
@@ -63,15 +66,26 @@ jobs:
             recovery-preflight) script=erp_stage_recovery_controller.py; operation=--preflight-recovery ;;
             recover) script=erp_stage_recovery_controller.py; operation=--recover ;;
             recovery-verify) script=erp_stage_recovery_controller.py; operation=--verify-recovery ;;
+            completion-preflight) script=erp_stage_completion_controller.py; operation=--preflight-completion ;;
+            complete-frontend) script=erp_stage_completion_controller.py; operation=--complete-frontend ;;
+            completion-verify) script=erp_stage_completion_controller.py; operation=--verify-completion ;;
             *) exit 2 ;;
           esac
-          if [[ "$script" = erp_stage_recovery_controller.py ]]; then
+          if [[ "$script" = erp_stage_recovery_controller.py || "$script" = erp_stage_completion_controller.py ]]; then
             manifest_basename=erp-stage-recovery-$ERP_STAGE_RELEASE_ID-$ERP_STAGE_MANIFEST_SHA256.manifest.json
             for recovery_source in \
               deployment/abitdot-only-continuation-20261123/erp_stage_recovery_controller.py \
               deployment/abitdot-only-continuation-20261123/erp_stage_recovery_postcheck.py \
               deployment/linux/abit-ai/erp_postmigration_recovery_operator.py; do
               cmp "$recovery_source" "$source_root/$recovery_source"
+            done
+          fi
+          if [[ "$script" = erp_stage_completion_controller.py ]]; then
+            manifest_basename=erp-stage-completion-$ERP_STAGE_RELEASE_ID-$ERP_STAGE_MANIFEST_SHA256.manifest.json
+            for completion_source in \
+              deployment/abitdot-only-continuation-20261123/erp_stage_completion_controller.py \
+              deployment/linux/abit-ai/erp_postmigration_completion_operator.py; do
+              cmp "$completion_source" "$source_root/$completion_source"
             done
           fi
           evidence=/etc/abit-ai/orch21-release-trust
@@ -85,9 +99,9 @@ jobs:
             --guest-operator-manifest-copy "$evidence/erp-stage-$ERP_STAGE_RELEASE_ID.guest.json" \
             "$operation" > "$(Build.ArtifactStagingDirectory)/erp-stage-result.json" || {
               operation_status=$?
-              # A bounded recovery HELD receipt remains an actual failed outcome,
+              # A bounded HELD receipt remains an actual failed outcome,
               # while its JSON and summary are retained by the always publisher.
-              test "$script" = erp_stage_recovery_controller.py || exit "$operation_status"
+              [[ "$script" = erp_stage_recovery_controller.py || "$script" = erp_stage_completion_controller.py ]] || exit "$operation_status"
             }
           python3 - <<'ERP_STAGE_RESULT'
           import hashlib, json, os, pathlib
@@ -128,6 +142,36 @@ jobs:
                   'recovery_confirmed': data.get('recovery_confirmed', False),
                   'postdeployment_verified': data.get('postdeployment_verified', False),
                   'original_recovery_acknowledged': data.get('original_recovery_acknowledged', False),
+                  'mutation_performed': data['mutation_performed'],
+                  'v1_registration_proven': data.get('v1_registration_proven', False),
+                  'production_acceptance_proven': False,
+              })
+          if os.environ['ERP_STAGE_ACTION'] in {'completion-preflight', 'complete-frontend', 'completion-verify'}:
+              assert data['manifest_sha256'] == os.environ['ERP_STAGE_MANIFEST_SHA256']
+              assert data['original_stage_confirmed'] is False
+              assert data['prior_recovery_confirmed'] is False
+              assert data['prefix_replayed'] is False
+              assert data['production_acceptance_proven'] is False
+              assert type(data['mutation_dispatched']) is bool
+              assert type(data['mutation_outcome_unknown']) is bool
+              assert data['mutation_performed'] is None or type(data['mutation_performed']) is bool
+              if data['mutation_performed'] is None:
+                  assert data['mutation_dispatched'] is True and data['mutation_outcome_unknown'] is True
+              if os.environ['ERP_STAGE_ACTION'] != 'complete-frontend':
+                  assert data['mutation_performed'] is False
+                  assert data['mutation_dispatched'] is False and data['mutation_outcome_unknown'] is False
+              result.update({
+                  'command_id': data['command_id'],
+                  'recovery_command_id': data['recovery_command_id'],
+                  'completion_command_id': data['completion_command_id'],
+                  'authorization_sha256': data['authorization_sha256'],
+                  'completion_completed': data.get('completion_completed', False),
+                  'completion_confirmed': data['completion_confirmed'],
+                  'prior_recovery_confirmed': False,
+                  'postdeployment_verified': data.get('postdeployment_verified', False),
+                  'prefix_replayed': False,
+                  'mutation_dispatched': data['mutation_dispatched'],
+                  'mutation_outcome_unknown': data['mutation_outcome_unknown'],
                   'mutation_performed': data['mutation_performed'],
                   'v1_registration_proven': data.get('v1_registration_proven', False),
                   'production_acceptance_proven': False,

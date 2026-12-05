@@ -328,7 +328,9 @@ jobs:
           raw = log.read_bytes()
           data = raw.decode()
           counts = re.findall(r'^Ran (\d+) tests? in ', data, re.M)
-          assert len(counts) == 1 and int(counts[0]) >= 443, 'ERP stage/recovery/completion suite missing tests'
+          reconciliation_minimum = 65  # Final reviewed reconciliation regression inventory.
+          assert type(reconciliation_minimum) is int and reconciliation_minimum > 0, 'reconciliation count is unbound'
+          assert len(counts) == 1 and int(counts[0]) >= 443 + reconciliation_minimum, 'ERP stage/recovery/completion/reconciliation suite missing tests'
           assert re.search(r'^OK$', data, re.M), 'ERP stage suite did not pass completely'
           assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', data, re.M)
           paths = [
@@ -352,6 +354,8 @@ jobs:
               'deployment/linux/abit-ai/erp_postmigration_completion_operator.py',
               'deployment/abitdot-only-continuation-20261123/test_erp_stage_completion_controller.py',
               'deployment/abitdot-only-continuation-20261123/test_erp_postmigration_completion_guest.py',
+              'deployment/abitdot-only-continuation-20261123/erp_stage_completion_reconcile_controller.py',
+              'deployment/abitdot-only-continuation-20261123/test_erp_stage_completion_reconcile_controller.py',
           ]
           modules = sorted(path.name for path in
                            (root / 'deployment/abitdot-only-continuation-20261123').glob('test_erp_*.py'))
@@ -363,6 +367,7 @@ jobs:
               'test_erp_stage_recovery_controller': 81,
               'test_erp_stage_completion_controller': 75,
               'test_erp_postmigration_completion_guest': 56,
+              'test_erp_stage_completion_reconcile_controller': reconciliation_minimum,
           }
           assert modules == sorted(name + '.py' for name in required_counts), modules
           observed_modules = re.findall(r'^test_[A-Za-z0-9_]+ \((test_erp_[A-Za-z0-9_]+)\.', data, re.M)

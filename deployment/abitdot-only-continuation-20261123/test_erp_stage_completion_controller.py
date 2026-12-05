@@ -1306,14 +1306,17 @@ class CompletionReceiptTests(CompletionCase):
         self.denied(lambda: self.check(bad, "preflight"))
 
     def test_preflight_and_final_require_current_worker_and_registration_proof(self):
-        for mode in ("preflight", "verify"):
-            baseline = self.actions.receipt(mode, self.actions.request)
-            bad = copy.deepcopy(baseline)
-            bad["detail"]["native_governance"] = None
-            self.denied(lambda: self.check(bad, mode))
-            bad = copy.deepcopy(baseline)
-            bad["detail"]["native_governance"]["worker_observed_at_unix"] = int(time.time())-121
-            self.denied(lambda: self.check(bad, mode))
+        now = int(time.time())
+        with patch.object(completion.time, "time", return_value=now):
+            for mode in ("preflight", "verify"):
+                baseline = self.actions.receipt(mode, self.actions.request)
+                bad = copy.deepcopy(baseline)
+                bad["detail"]["native_governance"] = None
+                self.denied(lambda: self.check(bad, mode))
+                bad = copy.deepcopy(baseline)
+                bad["detail"]["native_governance"]["worker_observed_at_unix"] = (
+                    now - release.ERP_WORKER_READBACK_MAX_AGE_SECONDS - 1)
+                self.denied(lambda: self.check(bad, mode))
 
     def test_both_sites_final_configuration_and_all_old_containers_are_preserved(self):
         baseline = self.actions.receipt("preflight", self.actions.request)

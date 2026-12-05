@@ -3,7 +3,8 @@ from __future__ import annotations
 
 import base64
 import copy
-from contextlib import contextmanager
+from datetime import datetime, timezone
+from contextlib import contextmanager, redirect_stdout
 import hashlib
 import io
 import importlib.util
@@ -11,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import sys
 import tarfile
 import tempfile
 import types
@@ -42,13 +44,14 @@ def request():
         "guard_candidate_sha256": guest.NEW_GUARD_SHA,
         "guard_candidate_base64": base64.b64encode(GUARD).decode(),
         "authorization_sha256": "a" * 64,
+        "authorization_expires_at_unix": 2000000000,
     }
 
 
 class ContractTests(unittest.TestCase):
     def test_exact_request_and_actual_guard_pin(self):
         value = request()
-        self.assertEqual(len(value), 13)
+        self.assertEqual(len(value), 14)
         self.assertEqual(set(value), guest.REQUEST_KEYS)
         self.assertEqual(guest.validate_request(value), GUARD)
         self.assertEqual(len(GUARD), 8526)
@@ -108,6 +111,7 @@ class MemoryRuntime(guest.Runtime):
     """Exercise the actual finite driver/effect journal with in-memory boundaries."""
     def __init__(self, value=None, guard=None):
         self.request = value or request()
+        self.capture_authorization()
         self.guard = guard or GUARD
         self.check_code = "BOOTSTRAP"
         self.phase = "unopened"
@@ -214,7 +218,7 @@ class MemoryRuntime(guest.Runtime):
 class DriverTests(unittest.TestCase):
     def run_driver(self, runtime, mode):
         with patch.object(guest, "Runtime", return_value=runtime):
-            return guest.recovery(request(), mode)
+            return guest.recovery(runtime.request, mode)
 
     def test_preflight_only_observes_and_does_not_open_recovery(self):
         runtime = MemoryRuntime()
@@ -770,6 +774,425 @@ class ArchiveInventoryTests(unittest.TestCase):
             "sha256": guest.OLD_GUARD_SHA, "uid": 0, "gid": 0, "mode": 0o600, "verified": True})
         runtime = MemoryRuntime()
         self.assertEqual(runtime.intent_identity()["guard_backup"], value)
+
+
+
+class Clock:
+    def __init__(self):
+        self.wall = 1700000000.0
+        self.mono = 100.0
+        self.sleeps = []
+
+    def advance(self, seconds):
+        self.wall += seconds
+        self.mono += seconds
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.advance(seconds)
+
+    @contextmanager
+    def installed(self):
+        with patch.object(guest.time, "time", side_effect=lambda: self.wall), \
+             patch.object(guest.time, "monotonic", side_effect=lambda: self.mono), \
+             patch.object(guest.time, "sleep", side_effect=self.sleep):
+            yield self
+
+
+def timed_runtime(clock, probe, *, expires_in=3600):
+    runtime = object.__new__(guest.Runtime)
+    runtime.request = {**request(), "authorization_expires_at_unix": int(clock.wall + expires_in)}
+    runtime.capture_authorization()
+    runtime.manifest = {}
+    runtime.op = types.SimpleNamespace(
+        _StageWorkerPending=original._StageWorkerPending,
+        _stage_native_readback=probe)
+    return runtime
+
+
+class HeartbeatLeaseTests(unittest.TestCase):
+    def test_delivered_expiry_is_a_strict_bounded_integer(self):
+        for value in (True, False, None, 0, -1, 1.5, "2000000000", 2 ** 63):
+            with self.subTest(value=value), self.assertRaisesRegex(
+                    guest.CheckFailure, "RECOVERY_AUTHORIZATION_EXPIRY"):
+                guest.validate_request({**request(), "authorization_expires_at_unix": value})
+
+    def test_fresh_first_observation_never_sleeps_or_mutates(self):
+        clock, calls = Clock(), []
+        with clock.installed():
+            def probe(*args, **kwargs):
+                calls.append((args, kwargs))
+                return {"worker_count": 1, "heartbeat": int(clock.wall)}
+            runtime = timed_runtime(clock, probe)
+            value = runtime.wait_native_worker()
+        self.assertEqual(value["worker_count"], 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0][0], guest.NEW_IDS["backend"])
+        self.assertEqual(calls[0][1], {"require_worker": True})
+        self.assertEqual(clock.sleeps, [])
+
+    def test_only_original_pending_is_retried_until_natural_freshness(self):
+        clock, calls = Clock(), []
+        with clock.installed():
+            def probe(*args, **kwargs):
+                calls.append(clock.mono)
+                if len(calls) < 3:
+                    raise original._StageWorkerPending("stale")
+                return {"worker_count": 1}
+            runtime = timed_runtime(clock, probe)
+            self.assertEqual(runtime.wait_native_worker(), {"worker_count": 1})
+        self.assertEqual(calls, [100.0, 105.0, 110.0])
+        self.assertEqual(clock.sleeps, [5, 5])
+
+    def test_generic_native_validation_error_is_immediate_and_not_retried(self):
+        clock, calls = Clock(), []
+        with clock.installed():
+            def probe(*args, **kwargs):
+                calls.append(clock.mono)
+                raise RuntimeError("dependency mismatch")
+            runtime = timed_runtime(clock, probe)
+            with self.assertRaisesRegex(RuntimeError, "dependency mismatch"):
+                runtime.wait_native_worker()
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(clock.sleeps, [])
+
+    def test_permanent_pending_stops_at_450_monotonic_seconds(self):
+        clock, calls = Clock(), []
+        with clock.installed():
+            def probe(*args, **kwargs):
+                calls.append(clock.mono)
+                raise original._StageWorkerPending("stale")
+            runtime = timed_runtime(clock, probe)
+            with self.assertRaisesRegex(guest.CheckFailure, "NATIVE_WORKER_HEARTBEAT_TIMEOUT"):
+                runtime.wait_native_worker()
+        self.assertEqual(clock.mono, 550.0)
+        self.assertEqual(len(calls), 90)
+        self.assertTrue(all(0 < value <= 5 for value in clock.sleeps))
+        self.assertEqual(guest.NATIVE_WORKER_POLL_SECONDS, 450)
+
+    def test_90_second_probe_overrun_cannot_admit_a_late_fresh_reply(self):
+        clock, calls = Clock(), []
+        with clock.installed():
+            def probe(*args, **kwargs):
+                calls.append(clock.mono)
+                clock.advance(90)
+                if len(calls) < 5:
+                    raise original._StageWorkerPending("stale")
+                return {"worker_count": 1}
+            runtime = timed_runtime(clock, probe)
+            with self.assertRaisesRegex(guest.CheckFailure, "NATIVE_WORKER_HEARTBEAT_TIMEOUT"):
+                runtime.wait_native_worker()
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(clock.mono, 570.0)
+        self.assertEqual(clock.sleeps, [5, 5, 5, 5])
+
+    def test_expiry_during_wait_stops_before_another_probe(self):
+        clock, calls = Clock(), []
+        with clock.installed():
+            def probe(*args, **kwargs):
+                calls.append(clock.mono)
+                raise original._StageWorkerPending("stale")
+            runtime = timed_runtime(clock, probe, expires_in=6)
+            with self.assertRaisesRegex(guest.CheckFailure, "RECOVERY_AUTHORIZATION_EXPIRED"):
+                runtime.wait_native_worker()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(clock.sleeps, [5, 1])
+
+    def test_expiry_during_probe_rejects_even_a_fresh_reply(self):
+        clock = Clock()
+        with clock.installed():
+            def probe(*args, **kwargs):
+                clock.advance(7)
+                return {"worker_count": 1}
+            runtime = timed_runtime(clock, probe, expires_in=6)
+            with self.assertRaisesRegex(guest.CheckFailure, "RECOVERY_AUTHORIZATION_EXPIRED"):
+                runtime.wait_native_worker()
+
+    def test_monotonic_capture_prevents_wall_clock_rollback_extension(self):
+        clock = Clock()
+        with clock.installed():
+            runtime = timed_runtime(clock, lambda *a, **k: {}, expires_in=10)
+            clock.advance(11)
+            clock.wall -= 1000
+            with self.assertRaisesRegex(guest.CheckFailure, "RECOVERY_AUTHORIZATION_EXPIRED"):
+                runtime.authorization_fresh()
+
+    def test_absolute_clock_expiry_blocks_even_before_monotonic_budget(self):
+        clock = Clock()
+        with clock.installed():
+            runtime = timed_runtime(clock, lambda *a, **k: {}, expires_in=10)
+            clock.wall += 11
+            with self.assertRaisesRegex(guest.CheckFailure, "RECOVERY_AUTHORIZATION_EXPIRED"):
+                runtime.authorization_fresh()
+
+    def test_expired_entry_returns_held_before_runtime_construction(self):
+        clock = Clock()
+        with clock.installed(), patch.object(guest, "Runtime") as runtime:
+            value = {**request(), "authorization_expires_at_unix": int(clock.wall)}
+            for mode in ("preflight", "recover"):
+                result = guest.recovery(value, mode)
+                self.assertEqual(result["status"], "held")
+                self.assertEqual(result["detail"]["check_code"], "RECOVERY_AUTHORIZATION_EXPIRED")
+            runtime.assert_not_called()
+
+    def test_wait_timeout_in_real_driver_opens_no_intent_or_effect(self):
+        clock = Clock()
+        with clock.installed():
+            runtime = MemoryRuntime({**request(), "authorization_expires_at_unix": int(clock.wall + 3600)})
+            runtime.manifest = {}
+            def pending(*args, **kwargs):
+                raise original._StageWorkerPending("stale")
+            runtime.op = types.SimpleNamespace(_StageWorkerPending=original._StageWorkerPending,
+                                              _stage_native_readback=pending)
+            runtime.proof = lambda **kwargs: runtime.wait_native_worker()
+            with patch.object(guest, "Runtime", return_value=runtime):
+                result = guest.recovery(runtime.request, "recover")
+        self.assertEqual(result["detail"]["check_code"], "NATIVE_WORKER_HEARTBEAT_TIMEOUT")
+        self.assertEqual(runtime.writes, [])
+        self.assertEqual(runtime.mutations, [])
+        self.assertIsNone(runtime.persisted)
+
+    def test_expiry_after_slow_preconditions_opens_no_intent(self):
+        clock = Clock()
+        with clock.installed():
+            runtime = MemoryRuntime({**request(), "authorization_expires_at_unix": int(clock.wall + 10)})
+            def proof(**kwargs):
+                clock.advance(11)
+                return {}
+            runtime.proof = proof
+            with patch.object(guest, "Runtime", return_value=runtime):
+                result = guest.recovery(runtime.request, "recover")
+        self.assertEqual(result["detail"]["check_code"], "RECOVERY_AUTHORIZATION_EXPIRED")
+        self.assertEqual(runtime.writes, [])
+        self.assertEqual(runtime.mutations, [])
+
+    def test_expiry_during_original_bindings_prevents_first_intent_write(self):
+        clock, writes = Clock(), []
+        with clock.installed():
+            runtime = timed_runtime(clock, lambda *a, **k: {}, expires_in=10)
+            runtime.locked = True
+            runtime.intent = {"phase": "prepared"}
+            runtime.original_bindings = lambda: clock.advance(11)
+            runtime.op.atomic_intent = lambda *a, **k: writes.append((a, k))
+            with self.assertRaisesRegex(guest.CheckFailure, "RECOVERY_AUTHORIZATION_EXPIRED"):
+                runtime.write_intent(first=True)
+        self.assertEqual(writes, [])
+
+    def test_expired_authority_does_not_suppress_completed_effect_audit_write(self):
+        clock, writes = Clock(), []
+        with clock.installed():
+            runtime = timed_runtime(clock, lambda *a, **k: {}, expires_in=10)
+            runtime.locked = True
+            before = b'{"phase":"before:replace-guard"}'
+            runtime.intent = {"phase": "after:replace-guard"}
+            after = guest.canonical(runtime.intent)
+            runtime.intent_sha = guest.sha(before)
+            runtime.original_bindings = lambda: None
+            runtime.op.atomic_intent = lambda *a, **k: writes.append((a, k))
+            clock.advance(11)
+            with patch.object(guest, "regular", side_effect=[(before, None), (after, None)]):
+                runtime.write_intent()
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(runtime.phase, "after:replace-guard")
+        self.assertEqual(runtime.intent_sha, guest.sha(after))
+
+    def test_expiry_after_before_effect_marker_blocks_first_effect(self):
+        clock = Clock()
+        with clock.installed():
+            runtime = MemoryRuntime({**request(), "authorization_expires_at_unix": int(clock.wall + 10)})
+            persist = runtime.write_intent
+            def write_intent(**kwargs):
+                persist(**kwargs)
+                if runtime.phase == "before:replace-guard":
+                    clock.advance(11)
+            runtime.write_intent = write_intent
+            with patch.object(guest, "Runtime", return_value=runtime):
+                result = guest.recovery(runtime.request, "recover")
+        self.assertEqual(result["detail"]["check_code"], "RECOVERY_AUTHORIZATION_EXPIRED")
+        self.assertEqual(runtime.phase, "before:replace-guard")
+        self.assertEqual(runtime.mutations, [])
+
+    def test_completed_effect_evidence_survives_expiry_but_next_effect_is_blocked(self):
+        clock = Clock()
+        with clock.installed():
+            runtime = MemoryRuntime({**request(), "authorization_expires_at_unix": int(clock.wall + 10)})
+            with runtime.lock():
+                runtime.open_intent()
+                def effect():
+                    runtime.mutations.append("replace-guard")
+                    clock.advance(11)
+                runtime.effect("replace-guard", effect)
+                self.assertEqual(runtime.persisted["phase"], "after:replace-guard")
+                self.assertEqual(runtime.persisted["effects"], ["replace-guard"])
+                with self.assertRaisesRegex(guest.CheckFailure, "RECOVERY_AUTHORIZATION_EXPIRED"):
+                    runtime.effect("start-unit:" + guest.V1, lambda: self.fail("expired effect"))
+        self.assertEqual(runtime.mutations, ["replace-guard"])
+
+    def test_expiry_after_unit_preimage_read_blocks_systemctl_start(self):
+        clock, starts = Clock(), []
+        with clock.installed():
+            runtime = timed_runtime(clock, lambda *a, **k: {}, expires_in=10)
+            runtime.locked = True
+            runtime.op._stage_run = lambda *a, **k: starts.append((a, k))
+            def state(unit):
+                clock.advance(11)
+                return {"ActiveState": "failed", "MainPID": "0"}
+            runtime.unit_state = state
+            with self.assertRaisesRegex(guest.CheckFailure, "RECOVERY_AUTHORIZATION_EXPIRED"):
+                runtime.start_unit(guest.V1)
+        self.assertEqual(starts, [])
+
+    def test_expiry_after_container_preimage_read_blocks_docker_start(self):
+        clock, starts = Clock(), []
+        with clock.installed():
+            runtime = timed_runtime(clock, lambda *a, **k: {}, expires_in=10)
+            runtime.locked = True
+            runtime.op.NAMES, runtime.op.IMAGE_ROLE = original.NAMES, original.IMAGE_ROLE
+            runtime.images = {"frontend": {"guest_image_id": "sha256:" + "f" * 64}}
+            def inspect(identity):
+                clock.advance(11)
+                return {"Id": identity, "Name": "/" + original.NAMES["frontend"],
+                        "State": {"Running": False}, "Image": "sha256:" + "f" * 64}
+            runtime.api = types.SimpleNamespace(inspect_container=inspect, start=starts.append)
+            with self.assertRaisesRegex(guest.CheckFailure, "RECOVERY_AUTHORIZATION_EXPIRED"):
+                runtime.start_container("frontend")
+        self.assertEqual(starts, [])
+
+    def test_historical_verify_after_expiry_is_read_only_and_still_proves_fresh_state(self):
+        clock = Clock()
+        with clock.installed():
+            value = {**request(), "authorization_expires_at_unix": int(clock.wall - 1)}
+            runtime = MemoryRuntime(value)
+            runtime.running.add("frontend")
+            runtime.persisted = {**runtime.intent_identity(), "phase": "confirmed",
+                                 "effects": list(guest.EFFECTS), "completion_sha256": "d" * 64}
+            with patch.object(guest, "Runtime", return_value=runtime):
+                result = guest.recovery(value, "verify")
+            self.assertEqual(result["status"], "confirmed")
+            self.assertIn("proof-final", runtime.calls)
+            self.assertEqual(runtime.writes, [])
+            self.assertEqual(runtime.mutations, [])
+            runtime.op = types.SimpleNamespace(
+                _StageWorkerPending=original._StageWorkerPending,
+                _stage_native_readback=lambda *a, **k: {"worker_count": 1})
+            runtime.manifest = {}
+            self.assertEqual(runtime.wait_native_worker(), {"worker_count": 1})
+            with self.assertRaisesRegex(guest.CheckFailure, "HISTORICAL_VERIFY_READ_ONLY"):
+                runtime.authorize_effect()
+
+    def test_original_probe_keeps_exact_120_second_age_and_30_second_future_boundaries(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as directory, clock.installed():
+            package = Path(directory)
+            hashes = {}
+            for name in ("agentic_control.py", "agentic_assignment_trigger.py", "hooks.py"):
+                raw = ("fixture:" + name).encode()
+                (package / name).write_bytes(raw)
+                hashes[name] = guest.sha(raw)
+            for age, accepted in ((120, True), (121, False), (-30, True), (-31, False)):
+                heartbeat = datetime.fromtimestamp(clock.wall - age, timezone.utc)
+                raw = {b"queues": b"fixture:agentic-governance",
+                       b"last_heartbeat": heartbeat.isoformat().encode()}
+                redis = types.SimpleNamespace(smembers=lambda _: {b"rq:worker:fixture"},
+                    hgetall=lambda _: raw)
+                frappe = types.ModuleType("frappe")
+                frappe.init = lambda **kwargs: None
+                frappe.connect = lambda: None
+                frappe.destroy = lambda: None
+                frappe.conf = {"workers": {"agentic-governance": {"timeout": 600}}}
+                frappe.local = types.SimpleNamespace(site="erp.abit.ai")
+                frappe.db = types.SimpleNamespace(exists=lambda *a: True, rollback=lambda: None)
+                frappe.get_installed_apps = lambda: ["abit_ai_assistant"]
+                app = types.ModuleType("abit_ai_assistant")
+                app.__file__ = str(package / "__init__.py")
+                bg = types.ModuleType("frappe.utils.background_jobs")
+                bg.get_queue = lambda _: types.SimpleNamespace(
+                    name="fixture:agentic-governance", connection=redis)
+                bg.get_queues_timeout = lambda: {"agentic-governance": 600}
+                bg.generate_qname = lambda _: "fixture:agentic-governance"
+                rq_utils = types.ModuleType("rq.utils")
+                rq_utils.utcparse = lambda value: datetime.fromisoformat(value.replace("Z", "+00:00"))
+                modules = {"frappe": frappe, "abit_ai_assistant": app,
+                           "frappe.utils": types.ModuleType("frappe.utils"),
+                           "frappe.utils.background_jobs": bg,
+                           "rq": types.ModuleType("rq"), "rq.utils": rq_utils}
+                def run(*args, **kwargs):
+                    output = io.StringIO()
+                    with patch.dict(sys.modules, modules), redirect_stdout(output):
+                        exec(compile(original._STAGE_NATIVE_PROBE, "<original-native-probe>", "exec"), {})
+                    return {"returncode": 0, "stdout": output.getvalue().encode(), "stderr": b""}
+                with self.subTest(age=age), patch.object(original, "_stage_run", side_effect=run), \
+                     patch.object(original, "validate_erp_stage_plan", return_value={"native_source_sha256": hashes}):
+                    if accepted:
+                        self.assertEqual(original._stage_native_readback("fixture", {}, require_worker=True)["worker_count"], 1)
+                    else:
+                        with self.assertRaises(original._StageWorkerPending):
+                            original._stage_native_readback("fixture", {}, require_worker=True)
+        self.assertEqual(guest.sha((ROOT / "erp_eight_service_operator.py").read_bytes()), guest.OPERATOR_SHA)
+
+
+class ExpiringTargetWriteTests(unittest.TestCase):
+    def fixture(self, clock, folder):
+        runtime = timed_runtime(clock, lambda *a, **k: {}, expires_in=10)
+        runtime.locked = True
+        runtime.op.STAGE_SITES = Path(folder) / "sites"
+        runtime.op._stage_open_parent = original._stage_open_parent
+        path = Path(folder) / "guard.py"
+        path.write_bytes(b"retained-preimage\n")
+        path.chmod(0o644)
+        return runtime, path
+
+    def test_scoped_atomic_replacement_preserves_original_cas_and_custody(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as folder, clock.installed():
+            runtime, path = self.fixture(clock, folder)
+            with patch.object(guest, "GUARD_PATH", path):
+                runtime.target_write(path, b"approved-candidate\n", uid=os.getuid(), gid=os.getgid(),
+                                     mode=0o644, expected_sha=guest.sha(b"retained-preimage\n"))
+            self.assertEqual(path.read_bytes(), b"approved-candidate\n")
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+            self.assertEqual(list(Path(folder).iterdir()), [path])
+
+    def test_expiry_after_either_internal_preimage_read_preserves_original_and_removes_only_own_temp(self):
+        for expire_after_read in (1, 2):
+            clock = Clock()
+            with self.subTest(expire_after_read=expire_after_read), \
+                 tempfile.TemporaryDirectory() as folder, clock.installed():
+                runtime, path = self.fixture(clock, folder)
+                before = path.stat()
+                real_read = os.read
+                completed_reads = []
+                def read(fd, count):
+                    raw = real_read(fd, count)
+                    if raw == b"":
+                        completed_reads.append(fd)
+                        if len(completed_reads) == expire_after_read:
+                            clock.advance(11)
+                    return raw
+                with patch.object(guest, "GUARD_PATH", path), \
+                     patch.object(guest.os, "read", side_effect=read), \
+                     patch.object(guest.os, "replace") as replace:
+                    with self.assertRaisesRegex(guest.CheckFailure, "RECOVERY_AUTHORIZATION_EXPIRED"):
+                        runtime.target_write(path, b"approved-candidate\n", uid=os.getuid(), gid=os.getgid(),
+                                             mode=0o644, expected_sha=guest.sha(b"retained-preimage\n"))
+                    replace.assert_not_called()
+                self.assertEqual(path.read_bytes(), b"retained-preimage\n")
+                self.assertEqual((path.stat().st_dev, path.stat().st_ino), (before.st_dev, before.st_ino))
+                self.assertEqual(list(Path(folder).iterdir()), [path])
+
+    def test_changed_preimage_or_unscoped_target_is_never_replaced(self):
+        clock = Clock()
+        with tempfile.TemporaryDirectory() as folder, clock.installed():
+            runtime, path = self.fixture(clock, folder)
+            with patch.object(guest, "GUARD_PATH", path):
+                with self.assertRaisesRegex(guest.CheckFailure, "RECOVERY_TARGET_PREIMAGE"):
+                    runtime.target_write(path, b"candidate\n", uid=os.getuid(), gid=os.getgid(),
+                                         mode=0o644, expected_sha="f" * 64)
+                with self.assertRaisesRegex(guest.CheckFailure, "RECOVERY_TARGET_SCOPE"):
+                    runtime.target_write(Path(folder) / "other", b"x", uid=os.getuid(), gid=os.getgid(),
+                                         mode=0o644, expected_sha="f" * 64)
+            self.assertEqual(path.read_bytes(), b"retained-preimage\n")
+            self.assertEqual(list(Path(folder).iterdir()), [path])
 
 
 if __name__ == "__main__":

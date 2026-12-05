@@ -73,6 +73,8 @@ SAFETY_KEYS = frozenset(("stage_replayed", "migration_replayed",
     "search_index_replayed", "containers_replaced", "original_journals_modified", "v2_activated"))
 APPROVED_RECOVERY = None
 MAX_AUTH_SECONDS = 3600
+READ_ONLY_GUEST_TIMEOUT_SECONDS = 900
+RECOVERY_GUEST_TIMEOUT_SECONDS = 2100
 
 def require(condition, detail):
     if not condition:
@@ -222,7 +224,7 @@ def load_recovery_manifest(path, expected_sha256, source_root):
             and RECOVERY_ID.fullmatch(value["recovery_command_id"])
             and value["recovery_command_id"] != ORIGINAL_COMMAND,
             "distinct postmigration recovery manifest required")
-    require(path.name == "erp-stage-recovery-" + ORIGINAL_RELEASE + ".manifest.json",
+    require(path.name == "erp-stage-recovery-" + ORIGINAL_RELEASE + "-" + digest + ".manifest.json",
             "recovery manifest filename differs")
     worktree = value.get("worktree")
     require(type(worktree) is dict and set(worktree) == {"head", "dirty"}
@@ -445,6 +447,14 @@ def _history(directory, manifest, digest, commit):
 def _delivered_request(manifest, authorization):
     request = dict(manifest["guest_request"])
     request["authorization_sha256"] = authorization["envelope_sha256"]["release_approval"]
+    receipts = authorization.get("receipts")
+    require(type(receipts) is dict and set(receipts) == set(ROLES)
+            and all(type(row) is dict for row in receipts.values()),
+            "recovery deadline requires all six verified receipts")
+    expiries = [receipts[role].get("expires_at_unix") for role in ROLES]
+    require(all(type(value) is int and value > 0 for value in expiries),
+            "recovery authorization expiration is invalid")
+    request["authorization_expires_at_unix"] = min(expiries)
     require(len(release.canonical_json(request)) <= 65536, "recovery request exceeds bound")
     return request
 
@@ -501,7 +511,9 @@ class FixedRecoveryActions:
                 "fixed recovery SSH route changed")
         command = self.route._ssh_argv("sudo -n python3 -B -")
         result = subprocess.run(command, input=_bootstrap(program, request, mode),
-                                capture_output=True, timeout=900 if mode == "recover" else 300,
+                                capture_output=True,
+                                timeout=(RECOVERY_GUEST_TIMEOUT_SECONDS if mode == "recover"
+                                         else READ_ONLY_GUEST_TIMEOUT_SECONDS),
                                 check=False)
         if result.returncode != 0 or result.stderr or len(result.stdout) > 262144:
             raise RecoveryBlocked("guest recovery outcome unknown; returncode=" +
@@ -830,7 +842,16 @@ def recover_erp_stage(manifest_path, expected_sha256, receipts_dir, trust_dir, s
             "recovery already has an original attempt; reconcile without replay")
     require(actions.read_primary() == m["old_primary_identity"], "Core identity changed before recovery")
     before = actions.guest_call("preflight", request)
-    _confirm_guest(before, m, request, old, guest, "preflight")
+    _confirm_guest(before, m, request, old, guest, "preflight", allow_held=True)
+    if before["status"] == "held":
+        require(actions.read_primary() == m["old_primary_identity"],
+                "Core identity changed during held recovery preflight")
+        result = _result(m, digest, commit, status="held", mutation=False,
+                         confirmed=False, observation=before)
+        result.update(ready=False, recovery_completed=False,
+                      authorization_sha256=request["authorization_sha256"],
+                      guest_preflight_sha256=hashed(before))
+        return result
     fresh = verify_recovery_authorization(m, digest, commit, receipts_dir, trust_dir)
     require(fresh == auth, "recovery authority changed before dispatch")
     _load_original_lineage(m, source_root)

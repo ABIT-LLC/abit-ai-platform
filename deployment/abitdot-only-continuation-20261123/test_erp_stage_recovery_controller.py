@@ -357,7 +357,6 @@ class RecoveryFixture:
                     "native_erp_deployment", "old_primary_identity",
                     "ssh_config_sha256", "release_authorization"):
             self.manifest[key] = copy.deepcopy(self.original[key])
-        self.manifest_path = self.receipts_dir / ("erp-stage-recovery-" + self.release_id + ".manifest.json")
         self.write_manifest()
         self.receipts = {}
         policy = self.manifest["release_authorization"]["signoff_policy"]
@@ -400,8 +399,11 @@ class RecoveryFixture:
         self.seal_all()
 
     def write_manifest(self):
-        private_write(self.manifest_path, canonical(self.manifest))
-        self.manifest_sha = digest(self.manifest_path.read_bytes())
+        raw = canonical(self.manifest)
+        self.manifest_sha = digest(raw)
+        self.manifest_path = self.receipts_dir / (
+            "erp-stage-recovery-" + self.release_id + "-" + self.manifest_sha + ".manifest.json")
+        private_write(self.manifest_path, raw)
 
     def receipt_path(self, role):
         return recovery._receipt_path(self.receipts_dir, self.recovery_command_id, role)
@@ -816,6 +818,7 @@ class RecoveryAuthorizationTests(unittest.TestCase):
         original = copy.deepcopy(f.manifest["guest_request"])
         changes = [
             {**original, "authorization_sha256": "0" * 64},
+            {**original, "authorization_expires_at_unix": f.now + 3600},
             {**original, "original_stage_intent_sha256": "0" * 64},
             {**original, "original_install_intent_sha256": "0" * 64},
             {**original, "guard_preimage_sha256": "0" * 64},
@@ -1042,10 +1045,20 @@ class RecoveryAuthorizationTests(unittest.TestCase):
         f = self.fixture
         self.run_recovery()
         raw = self.recovery_journal().read_bytes()
+        original_request = copy.deepcopy(self.actions.call_requests[0])
+        deadline = original_request["authorization_expires_at_unix"]
+        self.assertEqual(len(original_request), 14)
+        self.assertEqual(deadline, min(row["expires_at_unix"] for row in f.receipts.values()))
         with patch.object(recovery.time, "time", return_value=f.now + 4000):
             result = self.read_recovery()
         self.assertTrue(result["recovery_confirmed"])
         self.assertFalse(result["mutation_performed"])
+        self.assertLess(deadline, f.now + 4000)
+        self.assertTrue(all(request == original_request for request in self.actions.call_requests))
+        grant = next(json.loads(line) for line in raw.splitlines()
+                     if json.loads(line).get("phase") == "recovery_authorized")
+        self.assertEqual(grant["request_sha256"], digest(canonical(original_request)))
+        self.assertEqual(result["guest_receipt"]["request_sha256"], grant["request_sha256"])
         self.assertEqual(self.actions.calls.count("recover"), 1)
         self.assertEqual(self.recovery_journal().read_bytes(), raw)
 
@@ -1286,6 +1299,249 @@ class RecoveryAuthorizationTests(unittest.TestCase):
         self.assertEqual(actions.calls, [])
         self.assertFalse(self.recovery_journal().exists())
 
+    def test_delivered_deadline_is_the_minimum_of_all_six_verified_receipts(self):
+        f = self.fixture
+        original_request = copy.deepcopy(f.manifest["guest_request"])
+        self.assertEqual(len(original_request), 12)
+        for earliest_role in recovery.ROLES:
+            with self.subTest(earliest_role=earliest_role):
+                for role, row in f.receipts.items():
+                    row["expires_at_unix"] = f.now + (600 if role == earliest_role else 1800)
+                f.seal_all()
+                authorization = f.authorize()
+                request = recovery._delivered_request(f.manifest, authorization)
+                self.assertEqual(set(request), set(original_request) | {
+                    "authorization_sha256", "authorization_expires_at_unix"})
+                self.assertEqual(len(request), 14)
+                self.assertIs(type(request["authorization_expires_at_unix"]), int)
+                self.assertEqual(request["authorization_expires_at_unix"], f.now + 600)
+                self.assertEqual(request["authorization_sha256"],
+                                 authorization["envelope_sha256"]["release_approval"])
+                self.assertEqual(f.manifest["guest_request"], original_request)
+                for row in authorization["receipts"].values():
+                    self.assertEqual(row["guest_request_sha256"],
+                                     digest(canonical(original_request)))
+
+    def test_delivered_deadline_rejects_missing_extra_or_invalid_authority_times(self):
+        f = self.fixture
+        verified = f.authorize()
+        cases = []
+        for missing in recovery.ROLES:
+            changed = copy.deepcopy(verified)
+            del changed["receipts"][missing]
+            cases.append(("missing-" + missing, changed))
+        changed = copy.deepcopy(verified)
+        changed["receipts"]["unreviewed"] = copy.deepcopy(changed["receipts"]["qa"])
+        cases.append(("extra-role", changed))
+        for invalid in (None, False, True, 0, -1, 123.0, "123"):
+            changed = copy.deepcopy(verified)
+            changed["receipts"]["backup"]["expires_at_unix"] = invalid
+            cases.append(("invalid-" + repr(invalid), changed))
+        changed = copy.deepcopy(verified)
+        changed["receipts"]["backup"] = []
+        cases.append(("nonobject-role", changed))
+        for name, changed in cases:
+            with self.subTest(case=name):
+                self.denied(lambda: recovery._delivered_request(f.manifest, changed))
+
+    def test_caller_cannot_override_the_delivered_authorization_deadline(self):
+        actions = self.fake_actions()
+        original = copy.deepcopy(actions.request)
+        for changed in (original["authorization_expires_at_unix"] + 3600, None, True,
+                        str(original["authorization_expires_at_unix"])):
+            with self.subTest(expiry=changed):
+                actions.request = {**copy.deepcopy(original),
+                                   "authorization_expires_at_unix": changed}
+                self.denied(self.run_recovery)
+                self.assertEqual(actions.calls, [])
+                self.assertEqual(actions.mutations, 0)
+                self.assertFalse(self.recovery_journal().exists())
+        actions.request = {key: value for key, value in original.items()
+                           if key != "authorization_expires_at_unix"}
+        self.denied(self.run_recovery)
+        self.assertEqual(actions.calls, [])
+        actions.request = original
+
+    def test_cli_does_not_accept_a_caller_selected_authorization_deadline(self):
+        f = self.fixture
+        argv = ["erp_stage_recovery_controller.py",
+                "--manifest", str(f.manifest_path), "--manifest-sha256", f.manifest_sha,
+                "--receipts-dir", str(f.receipts_dir), "--trust-dir", str(f.trust_dir),
+                "--source-root", str(f.source_root),
+                "--guest-operator-manifest-copy", str(f.guest_path), "--recover",
+                "--authorization-expires-at-unix", str(f.now + 7200)]
+        with patch.object(sys, "argv", argv), patch.object(
+                recovery, "bind_recovery_actions",
+                side_effect=AssertionError("invalid CLI must not bind authority")) as bind, \
+                patch("sys.stderr"):
+            with self.assertRaises(SystemExit) as stopped:
+                recovery.main()
+        self.assertEqual(stopped.exception.code, 2)
+        bind.assert_not_called()
+        self.assertFalse(self.recovery_journal().exists())
+
+    def test_recover_internal_held_preflight_retains_code_without_journal_or_save(self):
+        f = self.fixture
+        actions = self.fake_actions()
+        actions.held_at = "preflight"
+
+        def heartbeat_held(mode, value):
+            if mode == "preflight":
+                value.update(phase="unopened", detail={"check_code": "NATIVE_WORKER_HEARTBEAT"})
+
+        actions.alter = heartbeat_held
+        original_journal = f.original_journal.read_bytes()
+        original_files = {path.name: digest(path.read_bytes())
+                          for path in f.receipts_dir.iterdir() if path.is_file()}
+        with patch.object(recovery, "_save_observation",
+                          side_effect=AssertionError("held preflight cannot save dispatch evidence")) as save, \
+                patch.object(recovery.release, "ReleaseJournal",
+                             side_effect=AssertionError("held preflight cannot open a journal")) as journal:
+            result = self.run_recovery()
+        save.assert_not_called()
+        journal.assert_not_called()
+        self.assertEqual(result["status"], "held")
+        self.assertEqual(result["guest_receipt"]["mode"], "preflight")
+        self.assertEqual(result["guest_receipt"]["detail"],
+                         {"check_code": "NATIVE_WORKER_HEARTBEAT"})
+        for field in ("ready", "mutation_performed", "recovery_completed",
+                      "recovery_confirmed", "original_stage_confirmed",
+                      "automatic_retry_permitted", "production_acceptance_proven"):
+            self.assertIs(result[field], False)
+        self.assertEqual(result["authorization_sha256"], actions.request["authorization_sha256"])
+        self.assertEqual(result["guest_preflight_sha256"],
+                         digest(canonical(result["guest_receipt"])))
+        self.assertEqual(actions.calls, ["preflight"])
+        self.assertEqual(actions.mutations, 0)
+        self.assertEqual(actions.postchecks, 0)
+        self.assertGreaterEqual(actions.primary_reads, 2)
+        self.assertFalse(self.recovery_journal().exists())
+        self.assertEqual(f.original_journal.read_bytes(), original_journal)
+        self.assertEqual({path.name: digest(path.read_bytes())
+                          for path in f.receipts_dir.iterdir() if path.is_file()}, original_files)
+
+    def test_recover_internal_held_preflight_rejects_malformed_or_unbound_receipts(self):
+        actions = self.fake_actions()
+        actions.held_at = "preflight"
+        changes = [
+            {"request_sha256": "0" * 64},
+            {"authorization_sha256": "0" * 64},
+            {"mode": "verify"},
+            {"ready": True},
+            {"recovery_confirmed": True},
+            {"detail": {"check_code": "UNBOUNDED\nDETAIL"}},
+            {"detail": {"check_code": "NATIVE_WORKER_HEARTBEAT", "unreviewed": True}},
+            {"safety": {**guest_contract.SAFETY, "migration_replayed": True}},
+        ]
+        with patch.object(recovery, "_save_observation",
+                          side_effect=AssertionError("malformed receipt cannot be saved")) as save, \
+                patch.object(recovery.release, "ReleaseJournal",
+                             side_effect=AssertionError("malformed receipt cannot open a journal")) as journal:
+            for changed in changes:
+                with self.subTest(fields=sorted(changed)):
+                    actions.calls.clear()
+                    actions.alter = lambda mode, value, patch_value=changed: value.update(
+                        copy.deepcopy(patch_value))
+                    self.denied(self.run_recovery)
+                    self.assertEqual(actions.calls, ["preflight"])
+                    self.assertEqual(actions.mutations, 0)
+                    self.assertFalse(self.recovery_journal().exists())
+        save.assert_not_called()
+        journal.assert_not_called()
+
+    def test_recover_internal_held_preflight_rechecks_core_before_return(self):
+        actions = self.fake_actions()
+        actions.held_at = "preflight"
+        actions.after_call = lambda mode: setattr(actions, "primary_changed", True)
+        self.denied(self.run_recovery)
+        self.assertEqual(actions.calls, ["preflight"])
+        self.assertEqual(actions.mutations, 0)
+        self.assertGreaterEqual(actions.primary_reads, 2)
+        self.assertFalse(self.recovery_journal().exists())
+
+    def test_postdispatch_held_remains_a_journaled_failure_without_read_only_claim(self):
+        actions = self.fake_actions()
+        actions.held_at = "recover"
+        self.denied(self.run_recovery)
+        self.assertEqual(actions.calls, ["preflight", "recover"])
+        self.assertEqual(actions.mutations, 1)
+        self.assertEqual(actions.postchecks, 0)
+        rows = [json.loads(line) for line in self.recovery_journal().read_bytes().splitlines()]
+        self.assertEqual(sum(row["phase"] == "recovery_intent" for row in rows), 1)
+        self.assertEqual(rows[-1]["phase"], "held_for_operator_reconciliation")
+        self.assertFalse(any(row["phase"] == "recovery_acknowledged" for row in rows))
+        self.assertFalse(any(row["phase"] == "recovery_verified" for row in rows))
+
+    def fixed_transport_actions(self):
+        f = self.fixture
+        route = SimpleNamespace(_ssh_argv=lambda command: ["fixture-ssh", command])
+        with patch.object(recovery.transport, "FixedV2OperatorCommandRoute", return_value=route):
+            return recovery.FixedRecoveryActions(
+                f.manifest, f.original, f.guest, f.source_root, self.fake_actions().request)
+
+    def test_fixed_transport_has_exact_mode_timeouts_and_delivers_deadline_only_in_stdin(self):
+        actions = self.fixed_transport_actions()
+        route_hashes = {
+            recovery.transport.SSH_CONFIG: self.fixture.manifest["ssh_config_sha256"],
+            recovery.transport.SSH_KNOWN_HOSTS: recovery.transport.APPROVED_SSH_KNOWN_HOSTS_SHA256,
+        }
+        response = SimpleNamespace(returncode=0, stderr=b"", stdout=b"{}")
+        for mode, expected_timeout in (("preflight", 900), ("recover", 2100), ("verify", 900)):
+            with self.subTest(mode=mode), patch.object(
+                    recovery.transport, "_sha", side_effect=lambda path: route_hashes[path]), \
+                    patch.object(recovery.subprocess, "run", return_value=response) as run:
+                self.assertEqual(actions.guest_call(mode, actions.request), {})
+                run.assert_called_once()
+                self.assertEqual(run.call_args.args, (["fixture-ssh", "sudo -n python3 -B -"],))
+                self.assertEqual(run.call_args.kwargs["timeout"], expected_timeout)
+                self.assertIs(run.call_args.kwargs["capture_output"], True)
+                self.assertIs(run.call_args.kwargs["check"], False)
+                payload = run.call_args.kwargs["input"]
+                self.assertIsInstance(payload, bytes)
+                self.assertIn(base64.b64encode(canonical(actions.request)), payload)
+                self.assertEqual(len(actions.request), 14)
+
+    def test_fixed_transport_timeout_is_unknown_and_never_retries_the_guest(self):
+        actions = self.fixed_transport_actions()
+        route_hashes = {
+            recovery.transport.SSH_CONFIG: self.fixture.manifest["ssh_config_sha256"],
+            recovery.transport.SSH_KNOWN_HOSTS: recovery.transport.APPROVED_SSH_KNOWN_HOSTS_SHA256,
+        }
+        with patch.object(recovery.transport, "_sha", side_effect=lambda path: route_hashes[path]), \
+                patch.object(recovery.subprocess, "run", side_effect=subprocess.TimeoutExpired(
+                    ["fixture-ssh"], 2100)) as run:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                actions.guest_call("recover", actions.request)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.kwargs["timeout"], 2100)
+
+
+    def test_digest_qualified_manifest_filename_validates_the_exact_current_bytes(self):
+        f = self.fixture
+        self.assertEqual(f.manifest_path.name,
+                         "erp-stage-recovery-" + f.release_id + "-" + f.manifest_sha + ".manifest.json")
+        self.assertEqual(digest(f.manifest_path.read_bytes()), f.manifest_sha)
+        value, actual_sha, commit = self.load_manifest()
+        self.assertEqual(value, f.manifest)
+        self.assertEqual(actual_sha, f.manifest_sha)
+        self.assertEqual(commit, f.commit)
+
+    def test_manifest_filename_rejects_wrong_embedded_digest_and_legacy_alias(self):
+        f = self.fixture
+        raw = f.manifest_path.read_bytes()
+        names = [
+            "erp-stage-recovery-" + f.release_id + "-" + "0" * 64 + ".manifest.json",
+            "erp-stage-recovery-" + f.release_id + ".manifest.json",
+        ]
+        for name in names:
+            with self.subTest(name=name):
+                foreign = f.receipts_dir / name
+                private_write(foreign, raw)
+                self.denied(lambda: recovery.load_recovery_manifest(
+                    foreign, f.manifest_sha, f.source_root))
+        self.assertEqual(f.manifest_path.read_bytes(), raw)
+
+
 # The fixed remote boundary below never performs external calls.
 
 guest_contract = load_module(
@@ -1302,7 +1558,9 @@ class FakeRecoveryActions:
         self.original_manifest = self.original
         self.guest = copy.deepcopy(fixture.guest)
         self.request = {**copy.deepcopy(fixture.request),
-                        "authorization_sha256": digest(fixture.receipt_path("release_approval").read_bytes())}
+                        "authorization_sha256": digest(fixture.receipt_path("release_approval").read_bytes()),
+                        "authorization_expires_at_unix": min(
+                            row["expires_at_unix"] for row in fixture.receipts.values())}
         self.read_only = False
         self.calls = []
         self.call_requests = []

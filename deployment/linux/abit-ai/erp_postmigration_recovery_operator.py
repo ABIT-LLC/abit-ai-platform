@@ -59,13 +59,15 @@ REQUEST_KEYS = frozenset((
     "original_guest_manifest_sha256", "original_stage_intent_sha256",
     "original_install_intent_sha256", "original_operator_sha256",
     "terminal_evidence_sha256", "guard_preimage_sha256", "guard_candidate_sha256",
-    "guard_candidate_base64", "authorization_sha256"))
+    "guard_candidate_base64", "authorization_sha256", "authorization_expires_at_unix"))
 SAFETY = {"stage_replayed": False, "migration_replayed": False,
           "search_index_replayed": False, "containers_replaced": False,
           "original_journals_modified": False, "v2_activated": False}
 MAX_REQUEST = 65536
 MAX_RECEIPT = 262144
 MAX_SOURCE_ARCHIVE = 16 * 1024 * 1024
+NATIVE_WORKER_POLL_SECONDS = 450
+NATIVE_WORKER_PAUSE_SECONDS = 5
 PACKAGE_ROOT = "/home/frappe/frappe-bench/apps/abit_ai_assistant/abit_ai_assistant"
 GUARD_BACKUP = {"path": PREFIX + "host_guard.candidate", "sha256": OLD_GUARD_SHA,
                 "uid": 0, "gid": 0, "mode": 0o600, "verified": True}
@@ -142,6 +144,9 @@ def validate_request(request):
     need(type(request["authorization_sha256"]) is str
          and SHA_PATTERN.fullmatch(request["authorization_sha256"]) is not None,
          "RECOVERY_AUTHORIZATION")
+    need(type(request["authorization_expires_at_unix"]) is int
+         and 0 < request["authorization_expires_at_unix"] <= 2 ** 63 - 1,
+         "RECOVERY_AUTHORIZATION_EXPIRY")
     need(type(request["guard_candidate_base64"]) is str, "GUARD_ENCODING")
     try:
         guard = base64.b64decode(request["guard_candidate_base64"], validate=True)
@@ -301,6 +306,7 @@ except Exception:
 class Runtime:
     def __init__(self, request, guard):
         self.request = request
+        self.capture_authorization()
         self.guard = guard
         self.check_code = "BOOTSTRAP"
         self.phase = "unopened"
@@ -334,6 +340,51 @@ class Runtime:
         self.install_intent = None
         self.images = None
         self.originals = None
+
+    def capture_authorization(self):
+        # Capture the original remaining lease once. Checking both clocks prevents
+        # a wall-clock rollback from extending the signed authorization.
+        started = time.monotonic()
+        remaining = self.request["authorization_expires_at_unix"] - time.time()
+        self.authorization_deadline = started + max(0, remaining)
+        self.historical_verify = False
+
+    def authorization_fresh(self):
+        if self.historical_verify:
+            return
+        need(time.time() < self.request["authorization_expires_at_unix"]
+             and time.monotonic() < self.authorization_deadline,
+             "RECOVERY_AUTHORIZATION_EXPIRED")
+
+    def authorize_effect(self):
+        need(not self.historical_verify, "HISTORICAL_VERIFY_READ_ONLY")
+        self.authorization_fresh()
+
+    def wait_native_worker(self):
+        """Observe a natural RQ heartbeat; never refresh or restart the worker."""
+        deadline = time.monotonic() + NATIVE_WORKER_POLL_SECONDS
+        while True:
+            self.authorization_fresh()
+            need(time.monotonic() < deadline, "NATIVE_WORKER_HEARTBEAT_TIMEOUT")
+            try:
+                value = self.op._stage_native_readback(
+                    NEW_IDS["backend"], self.manifest, require_worker=True)
+            except self.op._StageWorkerPending:
+                self.authorization_fresh()
+                remaining = deadline - time.monotonic()
+                need(remaining > 0, "NATIVE_WORKER_HEARTBEAT_TIMEOUT")
+                pause = min(NATIVE_WORKER_PAUSE_SECONDS, remaining)
+                if not self.historical_verify:
+                    pause = min(pause, self.authorization_deadline - time.monotonic(),
+                                self.request["authorization_expires_at_unix"] - time.time())
+                    need(pause > 0, "RECOVERY_AUTHORIZATION_EXPIRED")
+                time.sleep(pause)
+                continue
+            # The unchanged original read command can take up to 90 seconds.
+            # A fresh reply arriving after either budget is not admissible.
+            self.authorization_fresh()
+            need(time.monotonic() < deadline, "NATIVE_WORKER_HEARTBEAT_TIMEOUT")
+            return value
 
     def check(self, code, call):
         self.check_code = code
@@ -472,6 +523,10 @@ class Runtime:
         if not first:
             raw, _ = regular(RECOVERY_PATH, limit=MAX_RECEIPT)
             need(sha(raw) == self.intent_sha, "RECOVERY_INTENT_CHANGED")
+        if first:
+            self.authorize_effect()
+        # Completion/held evidence remains writable after expiry; no subsequent
+        # runtime effect is authorized by this audit write.
         self.op.atomic_intent(RECOVERY_PATH, self.intent, first=first)
         raw, _ = regular(RECOVERY_PATH, limit=MAX_RECEIPT)
         need(decode_json(raw) == self.intent, "RECOVERY_INTENT_READBACK")
@@ -479,6 +534,7 @@ class Runtime:
 
     def open_intent(self):
         need(self.locked and self.read_recovery() is None, "RECOVERY_ALREADY_OPENED")
+        self.authorize_effect()
         self.intent = {**self.intent_identity(), "phase": "prepared",
                        "effects": [], "completion_sha256": None}
         self.write_intent(first=True)
@@ -487,8 +543,10 @@ class Runtime:
         need(self.locked and self.intent is not None
              and len(self.intent["effects"]) < len(EFFECTS)
              and name == EFFECTS[len(self.intent["effects"])], "RECOVERY_EFFECT_ORDER")
+        self.authorize_effect()
         self.intent["phase"] = "before:" + name
         self.write_intent()
+        self.authorize_effect()
         self.check(name.upper().replace("-", "_").replace(":", "_").replace(".", "_"), call)
         self.intent["effects"].append(name)
         self.intent["phase"] = "after:" + name
@@ -737,8 +795,7 @@ class Runtime:
 
     def http_and_governance(self):
         identity = self.identity_readback()
-        native = self.check("NATIVE_WORKER_HEARTBEAT", lambda: self.op._stage_native_readback(
-            NEW_IDS["backend"], self.manifest, require_worker=True))
+        native = self.check("NATIVE_WORKER_HEARTBEAT", self.wait_native_worker)
         http = self.check("NATIVE_GOVERNANCE_HTTP", lambda: self.op._stage_http_queue_readback(
             NEW_IDS["backend"], native))
         governance = self.check("NATIVE_GOVERNANCE_RECEIPT", lambda: self.op._stage_governance_receipt(
@@ -758,13 +815,13 @@ class Runtime:
         if final:
             identity, governance = self.http_and_governance()
         else:
-            native = self.check("NATIVE_WORKER_HEARTBEAT", lambda: self.op._stage_native_readback(
-                NEW_IDS["backend"], self.manifest, require_worker=True))
+            native = self.check("NATIVE_WORKER_HEARTBEAT", self.wait_native_worker)
             queues = self.check("FENCED_QUEUE_READBACK", lambda: self.op._stage_queues(
                 self.api, require_workers=False))
             need(queues.get("idle") is True, "FENCED_QUEUE_NOT_IDLE")
             identity, governance = None, None
         self.original_bindings()
+        self.authorization_fresh()
         self.check_code = "VERIFIED_FINAL" if final else "VERIFIED_FENCED_PRECONDITIONS"
         return {"container_roles": roles, "image_roles": self.images,
                 "metadata_preservation": metadata, "source_inventory": source,
@@ -775,10 +832,70 @@ class Runtime:
                 "original_process_absent": True, "global_lock_exclusive": True,
                 "check_code": self.check_code}
 
+    def target_write(self, path, raw, *, uid, gid, mode, expected_sha):
+        """Original anchored CAS replacement, with the recovery lease at writes."""
+        path = Path(path)
+        allowed = (GUARD_PATH,) + tuple(
+            self.op.STAGE_SITES / site / "site_config.json" for site in SITES)
+        need(self.locked and path in allowed, "RECOVERY_TARGET_SCOPE")
+        directory = self.op._stage_open_parent(path)
+        temp = path.name + ".orch21-recovery-" + str(os.getpid())
+        temp_created = False
+
+        def read_current():
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                info = os.fstat(fd)
+                need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                     and info.st_uid == uid and 0 < info.st_size <= 2 * 1024 * 1024,
+                     "RECOVERY_TARGET_CUSTODY")
+                value = b""
+                while len(value) <= 2 * 1024 * 1024:
+                    block = os.read(fd, 65536)
+                    if not block:
+                        break
+                    value += block
+                after = os.fstat(fd)
+                need(len(value) == info.st_size
+                     and all(getattr(info, key) == getattr(after, key)
+                             for key in ("st_dev", "st_ino", "st_size", "st_mtime_ns")),
+                     "RECOVERY_TARGET_CHANGED_DURING_READ")
+                return sha(value), info
+            finally:
+                os.close(fd)
+
+        try:
+            current_sha, original = read_current()
+            need(expected_sha is not None and current_sha == expected_sha,
+                 "RECOVERY_TARGET_PREIMAGE")
+            self.authorize_effect()
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=directory)
+            temp_created = True
+            with os.fdopen(fd, "wb") as stream:
+                self.authorize_effect()
+                stream.write(raw)
+                stream.flush()
+                os.fchown(stream.fileno(), uid, gid)
+                os.fchmod(stream.fileno(), mode)
+                os.fsync(stream.fileno())
+            current_sha, observed = read_current()
+            need(current_sha == expected_sha
+                 and (observed.st_dev, observed.st_ino) == (original.st_dev, original.st_ino),
+                 "RECOVERY_TARGET_DRIFTED_BEFORE_RENAME")
+            self.authorize_effect()
+            os.replace(temp, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+            temp_created = False
+            os.fsync(directory)
+        finally:
+            if temp_created:
+                os.unlink(temp, dir_fd=directory)
+            os.close(directory)
+
     def replace_guard(self):
         need(self.locked, "RECOVERY_LOCK_REQUIRED")
         self.guard_and_files(corrected=False)
-        self.op._stage_target_write(GUARD_PATH, self.guard, uid=0, gid=0,
+        self.target_write(GUARD_PATH, self.guard, uid=0, gid=0,
                                     mode=0o644, expected_sha=OLD_GUARD_SHA)
         raw, _ = regular(GUARD_PATH, modes=(0o644,))
         need(sha(raw) == NEW_GUARD_SHA, "GUARD_WRITE_READBACK")
@@ -790,6 +907,7 @@ class Runtime:
         expected = "failed" if unit == V1 else "inactive"
         need(state["ActiveState"] == expected and state["MainPID"] == "0",
              "UNIT_START_PREIMAGE")
+        self.authorize_effect()
         self.op._stage_run(["/usr/bin/systemctl", "start", unit], timeout=60)
 
     def start_container(self, role):
@@ -800,13 +918,14 @@ class Runtime:
              and current["State"]["Running"] is False
              and current["Image"] == self.images[self.op.IMAGE_ROLE[role]]["guest_image_id"],
              "CONTAINER_START_PREIMAGE")
+        self.authorize_effect()
         self.api.start(NEW_IDS[role])
 
     def restore_config(self, site):
         need(self.locked and site in SITES, "CONFIG_RESTORE_SCOPE")
         raw = self.final_configs[site]
         info = self.config_info[site]
-        self.op._stage_target_write(self.op.STAGE_SITES / site / "site_config.json", raw,
+        self.target_write(self.op.STAGE_SITES / site / "site_config.json", raw,
             uid=info.st_uid, gid=info.st_gid, mode=stat.S_IMODE(info.st_mode),
             expected_sha=sha(self.op._stage_fenced_config(raw)))
 
@@ -849,7 +968,12 @@ def recovery(request, mode="preflight"):
     need(type(mode) is str and mode in ("preflight", "recover", "verify"), "RECOVERY_MODE")
     runtime = None
     try:
+        if mode != "verify":
+            need(time.time() < request["authorization_expires_at_unix"],
+                 "RECOVERY_AUTHORIZATION_EXPIRED")
         runtime = Runtime(request, guard)
+        runtime.historical_verify = mode == "verify"
+        runtime.authorization_fresh()
         with runtime.lock():
             runtime.original_bindings()
             intent = runtime.read_recovery()
@@ -859,8 +983,10 @@ def recovery(request, mode="preflight"):
                 return make_receipt(request, mode, runtime, status="confirmed", detail=detail)
             need(intent is None, "RECOVERY_ALREADY_OPENED")
             detail = runtime.proof(final=False)
+            runtime.authorization_fresh()
             if mode == "preflight":
                 return make_receipt(request, mode, runtime, status="ready", detail=detail)
+            runtime.authorize_effect()
             runtime.open_intent()
             runtime.effect("replace-guard", runtime.replace_guard)
             runtime.guard_proof()

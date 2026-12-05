@@ -1483,6 +1483,19 @@ class ReleaseControllerTests(unittest.TestCase):
             with patch.object(guard, "inspect_container", side_effect=[changed, original]):
                 with self.assertRaisesRegex(RuntimeError, "GUEST_BACKEND_IDENTITY_CHANGED"):
                     guard.read_backend()
+            # Reissued signed releases label their replacement containers with
+            # the new release identity. A stale guard must not accept them by
+            # dropping the label check or accepting an arbitrary release.
+            for wrong_release in (
+                    "ABIT-ORCH-21-20261204-v2",
+                    "ABIT-ORCH-21-20261205-v2-r2",
+                    "ABIT-ORCH-21-20261205-v2-r3-extra", "", None):
+                changed = copy.deepcopy(current)
+                changed["Config"]["Labels"]["org.abit.orch21.erp.release_id"] = wrong_release
+                with self.subTest(release_id=wrong_release), patch.object(
+                        guard, "inspect_container", side_effect=[changed, original]):
+                    with self.assertRaisesRegex(RuntimeError, "GUEST_BACKEND_IDENTITY_CHANGED"):
+                        guard.read_backend()
             changed_original = copy.deepcopy(original)
             changed_original["State"]["Running"] = True
             with patch.object(guard, "inspect_container",

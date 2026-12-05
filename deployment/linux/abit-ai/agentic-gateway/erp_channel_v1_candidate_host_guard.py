@@ -15,7 +15,7 @@ import socket
 import stat
 import subprocess
 
-RELEASE_ID = "ABIT-ORCH-21-20261204-v2"
+RELEASE_ID = "ABIT-ORCH-21-20261205-v2-r3"
 BACKEND_NAME = "erpnext-abit-backend-1"
 SITES = Path("/var/lib/docker/volumes/erpnext-abit_sites/_data")
 ERP_SOURCE_COMMIT = "7788b57f59d986e96aaad76b6813cfd5c4458c90"

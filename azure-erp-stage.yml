@@ -1,0 +1,265 @@
+# Manual ERP-only deployment. Azure CI is verified separately by signed receipts.
+trigger: none
+pr: none
+parameters:
+  - name: expectedCommit
+    type: string
+  - name: releaseId
+    type: string
+  - name: manifestSha256
+    type: string
+  - name: action
+    type: string
+    default: preflight
+    values:
+      - prepare
+      - verify-preparation
+      - preflight
+      - stage
+      - verify
+      - rollback
+      - recovery-preflight
+      - recover
+      - recovery-verify
+      - completion-preflight
+      - complete-frontend
+      - completion-verify
+      - completion-reconcile
+pool:
+  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+  demands:
+    - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+jobs:
+  - job: signed_erp_stage
+    timeoutInMinutes: 90
+    steps:
+      - checkout: self
+        clean: true
+        fetchDepth: 1
+        persistCredentials: false
+      - bash: |
+          set -euo pipefail
+          umask 077
+          test "$(id -un)" = 'jimran@abitcons.com'
+          test "$(Agent.Id)" = 258
+          [[ "$ERP_STAGE_EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$ERP_STAGE_RELEASE_ID" =~ ^[A-Za-z0-9_.-]{8,100}$ ]]
+          [[ "$ERP_STAGE_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(Build.SourceVersion)" = "$ERP_STAGE_EXPECTED_COMMIT"
+          test "$(git rev-parse HEAD)" = "$ERP_STAGE_EXPECTED_COMMIT"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          source_root=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          test "$(git -C "$source_root" rev-parse HEAD)" = "$ERP_STAGE_EXPECTED_COMMIT"
+          test -z "$(git -C "$source_root" status --porcelain=v1 --untracked-files=all)"
+          cmp deployment/abitdot-only-continuation-20261123/erp_stage_controller.py \
+            "$source_root/deployment/abitdot-only-continuation-20261123/erp_stage_controller.py"
+          cmp deployment/abitdot-only-continuation-20261123/erp_stage_artifact_prepare.py \
+            "$source_root/deployment/abitdot-only-continuation-20261123/erp_stage_artifact_prepare.py"
+          script=erp_stage_controller.py
+          manifest_basename=erp-stage-$ERP_STAGE_RELEASE_ID.manifest.json
+          case "$ERP_STAGE_ACTION" in
+            prepare) script=erp_stage_artifact_prepare.py; operation=--prepare-artifacts ;;
+            verify-preparation) script=erp_stage_artifact_prepare.py; operation=--verify-artifacts ;;
+            preflight) operation=--preflight-erp-stage ;;
+            stage) operation=--stage-erp ;;
+            verify) operation=--verify-erp-stage ;;
+            rollback) operation=--rollback-erp-stage ;;
+            recovery-preflight) script=erp_stage_recovery_controller.py; operation=--preflight-recovery ;;
+            recover) script=erp_stage_recovery_controller.py; operation=--recover ;;
+            recovery-verify) script=erp_stage_recovery_controller.py; operation=--verify-recovery ;;
+            completion-preflight) script=erp_stage_completion_controller.py; operation=--preflight-completion ;;
+            complete-frontend) script=erp_stage_completion_controller.py; operation=--complete-frontend ;;
+            completion-verify) script=erp_stage_completion_controller.py; operation=--verify-completion ;;
+            completion-reconcile) script=erp_stage_completion_reconcile_controller.py; operation=--reconcile-completion ;;
+            *) exit 2 ;;
+          esac
+          if [[ "$script" = erp_stage_recovery_controller.py || "$script" = erp_stage_completion_controller.py || "$script" = erp_stage_completion_reconcile_controller.py ]]; then
+            manifest_basename=erp-stage-recovery-$ERP_STAGE_RELEASE_ID-$ERP_STAGE_MANIFEST_SHA256.manifest.json
+            for recovery_source in \
+              deployment/abitdot-only-continuation-20261123/erp_stage_recovery_controller.py \
+              deployment/abitdot-only-continuation-20261123/erp_stage_recovery_postcheck.py \
+              deployment/linux/abit-ai/erp_postmigration_recovery_operator.py; do
+              cmp "$recovery_source" "$source_root/$recovery_source"
+            done
+          fi
+          if [[ "$script" = erp_stage_completion_controller.py || "$script" = erp_stage_completion_reconcile_controller.py ]]; then
+            manifest_basename=erp-stage-completion-$ERP_STAGE_RELEASE_ID-$ERP_STAGE_MANIFEST_SHA256.manifest.json
+            for completion_source in \
+              deployment/abitdot-only-continuation-20261123/erp_stage_completion_controller.py \
+              deployment/linux/abit-ai/erp_postmigration_completion_operator.py; do
+              cmp "$completion_source" "$source_root/$completion_source"
+            done
+          fi
+          if [[ "$script" = erp_stage_completion_reconcile_controller.py ]]; then
+            manifest_basename=erp-stage-reconciliation-ORCH21-ERP-RECONCILE-20261205-06-$ERP_STAGE_MANIFEST_SHA256.manifest.json
+            cmp deployment/abitdot-only-continuation-20261123/erp_stage_completion_reconcile_controller.py \
+              "$source_root/deployment/abitdot-only-continuation-20261123/erp_stage_completion_reconcile_controller.py"
+          fi
+          evidence=/etc/abit-ai/orch21-release-trust
+          operation_status=0
+          sudo -n /srv/abit-dev-linux/abit-ai/venv/bin/python -B \
+            "$source_root/deployment/abitdot-only-continuation-20261123/$script" \
+            --manifest "$evidence/$manifest_basename" \
+            --manifest-sha256 "$ERP_STAGE_MANIFEST_SHA256" \
+            --receipts-dir "$evidence" --trust-dir "$evidence" \
+            --source-root "$source_root/backend/open_webui" \
+            --guest-operator-manifest-copy "$evidence/erp-stage-$ERP_STAGE_RELEASE_ID.guest.json" \
+            "$operation" > "$(Build.ArtifactStagingDirectory)/erp-stage-result.json" || {
+              operation_status=$?
+              # A bounded HELD receipt remains an actual failed outcome,
+              # while its JSON and summary are retained by the always publisher.
+              [[ "$script" = erp_stage_recovery_controller.py || "$script" = erp_stage_completion_controller.py || "$script" = erp_stage_completion_reconcile_controller.py ]] || exit "$operation_status"
+            }
+          python3 - <<'ERP_STAGE_RESULT'
+          import hashlib, json, os, pathlib
+          path = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'erp-stage-result.json'
+          raw = path.read_bytes()
+          data = json.loads(raw)
+          assert data['release_id'] == os.environ['ERP_STAGE_RELEASE_ID']
+          assert data['commit'] == os.environ['ERP_STAGE_EXPECTED_COMMIT']
+          assert data.get('v2_activation_performed', False) is False
+          result = {
+              'schema': 'abit.orch21.erp-stage-azure-result.v1',
+              'source_commit': os.environ['ERP_STAGE_EXPECTED_COMMIT'],
+              'release_id': os.environ['ERP_STAGE_RELEASE_ID'],
+              'manifest_sha256': os.environ['ERP_STAGE_MANIFEST_SHA256'],
+              'action': os.environ['ERP_STAGE_ACTION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'agent_id': int(os.environ['AGENT_ID']),
+              'result_sha256': hashlib.sha256(raw).hexdigest(),
+              'ready': data.get('ready', False),
+              'drain_required': data.get('drain_required', False),
+              'artifacts_prepared': data.get('artifacts_prepared', False),
+              'stage_completed': data.get('stage_completed', False),
+              'rollback_completed': data.get('rollback_completed', False),
+              'original_stage_confirmed': data.get('original_stage_confirmed', False),
+              'rollback_confirmed': data.get('rollback_confirmed', False),
+              'status': data.get('status'),
+              'v2_activation_performed': False,
+          }
+          if os.environ['ERP_STAGE_ACTION'] in {'recovery-preflight', 'recover', 'recovery-verify'}:
+              assert data['manifest_sha256'] == os.environ['ERP_STAGE_MANIFEST_SHA256']
+              assert data['original_stage_confirmed'] is False
+              assert data['production_acceptance_proven'] is False
+              result.update({
+                  'command_id': data['command_id'],
+                  'recovery_command_id': data['recovery_command_id'],
+                  'authorization_sha256': data['authorization_sha256'],
+                  'recovery_completed': data.get('recovery_completed', False),
+                  'recovery_confirmed': data.get('recovery_confirmed', False),
+                  'postdeployment_verified': data.get('postdeployment_verified', False),
+                  'original_recovery_acknowledged': data.get('original_recovery_acknowledged', False),
+                  'mutation_performed': data['mutation_performed'],
+                  'v1_registration_proven': data.get('v1_registration_proven', False),
+                  'production_acceptance_proven': False,
+              })
+          if os.environ['ERP_STAGE_ACTION'] in {'completion-preflight', 'complete-frontend', 'completion-verify'}:
+              assert data['manifest_sha256'] == os.environ['ERP_STAGE_MANIFEST_SHA256']
+              assert data['original_stage_confirmed'] is False
+              assert data['prior_recovery_confirmed'] is False
+              assert data['prefix_replayed'] is False
+              assert data['production_acceptance_proven'] is False
+              assert type(data['mutation_dispatched']) is bool
+              assert type(data['mutation_outcome_unknown']) is bool
+              assert data['mutation_performed'] is None or type(data['mutation_performed']) is bool
+              if data['mutation_performed'] is None:
+                  assert data['mutation_dispatched'] is True and data['mutation_outcome_unknown'] is True
+              if os.environ['ERP_STAGE_ACTION'] != 'complete-frontend':
+                  assert data['mutation_performed'] is False
+                  assert data['mutation_dispatched'] is False and data['mutation_outcome_unknown'] is False
+              result.update({
+                  'command_id': data['command_id'],
+                  'recovery_command_id': data['recovery_command_id'],
+                  'completion_command_id': data['completion_command_id'],
+                  'authorization_sha256': data['authorization_sha256'],
+                  'completion_completed': data.get('completion_completed', False),
+                  'completion_confirmed': data['completion_confirmed'],
+                  'prior_recovery_confirmed': False,
+                  'postdeployment_verified': data.get('postdeployment_verified', False),
+                  'prefix_replayed': False,
+                  'mutation_dispatched': data['mutation_dispatched'],
+                  'mutation_outcome_unknown': data['mutation_outcome_unknown'],
+                  'mutation_performed': data['mutation_performed'],
+                  'v1_registration_proven': data.get('v1_registration_proven', False),
+                  'production_acceptance_proven': False,
+              })
+          if os.environ['ERP_STAGE_ACTION'] == 'completion-reconcile':
+              assert data['schema'] == 'abit.orch21.erp-completion-readonly-reconciliation.result.v1'
+              assert data['purpose'] == 'reconcile_erp_frontend_readonly'
+              assert data['manifest_sha256'] == os.environ['ERP_STAGE_MANIFEST_SHA256']
+              assert data['reconciliation_command_id'] == 'ORCH21-ERP-RECONCILE-20261205-06'
+              assert data['read_only'] is True
+              for key in (
+                  'original_completion_acknowledged', 'original_stage_confirmed', 'prior_recovery_confirmed',
+                  'mutation_dispatched', 'mutation_outcome_unknown', 'mutation_performed',
+                  'prefix_replayed', 'migration_replayed', 'original_journals_modified',
+                  'v2_activation_performed', 'production_acceptance_proven',
+                  'v1_registration_proven', 'automatic_retry_permitted'):
+                  assert data[key] is False
+              for key in ('reconciliation_verified', 'guest_completion_confirmed', 'postdeployment_verified'):
+                  assert type(data[key]) is bool
+              assert data['status'] in {'verified', 'held'}
+              assert data['reconciliation_verified'] is (data['status'] == 'verified')
+              assert data['postdeployment_verified'] is data['reconciliation_verified']
+              proof = data['normalization_proof']
+              if data['guest_completion_confirmed']:
+                  assert type(proof) is dict
+                  assert type(data['guest_proof_verified_at_unix']) is int and data['guest_proof_verified_at_unix'] > 0
+                  assert type(proof['guest_proof_verified_at_unix']) is int
+                  assert proof['guest_proof_verified_at_unix'] == data['guest_proof_verified_at_unix']
+              else:
+                  assert proof is None and data['guest_proof_verified_at_unix'] is None
+              if data['reconciliation_verified']:
+                  assert data['guest_completion_confirmed'] is True and data['host_failure'] is None
+                  assert type(data['postdeployment']) is dict and data['postdeployment']['passed'] is True
+              result.update({
+                  'purpose': data['purpose'],
+                  'command_id': data['command_id'],
+                  'recovery_command_id': data['recovery_command_id'],
+                  'completion_command_id': data['completion_command_id'],
+                  'reconciliation_command_id': data['reconciliation_command_id'],
+                  'authorization_sha256': data['authorization_sha256'],
+                  'historical_commit': data['historical_commit'],
+                  'historical_manifest_sha256': data['historical_manifest_sha256'],
+                  'historical_authorization_sha256': data['historical_authorization_sha256'],
+                  'historical_journal_sha256': data['historical_journal_sha256'],
+                  'historical_saved_preflight_sha256': data['historical_saved_preflight_sha256'],
+                  'historical_request_sha256': data['historical_request_sha256'],
+                  'normalization_certificate_sha256': data['normalization_certificate_sha256'],
+                  'reconciliation_ci_sha256': data['reconciliation_ci_sha256'],
+                  'read_only': data['read_only'],
+                  'reconciliation_verified': data['reconciliation_verified'],
+                  'guest_completion_confirmed': data['guest_completion_confirmed'],
+                  'guest_proof_verified_at_unix': data['guest_proof_verified_at_unix'],
+                  'original_completion_acknowledged': data['original_completion_acknowledged'],
+                  'prior_recovery_confirmed': data['prior_recovery_confirmed'],
+                  'postdeployment_verified': data['postdeployment_verified'],
+                  'mutation_dispatched': data['mutation_dispatched'],
+                  'mutation_outcome_unknown': data['mutation_outcome_unknown'],
+                  'mutation_performed': data['mutation_performed'],
+                  'prefix_replayed': data['prefix_replayed'],
+                  'migration_replayed': data['migration_replayed'],
+                  'original_journals_modified': data['original_journals_modified'],
+                  'production_acceptance_proven': data['production_acceptance_proven'],
+                  'v1_registration_proven': data['v1_registration_proven'],
+                  'automatic_retry_permitted': data['automatic_retry_permitted'],
+                  'guest_receipt_sha256': data['guest_receipt_sha256'],
+                  'normalization_proof_sha256': (
+                      hashlib.sha256(json.dumps(proof, sort_keys=True, separators=(',', ':'),
+                                                ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+                      if proof is not None else None),
+              })
+          path.with_name('erp-stage-summary.json').write_text(json.dumps(result, indent=2) + '\n')
+          print(json.dumps(result))
+          ERP_STAGE_RESULT
+          exit "$operation_status"
+        displayName: Execute the exact signed ERP operation once
+        env:
+          ERP_STAGE_EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+          ERP_STAGE_RELEASE_ID: ${{ parameters.releaseId }}
+          ERP_STAGE_MANIFEST_SHA256: ${{ parameters.manifestSha256 }}
+          ERP_STAGE_ACTION: ${{ parameters.action }}
+      - publish: $(Build.ArtifactStagingDirectory)
+        artifact: orch21-signed-erp-stage-evidence
+        displayName: Preserve the exact ERP deployment readback
+        condition: always()

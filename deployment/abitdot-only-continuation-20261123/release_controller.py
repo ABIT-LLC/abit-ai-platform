@@ -74,6 +74,9 @@ V2_SOURCE_PATHS = {
     "relay_live_patch": "deployment/linux/abit-ai/agentic-gateway/relay-send-boundary-v2-live.patch",
     "edge_live_patch": "deployment/linux/abit-ai/agentic-gateway/gateway-v2-live.patch",
     "erp_client": "deployment/linux/abit-ai/agentic-gateway/erp_channel_client_v2.py",
+    "erp_v1_host_guard": "deployment/linux/abit-ai/agentic-gateway/erp_channel_v1_candidate_host_guard.py",
+    "erp_v1_native_guard": "deployment/linux/abit-ai/agentic-gateway/erp_channel_v1_candidate_native_guard.py",
+    "erp_v1_runtime_manifest": "deployment/linux/abit-ai/agentic-gateway/erp_channel_v1_candidate_runtime_manifest.json",
     "erp_config_contract": "deployment/linux/abit-ai/agentic-gateway/erp_channel_v2-config.schema.json",
     "erp_python_lock": "deployment/linux/abit-ai/agentic-gateway/erp_channel_v2_requirements.txt",
     "erp_unit": "deployment/linux/abit-ai/abit-erp-agentic-channel-v2.service",
@@ -1112,6 +1115,56 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             raise ReleaseBlocked("owner route v2 staged source is missing: " + label)
         if sha256_file(candidate) != plan["source_sha256"][label]:
             raise ReleaseBlocked("owner route v2 staged source hash changed: " + label)
+    # The replacement legacy channel must keep the full private runtime proof.
+    # Its candidate manifest changes only the reviewed client, launcher and
+    # native guard hashes; the host guard pins that manifest before v1 starts.
+    native_path = _safe_release_path(repo, V2_SOURCE_PATHS["erp_v1_native_guard"])
+    host_path = _safe_release_path(repo, V2_SOURCE_PATHS["erp_v1_host_guard"])
+    runtime_path = _safe_release_path(repo, V2_SOURCE_PATHS["erp_v1_runtime_manifest"])
+    runtime_files = json.loads(_read_regular(runtime_path, 65536),
+                               object_pairs_hook=_unique_object)
+    if (type(runtime_files) is not dict or len(runtime_files) != 206
+            or any(type(name) is not str or not name
+                   or PurePosixPath(name).is_absolute()
+                   or ".." in PurePosixPath(name).parts
+                   or not _v2_hash(value)
+                   for name, value in runtime_files.items())
+            or runtime_files.get("erp_channel_client.py") !=
+               manifest["erp_channel_client"]["source_sha256"]
+            or runtime_files.get("native_guard.py") !=
+               plan["source_sha256"]["erp_v1_native_guard"]
+            or _v2_source_literal(host_path, "CLIENT_SHA256") !=
+               runtime_files["erp_channel_client.py"]
+            or _v2_source_literal(host_path, "LAUNCHER_SHA256") !=
+               runtime_files.get("run_client.py")
+            or _v2_source_literal(host_path, "STOP_SHA256") !=
+               runtime_files.get("stop_client.py")
+            or _v2_source_literal(host_path, "NATIVE_GUARD_SHA256") !=
+               plan["source_sha256"]["erp_v1_native_guard"]
+            or _v2_source_literal(host_path, "RUNTIME_MANIFEST_SHA256") !=
+               plan["source_sha256"]["erp_v1_runtime_manifest"]
+            or _v2_source_literal(host_path, "RELEASE_ID") != manifest["release_id"]
+            or _v2_source_literal(host_path, "CANDIDATE_BACKEND_IMAGE_SHA256") !=
+               plan["images"]["backend_worker"]["candidate_sha256"]
+            or _v2_source_literal(host_path, "OLD_BACKEND_IMAGE_SHA256") !=
+               plan["containers"]["backend"]["preimage_image_sha256"]
+            or _v2_source_literal(host_path, "ERP_SOURCE_COMMIT") !=
+               manifest["native_erp_deployment"]["app_commit"]
+            or _v2_source_literal(host_path, "ERP_SOURCE_TREE") !=
+               manifest["native_erp_deployment"]["app_tree"]
+            or _v2_source_literal(host_path, "OLD_BACKEND_ID") !=
+               plan["containers"]["backend"]["preimage_id"]
+            or "/root/" in host_path.read_text()
+            or host_path.read_text().count('"ProtectHome=true"') != 1
+            or _v2_source_literal(host_path, "LAUNCHER_SHA256") !=
+               manifest["erp_channel_client"]["launcher_sha256"]
+            or _v2_source_literal(host_path, "STOP_SHA256") !=
+               manifest["erp_channel_client"]["stop_script_sha256"]
+            or _v2_source_literal(host_path, "EXPECTED_GUARD_PATH") !=
+               "/usr/local/libexec/abit-erp-agentic-channel/orch21_v1_candidate_guard.py"
+            or native_path.read_text().count(
+                "source!='" + manifest["erp_channel_client"]["source_sha256"] + "'") != 1):
+        raise ReleaseBlocked("legacy v1 candidate full-runtime guard is not source-bound")
     _v2_relay_scope_preflight(_safe_release_path(repo, V2_SOURCE_PATHS["core_relay_scope"]))
     transport_source = _safe_release_path(repo, V2_SOURCE_PATHS["operator_transport"])
     if (_v2_source_literal(transport_source, "OPERATOR_SIGNER_PATH") !=
@@ -1243,6 +1296,21 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
                      "/srv/abit-dev-linux/abit-ai/deployment/" + runner):
             if unit.splitlines().count(line) != 1:
                 raise ReleaseBlocked("owner route v2 unit lacks staged runtime or launcher: " + label)
+    # The owner-route HTTP process executes repository and attachment
+    # operations. It needs the same delegated cgroup and user-namespace
+    # AppArmor profile as the tested serving Core, while retaining its
+    # read-only filesystem and no-new-privileges service hardening.
+    route_unit = _read_regular(
+        _safe_release_path(repo, V2_SOURCE_PATHS["core_unit"]),
+        1024 * 1024).decode("utf-8")
+    for line in ("User=mcpdev", "Group=mcpdev", "NoNewPrivileges=yes",
+                 "PrivateTmp=yes", "ProtectSystem=strict", "ProtectHome=yes",
+                 "ReadWritePaths=/srv/abit-dev-linux/abit-ai/data",
+                 "UMask=0077", "Delegate=yes",
+                 "DelegateSubgroup=controller", "AppArmorProfile=chatgpt"):
+        if route_unit.splitlines().count(line) != 1:
+            raise ReleaseBlocked(
+                "owner route v2 unit lacks delegated namespace sandbox: " + line)
     launchers = {
         "core_launcher": '"ABIT_ORCH21_OWNER_ROUTE_PROTOCOL": "2",',
         "core_worker_launcher": '"ABIT_ORCH21_OWNER_ROUTE_PROTOCOL": "2",',
@@ -1353,6 +1421,7 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             "APPROVED_SSH_KNOWN_HOSTS_SHA256": plan["guest"]["ssh_known_hosts_sha256"],
             "SSH_OPERATOR_UID": 722237112,
             "SSH_OPERATOR_USER": "jimran@abitcons.com",
+            "CORE_WEBUI_ENVFILE": "/etc/abit-ai/orch21-owner-route-v2.env",
         },
     }
     for label, pins in expected.items():
@@ -1643,6 +1712,29 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
     erp = receipts.get("erp_dependencies", {}).get("owner_route_v2_readback")
     relay = receipts.get("operator_recovery", {}).get("relay_edge_v2_readback")
     relay_plan = plan["relay_edge"]
+    legacy = manifest["erp_channel_client"]
+    v1_guard = receipts.get("erp_channel_client", {}).get("legacy_v1_guard_readback")
+    v1_runtime = ("/home/frappe/frappe-bench/sites/erp.abit.ai/private/"
+                  "agentic-governance/channel-runtime/pm-pickup-1417dc43-20261117-v1")
+    expected_v1_guard = {
+        "host_guard_path": "/usr/local/libexec/abit-erp-agentic-channel/orch21_v1_candidate_guard.py",
+        "host_guard_sha256": plan["source_sha256"]["erp_v1_host_guard"],
+        "native_guard_path": v1_runtime + "/native_guard.py",
+        "native_guard_sha256": plan["source_sha256"]["erp_v1_native_guard"],
+        "runtime_manifest_path": v1_runtime + "/runtime-file-manifest.json",
+        "runtime_manifest_sha256": plan["source_sha256"]["erp_v1_runtime_manifest"],
+        "runtime_file_count": 206,
+        "unit_sha256": legacy["unit_sha256"],
+        "backend_container_id": legacy["backend_container_id"],
+        "operator_readback_verified": True,
+        "full_native_runtime_verified": True,
+        "no_legacy_fallback_restored": True,
+    }
+    if (not _v2_exact(v1_guard, (*expected_v1_guard, "guard_probe_sha256"))
+            or any(type(v1_guard[key]) is not type(value) or v1_guard[key] != value
+                   for key, value in expected_v1_guard.items())
+            or not _v2_hash(v1_guard["guard_probe_sha256"])):
+        raise ReleaseBlocked("legacy v1 candidate runtime guard is unproven")
     if (not _v2_exact(relay, (*relay_plan, "relay_running", "edge_running",
                               "relay_process_uid", "edge_process_uid",
                               "relay_mainpid", "edge_mainpid",

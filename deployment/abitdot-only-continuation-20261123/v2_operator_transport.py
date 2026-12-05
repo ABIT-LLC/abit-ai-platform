@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.serialization import (
 
 CORE_HELPER = Path("/srv/abit-dev-linux/abit-ai/deployment/owner-route-v2-core-operator.py")
 CORE_PYTHON = "/srv/abit-dev-linux/abit-ai/venv/bin/python"
+CORE_WEBUI_ENVFILE = Path("/etc/abit-ai/orch21-owner-route-v2.env")
 CORE_RUNTIME = "/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime"
 CORE_PRIVATE_DATA_DIR = "/srv/abit-dev-linux/abit-ai/data/owner-route-v2"
 CORE_OWNER_UID = 999
@@ -122,6 +123,35 @@ def _sha(path: Path) -> str:
         os.close(fd)
 
 
+def _core_webui_secret() -> str:
+    """Pass the separate Core service secret to its restricted route operator.
+
+    The package import needs this setting. Keep the value out of argv and
+    require the exact private EnvironmentFile used by the v2 Core unit.
+    """
+    path = CORE_WEBUI_ENVFILE
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0
+                or stat.S_IMODE(before.st_mode) != 0o600
+                or before.st_nlink != 1 or not 0 < before.st_size <= 128):
+            raise OperatorRouteDenied("private Core service environment changed")
+        raw = os.read(fd, 129)
+        after = os.fstat(fd)
+        if (len(raw) != before.st_size or before.st_ino != after.st_ino
+                or before.st_dev != after.st_dev
+                or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_size != after.st_size):
+            raise OperatorRouteDenied("private Core service environment changed during read")
+    finally:
+        os.close(fd)
+    match = re.fullmatch(rb"WEBUI_SECRET_KEY=([A-Za-z0-9_-]{64})\n?", raw)
+    if match is None:
+        raise OperatorRouteDenied("private Core service secret format changed")
+    return match.group(1).decode("ascii")
+
+
 def _canonical(value) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -179,12 +209,15 @@ class FixedV2OperatorCommandRoute:
             raise OperatorRouteDenied("unreviewed Core operator operation")
         if _sha(CORE_HELPER) != self.core_helper_sha256:
             raise OperatorRouteDenied("installed Core operator helper changed")
-        argv = ["/usr/bin/sudo", "-n", "-u", "mcpdev", "/usr/bin/env",
+        secret = _core_webui_secret()
+        argv = ["/usr/bin/sudo", "-n", "--preserve-env=WEBUI_SECRET_KEY",
+                "-u", "mcpdev", "/usr/bin/env",
                 "PYTHONPATH=" + CORE_RUNTIME, "PYTHON_DOTENV_DISABLED=1",
                 "ABIT_ORCH21_OWNER_ROUTE_PROTOCOL=2", CORE_PYTHON,
                 str(CORE_HELPER), operation]
+        env = {**os.environ, "WEBUI_SECRET_KEY": secret}
         result = subprocess.run(argv, input=payload, capture_output=True,
-                                timeout=20, check=False)
+                                timeout=20, check=False, env=env)
         if result.returncode != 0 or len(result.stdout) > 4096 or result.stderr:
             raise OperatorRouteDenied("fixed Core operator command outcome is unknown")
         try:

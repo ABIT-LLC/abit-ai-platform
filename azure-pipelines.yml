@@ -320,7 +320,7 @@ jobs:
           npm run test:frontend -- --run 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend.log"
           node --test deployment/windows/aibit-relay/tests/*.test.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/relay.log"
           "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_release_controller.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/release-controller.log"
-          "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p 'test_erp_stage*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erp-stage.log"
+          "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p 'test_erp_*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erp-stage.log"
           "$ABIT_PYTHON" - <<'ERP_STAGE_SUMMARY'
           import hashlib, json, os, pathlib, re
           root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
@@ -328,7 +328,7 @@ jobs:
           raw = log.read_bytes()
           data = raw.decode()
           counts = re.findall(r'^Ran (\d+) tests? in ', data, re.M)
-          assert len(counts) == 1 and int(counts[0]) >= 89, 'ERP stage suite missing tests'
+          assert len(counts) == 1 and int(counts[0]) >= 276, 'ERP stage/recovery suite missing tests'
           assert re.search(r'^OK$', data, re.M), 'ERP stage suite did not pass completely'
           assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', data, re.M)
           paths = [
@@ -339,14 +339,30 @@ jobs:
               'deployment/abitdot-only-continuation-20261123/test_erp_stage_controller.py',
               'deployment/abitdot-only-continuation-20261123/test_erp_stage_guest.py',
               'deployment/abitdot-only-continuation-20261123/test_erp_stage_prepare.py',
+              'deployment/abitdot-only-continuation-20261123/erp_stage_recovery_controller.py',
+              'deployment/abitdot-only-continuation-20261123/release_controller.py',
+              'deployment/linux/abit-ai/owner-route-v2-core-operator.py',
+              'deployment/abitdot-only-continuation-20261123/owner-delegated-single-operator.json',
+              'deployment/abitdot-only-continuation-20261123/erp_stage_recovery_postcheck.py',
+              'deployment/linux/abit-ai/erp_postmigration_recovery_operator.py',
+              'deployment/linux/abit-ai/agentic-gateway/erp_channel_v1_candidate_host_guard.py',
+              'deployment/abitdot-only-continuation-20261123/test_erp_stage_recovery_controller.py',
+              'deployment/abitdot-only-continuation-20261123/test_erp_postmigration_recovery_guest.py',
           ]
           modules = sorted(path.name for path in
-                           (root / 'deployment/abitdot-only-continuation-20261123').glob('test_erp_stage*.py'))
-          assert modules == ['test_erp_stage_controller.py', 'test_erp_stage_guest.py', 'test_erp_stage_prepare.py']
-          observed_modules = re.findall(r'^test_[A-Za-z0-9_]+ \((test_erp_stage_[A-Za-z0-9_]+)\.', data, re.M)
+                           (root / 'deployment/abitdot-only-continuation-20261123').glob('test_erp_*.py'))
+          required_counts = {
+              'test_erp_postmigration_recovery_guest': 52,
+              'test_erp_stage_controller': 75,
+              'test_erp_stage_guest': 63,
+              'test_erp_stage_prepare': 17,
+              'test_erp_stage_recovery_controller': 69,
+          }
+          assert modules == sorted(name + '.py' for name in required_counts), modules
+          observed_modules = re.findall(r'^test_[A-Za-z0-9_]+ \((test_erp_[A-Za-z0-9_]+)\.', data, re.M)
           test_counts = {pathlib.Path(name).stem: observed_modules.count(pathlib.Path(name).stem)
                          for name in modules}
-          assert all(count > 0 for count in test_counts.values()), test_counts
+          assert all(test_counts[name] >= minimum for name, minimum in required_counts.items()), test_counts
           assert sum(test_counts.values()) == int(counts[0]), test_counts
           summary = {
               'schema': 'abit.orch21.erp-stage-tests.v1',

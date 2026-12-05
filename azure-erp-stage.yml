@@ -18,6 +18,9 @@ parameters:
       - stage
       - verify
       - rollback
+      - recovery-preflight
+      - recover
+      - recovery-verify
 pool:
   name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
   demands:
@@ -49,6 +52,7 @@ jobs:
           cmp deployment/abitdot-only-continuation-20261123/erp_stage_artifact_prepare.py \
             "$source_root/deployment/abitdot-only-continuation-20261123/erp_stage_artifact_prepare.py"
           script=erp_stage_controller.py
+          manifest_basename=erp-stage-$ERP_STAGE_RELEASE_ID.manifest.json
           case "$ERP_STAGE_ACTION" in
             prepare) script=erp_stage_artifact_prepare.py; operation=--prepare-artifacts ;;
             verify-preparation) script=erp_stage_artifact_prepare.py; operation=--verify-artifacts ;;
@@ -56,17 +60,35 @@ jobs:
             stage) operation=--stage-erp ;;
             verify) operation=--verify-erp-stage ;;
             rollback) operation=--rollback-erp-stage ;;
+            recovery-preflight) script=erp_stage_recovery_controller.py; operation=--preflight-recovery ;;
+            recover) script=erp_stage_recovery_controller.py; operation=--recover ;;
+            recovery-verify) script=erp_stage_recovery_controller.py; operation=--verify-recovery ;;
             *) exit 2 ;;
           esac
+          if [[ "$script" = erp_stage_recovery_controller.py ]]; then
+            manifest_basename=erp-stage-recovery-$ERP_STAGE_RELEASE_ID.manifest.json
+            for recovery_source in \
+              deployment/abitdot-only-continuation-20261123/erp_stage_recovery_controller.py \
+              deployment/abitdot-only-continuation-20261123/erp_stage_recovery_postcheck.py \
+              deployment/linux/abit-ai/erp_postmigration_recovery_operator.py; do
+              cmp "$recovery_source" "$source_root/$recovery_source"
+            done
+          fi
           evidence=/etc/abit-ai/orch21-release-trust
+          operation_status=0
           sudo -n /srv/abit-dev-linux/abit-ai/venv/bin/python -B \
             "$source_root/deployment/abitdot-only-continuation-20261123/$script" \
-            --manifest "$evidence/erp-stage-$ERP_STAGE_RELEASE_ID.manifest.json" \
+            --manifest "$evidence/$manifest_basename" \
             --manifest-sha256 "$ERP_STAGE_MANIFEST_SHA256" \
             --receipts-dir "$evidence" --trust-dir "$evidence" \
             --source-root "$source_root/backend/open_webui" \
             --guest-operator-manifest-copy "$evidence/erp-stage-$ERP_STAGE_RELEASE_ID.guest.json" \
-            "$operation" > "$(Build.ArtifactStagingDirectory)/erp-stage-result.json"
+            "$operation" > "$(Build.ArtifactStagingDirectory)/erp-stage-result.json" || {
+              operation_status=$?
+              # A bounded recovery HELD receipt remains an actual failed outcome,
+              # while its JSON and summary are retained by the always publisher.
+              test "$script" = erp_stage_recovery_controller.py || exit "$operation_status"
+            }
           python3 - <<'ERP_STAGE_RESULT'
           import hashlib, json, os, pathlib
           path = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'erp-stage-result.json'
@@ -94,9 +116,26 @@ jobs:
               'status': data.get('status'),
               'v2_activation_performed': False,
           }
+          if os.environ['ERP_STAGE_ACTION'] in {'recovery-preflight', 'recover', 'recovery-verify'}:
+              assert data['manifest_sha256'] == os.environ['ERP_STAGE_MANIFEST_SHA256']
+              assert data['original_stage_confirmed'] is False
+              assert data['production_acceptance_proven'] is False
+              result.update({
+                  'command_id': data['command_id'],
+                  'recovery_command_id': data['recovery_command_id'],
+                  'authorization_sha256': data['authorization_sha256'],
+                  'recovery_completed': data.get('recovery_completed', False),
+                  'recovery_confirmed': data.get('recovery_confirmed', False),
+                  'postdeployment_verified': data.get('postdeployment_verified', False),
+                  'original_recovery_acknowledged': data.get('original_recovery_acknowledged', False),
+                  'mutation_performed': data['mutation_performed'],
+                  'v1_registration_proven': data.get('v1_registration_proven', False),
+                  'production_acceptance_proven': False,
+              })
           path.with_name('erp-stage-summary.json').write_text(json.dumps(result, indent=2) + '\n')
           print(json.dumps(result))
           ERP_STAGE_RESULT
+          exit "$operation_status"
         displayName: Execute the exact signed ERP operation once
         env:
           ERP_STAGE_EXPECTED_COMMIT: ${{ parameters.expectedCommit }}

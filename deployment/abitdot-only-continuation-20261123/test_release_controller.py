@@ -1431,6 +1431,20 @@ class ReleaseControllerTests(unittest.TestCase):
                     release.ReleaseBlocked, "staged runtime or launcher"):
                 release.verify_v2_release_sources(alternate, source)
             staged.write_bytes(original)
+        route_unit = repo / release.V2_SOURCE_PATHS["core_unit"]
+        original = route_unit.read_bytes()
+        for directive in (b"Delegate=yes", b"DelegateSubgroup=controller",
+                          b"AppArmorProfile=chatgpt"):
+            altered = original.replace(directive + b"\n", b"", 1)
+            self.assertNotEqual(altered, original, directive)
+            route_unit.write_bytes(altered)
+            alternate = copy.deepcopy(value)
+            alternate["owner_route_v2"]["source_sha256"]["core_unit"] = (
+                hashlib.sha256(altered).hexdigest())
+            with self.subTest(directive=directive), self.assertRaisesRegex(
+                    release.ReleaseBlocked, "delegated namespace sandbox"):
+                release.verify_v2_release_sources(alternate, source)
+            route_unit.write_bytes(original)
         changed = repo / release.V2_SOURCE_PATHS["core_unit"]
         changed.write_bytes(b"changed unit")
         with self.assertRaisesRegex(release.ReleaseBlocked, "hash changed: core_unit"):

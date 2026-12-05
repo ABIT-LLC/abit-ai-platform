@@ -1296,6 +1296,21 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
                      "/srv/abit-dev-linux/abit-ai/deployment/" + runner):
             if unit.splitlines().count(line) != 1:
                 raise ReleaseBlocked("owner route v2 unit lacks staged runtime or launcher: " + label)
+    # The owner-route HTTP process executes repository and attachment
+    # operations. It needs the same delegated cgroup and user-namespace
+    # AppArmor profile as the tested serving Core, while retaining its
+    # read-only filesystem and no-new-privileges service hardening.
+    route_unit = _read_regular(
+        _safe_release_path(repo, V2_SOURCE_PATHS["core_unit"]),
+        1024 * 1024).decode("utf-8")
+    for line in ("User=mcpdev", "Group=mcpdev", "NoNewPrivileges=yes",
+                 "PrivateTmp=yes", "ProtectSystem=strict", "ProtectHome=yes",
+                 "ReadWritePaths=/srv/abit-dev-linux/abit-ai/data",
+                 "UMask=0077", "Delegate=yes",
+                 "DelegateSubgroup=controller", "AppArmorProfile=chatgpt"):
+        if route_unit.splitlines().count(line) != 1:
+            raise ReleaseBlocked(
+                "owner route v2 unit lacks delegated namespace sandbox: " + line)
     launchers = {
         "core_launcher": '"ABIT_ORCH21_OWNER_ROUTE_PROTOCOL": "2",',
         "core_worker_launcher": '"ABIT_ORCH21_OWNER_ROUTE_PROTOCOL": "2",',

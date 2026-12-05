@@ -446,6 +446,7 @@ class ReconciliationAuthorityTests(ReconciliationCase):
 
     def test_no_cross_command_or_path_receipt_lookup(self):
         for command in ("../" + reconcile.RECONCILIATION_COMMAND, completion.COMPLETION_COMMAND,
+                        "ORCH21-ERP-RECONCILE-20261205-06",
                         reconcile.RECONCILIATION_COMMAND + "-OTHER"):
             self.denied(lambda command=command: reconcile._receipt_path(
                 self.fixture.receipts_dir, command, "release_approval"))
@@ -780,6 +781,58 @@ class ReconciliationReadOnlyFlowTests(ReconciliationCase):
         self.assertIsNone(value["guest_proof_verified_at_unix"])
         self.assertIsNone(value["normalization_proof"])
         self.assertEqual(self.actions.calls, ["verify"])
+
+    def test_cli_string_source_root_reaches_real_source_and_authority_validation(self):
+        output = io.StringIO()
+        # Only the protected-context check and external observation boundary
+        # are simulated. Manifest/Git/history/signature validators stay real.
+        with patch.object(reconcile.os, "geteuid", return_value=0), \
+             patch.object(release, "verify_source_identity",
+                          wraps=release.verify_source_identity) as source_validator, \
+             patch.object(reconcile, "_load_certificate", return_value=self.certified), \
+             patch.object(reconcile, "FixedReadonlyReconciliationActions",
+                          return_value=self.actions), redirect_stdout(output):
+            result = reconcile.main([
+                "--reconcile-completion", "--manifest", str(self.manifest_path),
+                "--manifest-sha256", self.manifest_sha,
+                "--receipts-dir", str(self.fixture.receipts_dir),
+                "--trust-dir", str(self.fixture.trust_dir),
+                "--source-root", str(self.fixture.source_root),
+                "--guest-operator-manifest-copy", str(self.fixture.guest_path)])
+        self.assertEqual(result, 0)
+        value = json.loads(output.getvalue())
+        self.assertIs(value["reconciliation_verified"], True)
+        self.assertEqual(value["commit"], self.commit)
+        self.assertEqual(value["reconciliation_command_id"], reconcile.RECONCILIATION_COMMAND)
+        source_validator.assert_called()
+        for call in source_validator.call_args_list:
+            self.assertIsInstance(call.args[1], Path)
+            self.assertEqual(call.args[1], self.fixture.source_root)
+        self.assertEqual(self.actions.calls, ["verify", "postcheck"])
+        self.assert_no_effect_claims(value)
+        self.unchanged()
+
+    def test_cli_string_source_root_still_rejects_dirty_source_before_guest_reads(self):
+        path = self.fixture.repository / reconcile.SOURCE_PATHS["reconciliation_controller"]
+        path.write_bytes(path.read_bytes() + b"\n# uncommitted fixture source drift\n")
+        with patch.object(reconcile.os, "geteuid", return_value=0), \
+             patch.object(release, "verify_source_identity",
+                          wraps=release.verify_source_identity) as source_validator, \
+             patch.object(reconcile, "_load_certificate") as certificate, \
+             patch.object(reconcile, "FixedReadonlyReconciliationActions") as factory:
+            self.denied(lambda: reconcile.main([
+                "--reconcile-completion", "--manifest", str(self.manifest_path),
+                "--manifest-sha256", self.manifest_sha,
+                "--receipts-dir", str(self.fixture.receipts_dir),
+                "--trust-dir", str(self.fixture.trust_dir),
+                "--source-root", str(self.fixture.source_root),
+                "--guest-operator-manifest-copy", str(self.fixture.guest_path)]))
+        source_validator.assert_called_once()
+        self.assertIsInstance(source_validator.call_args.args[1], Path)
+        certificate.assert_not_called()
+        factory.assert_not_called()
+        self.assertEqual(self.actions.calls, [])
+        self.unchanged()
 
     def test_cli_emits_explicit_held_and_nonzero_without_effect_switches(self):
         self.actions.fail_transport = True

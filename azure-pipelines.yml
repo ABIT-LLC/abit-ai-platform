@@ -328,7 +328,7 @@ jobs:
           raw = log.read_bytes()
           data = raw.decode()
           counts = re.findall(r'^Ran (\d+) tests? in ', data, re.M)
-          reconciliation_minimum = 65  # Final reviewed reconciliation regression inventory.
+          reconciliation_minimum = 67  # Final reviewed reconciliation regression inventory.
           assert type(reconciliation_minimum) is int and reconciliation_minimum > 0, 'reconciliation count is unbound'
           assert len(counts) == 1 and int(counts[0]) >= 443 + reconciliation_minimum, 'ERP stage/recovery/completion/reconciliation suite missing tests'
           assert re.search(r'^OK$', data, re.M), 'ERP stage suite did not pass completely'

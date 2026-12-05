@@ -37,7 +37,7 @@ RECEIPT_SCHEMA = "abit.orch21.erp-completion-readonly-reconciliation.receipt.v1"
 RESULT_SCHEMA = "abit.orch21.erp-completion-readonly-reconciliation.result.v1"
 CERTIFICATE_SCHEMA = "abit.orch21.erp-frontend-hostconfig-normalization.v1"
 PURPOSE = "reconcile_erp_frontend_readonly"
-RECONCILIATION_COMMAND = "ORCH21-ERP-RECONCILE-20261205-06"
+RECONCILIATION_COMMAND = "ORCH21-ERP-RECONCILE-20261205-07"
 HISTORICAL_COMMIT = "e7739b9d8d0fe21524d05bbc2681dc545234d78f"
 HISTORICAL_CONTROLLER_SHA = "0babb4e6622dec64feb7bb10a908b3a37047dfec16e3f0320e5bfe00995eb5be"
 HISTORICAL_OPERATOR_SHA = "b4868621cc4e6424cd0fbe408e4d7107d412cc1a17faf9166180d0484857aa89"
@@ -931,6 +931,7 @@ def reconcile_completion(manifest_path, expected_sha256, receipts_dir, trust_dir
     _enabled()
     require(os.geteuid() == 0, "read-only reconciliation requires the protected operator context")
     path, directory = Path(manifest_path), Path(receipts_dir)
+    source_root = Path(source_root)
     require(path.parent == directory, "reconciliation manifest/receipt directories differ")
     manifest, digest, commit = load_reconciliation_manifest(path, expected_sha256, source_root)
     historical = _load_historical_context(manifest, directory, trust_dir, source_root)

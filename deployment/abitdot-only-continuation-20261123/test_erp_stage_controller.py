@@ -56,6 +56,57 @@ def private_write(path, data):
     path.chmod(0o600)
 
 
+def metadata_plan(native_sources):
+    """Synthetic finite plan; no live workspace identity or evidence is copied."""
+    exports = (
+        ("ABIT CRM", "workspace/abit_crm/abit_crm.json"),
+        ("ABiT Sales Intelligence", "workspace/abit_sales_intelligence/abit_sales_intelligence.json"),
+        ("ABIT.AI", "workspace/abit.ai/abit.ai.json"),
+        ("BIG AI Chat Workspace Backup", "workspace/big_ai_chat_workspace_backup/big_ai_chat_workspace_backup.json"),
+        ("Team Chat", "workspace/team_chat/team_chat.json"),
+    )
+    files = [
+        {"path": "abit_ai_assistant/" + name, "sha256": value,
+         "bytes": 128, "mode": "100644"}
+        for name, value in native_sources.items()
+    ]
+    files.extend(
+        {"path": "abit_ai_assistant/fixture_%03d.py" % number,
+         "sha256": digest(("fixture-source-%03d" % number).encode()),
+         "bytes": 128, "mode": "100644"}
+        for number in range(266))
+    return {
+        "schema": "abit.orch21.erp-metadata-preservation.v1",
+        "before_rows_sha256": digest(b"fixture-before-protected-rows"),
+        "after_rows_sha256": digest(b"fixture-after-sidebar-classification"),
+        "row_counts": {
+            "Workspace": 5, "Workspace Chart": 4, "Workspace Custom Block": 4,
+            "Workspace Link": 22, "Workspace Number Card": 10,
+            "Workspace Quick List": 4, "Workspace Shortcut": 26,
+            "Has Role": 2, "Workspace Sidebar": 1, "Workspace Sidebar Item": 1,
+        },
+        "sidebar": {
+            "name": "My Workspaces-fixture@example.test",
+            "for_user": "fixture@example.test",
+        },
+        "exports": [
+            {"name": name, "path": path,
+             "sha256": digest(("fixture-export-" + name).encode()),
+             "bytes": 256, "uid": 1000, "gid": 1000, "mode": 0o644,
+             "preimage_sha256": None}
+            for name, path in sorted(exports)
+        ],
+        "source_inventory": {
+            "commit": release.CANONICAL_ERP_MERGED_MAIN_COMMIT,
+            "tree": release.CANONICAL_ERP_MERGED_MAIN_TREE,
+            "package_tree": "a" * 40, "count": 269,
+            "files": sorted(files, key=lambda item: item["path"]),
+        },
+        "cache_policy": "forbid",
+        "bytecode_environment": {"PYTHONDONTWRITEBYTECODE": "1"},
+    }
+
+
 class Fixture:
     def __init__(self, root):
         self.root = root
@@ -91,6 +142,13 @@ class Fixture:
         self.commit = self.commit_source()
         self.now = int(time.time())
         self.ci_hash = digest(b"isolated-exact-candidate-azure-artifact")
+        guest_module = stage._module(
+            "isolated_stage_guest_contract",
+            actual_root / stage.SOURCE_PATHS["erp_eight_operator"])
+        self.native_sources = {
+            name: digest(("fixture-native-source-" + name).encode())
+            for name in guest_module.STAGE_NATIVE_FILES}
+        self.metadata_preservation = metadata_plan(self.native_sources)
         artifacts = {}
         for name in (
                 "offguest_site_backup", "isolated_restore_evidence",
@@ -116,6 +174,16 @@ class Fixture:
                     "shared_site_probe_passed": True,
                     "database_restore_required": False,
                     "schema_change_class": "additive",
+                    "metadata_preservation_plan_sha256": data_hash(self.metadata_preservation),
+                    "data_preservation": {
+                        "critical_business_data_preserved": True,
+                        "shared_site_data_preserved": True,
+                        "custom_configuration_preserved": True,
+                        "workspace_visibility_preserved": True,
+                        "runtime_source_inventory_preserved": True,
+                        "unreviewed_deletions": 0,
+                        "review_sha256": digest(b"fixture-data-preservation-review"),
+                    },
                     "evidence_sha256": {
                         part: digest(("fixture-" + part).encode())
                         for part in ("before_schema", "after_schema",
@@ -165,6 +233,7 @@ class Fixture:
                 "site_id": stage.SITE,
                 "command_id": "original-stage-fixture-0001",
                 "source_ci_sha256": self.ci_hash,
+                "metadata_preservation": copy.deepcopy(self.metadata_preservation),
                 "backup": {
                     "sha256": artifacts["offguest_site_backup"]["sha256"],
                     "offguest_copy_sha256": artifacts["offguest_site_backup"]["sha256"],
@@ -180,9 +249,6 @@ class Fixture:
             },
         }
         # A complete pure guest contract permits direct cross-boundary tests.
-        guest_module = stage._module(
-            "isolated_stage_guest_contract",
-            actual_root / stage.SOURCE_PATHS["erp_eight_operator"])
         runtime = json.loads((actual_root / stage.SOURCE_PATHS[
             "legacy_runtime_manifest"]).read_text())
         plan = self.guest["erp_stage"]
@@ -194,9 +260,7 @@ class Fixture:
         plan["rollback"].update(
             policy="schema_compatible_images_only",
             compatible_sites=list(guest_module.STAGE_SHARED_SITES))
-        plan["native_source_sha256"] = {
-            name: digest(("fixture-native-source-" + name).encode())
-            for name in guest_module.STAGE_NATIVE_FILES}
+        plan["native_source_sha256"] = copy.deepcopy(self.native_sources)
         plan["site_config_preimages"] = {
             site: digest(("fixture-site-config-" + site).encode())
             for site in guest_module.STAGE_SHARED_SITES}
@@ -416,7 +480,29 @@ class Fixture:
             "migration_verified": True, "legacy_channel_verified": True,
             "v2_activation_performed": False, "database_rollback_performed": False,
             "governance_queue_readback": self.queue(),
+            "metadata_preservation": {
+                "status": "verified",
+                "orphan_scope_verified": True,
+                "plan_sha256": data_hash(self.guest["erp_stage"]["metadata_preservation"]),
+                "before_rows_sha256": self.metadata_preservation["before_rows_sha256"],
+                "after_rows_sha256": self.metadata_preservation["after_rows_sha256"],
+                "protected_row_count": 79,
+                "source_inventory_sha256": data_hash(
+                    self.metadata_preservation["source_inventory"]),
+                "export_files_verified": True,
+                "temporary_exports_removed": True,
+                "runtime_source_inventory_verified": True,
+                "sidebar_classification_retained": True,
+            },
         }
+        if mode == "stage-preflight":
+            detail["metadata_preservation"] = {
+                "status": "ready", "mutation_performed": False,
+                "orphan_scope_verified": True,
+                "plan_sha256": data_hash(self.guest["erp_stage"]["metadata_preservation"]),
+                "before_rows_sha256": self.metadata_preservation["before_rows_sha256"],
+                "protected_row_count": 79,
+            }
         if mode in {"stage-rollback", "stage-rollback-readback"}:
             approval = self.rollback_approval
             detail.update(
@@ -426,7 +512,16 @@ class Fixture:
                 rollback_command_id=approval["rollback_command_id"],
                 original_stage_intent_sha256=approval["original_stage_intent_sha256"],
                 rollback_intent_sha256=digest(b"original-rollback-intent"),
-                legacy_preimages_verified=True)
+                legacy_preimages_verified=True,
+                metadata_preservation={
+                    "status": "verified",
+                    "orphan_scope_verified": True,
+                    "plan_sha256": data_hash(self.guest["erp_stage"]["metadata_preservation"]),
+                    "observed_rows_sha256": self.metadata_preservation["after_rows_sha256"],
+                    "protected_row_count": 79,
+                    "protected_rows_verified": True,
+                    "sidebar_classification_retained": True,
+                })
         return {
             "schema": stage.transport.GUEST_OPERATOR_SCHEMA, "mode": mode,
             "release_id": self.manifest["release_id"],
@@ -554,6 +649,34 @@ class ERPStageSecurityTests(unittest.TestCase):
             with self.subTest(change=number):
                 value = copy.deepcopy(self.fixture.guest)
                 mutation(value)
+                with self.assertRaises((stage.StageBlocked, RuntimeError)):
+                    self.real_guest(value)
+                self.assertEqual(self.actions.calls, [])
+
+    def test_real_guest_metadata_environment_allows_only_explicit_no_bytecode_scope(self):
+        environments = (
+            None, {}, {"PYTHONDONTWRITEBYTECODE": "0"},
+            {"PYTHONDONTWRITEBYTECODE": ""},
+            {"PYTHONDONTWRITEBYTECODE": 1},
+            {"PYTHONDONTWRITEBYTECODE": True},
+            {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": "/tmp/unapproved"},
+            {"PYTHONDONTWRITEBYTECODE": "1", "LD_PRELOAD": "/tmp/unapproved.so"},
+        )
+        for environment in environments:
+            with self.subTest(environment=environment):
+                value = copy.deepcopy(self.fixture.guest)
+                value["erp_stage"]["metadata_preservation"]["bytecode_environment"] = environment
+                with self.assertRaises((stage.StageBlocked, RuntimeError)):
+                    self.real_guest(value)
+                self.assertEqual(self.actions.calls, [])
+        for change in ("missing_environment", "relaxed_cache_policy"):
+            with self.subTest(change=change):
+                value = copy.deepcopy(self.fixture.guest)
+                preservation = value["erp_stage"]["metadata_preservation"]
+                if change == "missing_environment":
+                    del preservation["bytecode_environment"]
+                else:
+                    preservation["cache_policy"] = "verified_source_bytecode"
                 with self.assertRaises((stage.StageBlocked, RuntimeError)):
                     self.real_guest(value)
                 self.assertEqual(self.actions.calls, [])
@@ -811,6 +934,65 @@ class ERPStageSecurityTests(unittest.TestCase):
                 self.assertEqual(self.actions.calls, [])
                 self.assertFalse(self.journal().exists())
 
+
+    def test_compatibility_requires_verified_business_and_custom_configuration_preservation(self):
+        f = self.fixture
+        row = f.receipts["backup"]["artifacts"]["schema_compatibility_evidence"]
+        original = json.loads(Path(row["path"]).read_text())
+        cases = (
+            ("missing_proof", None),
+            ("missing_custom_configuration", None),
+            ("critical_business_data_preserved", False),
+            ("shared_site_data_preserved", False),
+            ("custom_configuration_preserved", False),
+            ("workspace_visibility_preserved", False),
+            ("runtime_source_inventory_preserved", False),
+            ("missing_workspace_visibility", None),
+            ("missing_runtime_source_inventory", None),
+            ("unreviewed_deletions", 1),
+            ("unreviewed_deletions", False),
+            ("unreviewed_deletions", True),
+            ("review_sha256", ""),
+            ("review_sha256", "not-a-reviewed-evidence-hash"),
+        )
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                proof = copy.deepcopy(original)
+                if field == "missing_proof":
+                    del proof["data_preservation"]
+                elif field == "missing_custom_configuration":
+                    del proof["data_preservation"]["custom_configuration_preserved"]
+                elif field == "missing_workspace_visibility":
+                    del proof["data_preservation"]["workspace_visibility_preserved"]
+                elif field == "missing_runtime_source_inventory":
+                    del proof["data_preservation"]["runtime_source_inventory_preserved"]
+                else:
+                    proof["data_preservation"][field] = value
+                # Re-sign the exact changed artifact: the semantic preservation
+                # gate must reject even when schema/probes and signatures pass.
+                f.replace_compatibility(proof)
+                with self.assertRaises((stage.StageBlocked, ValueError)):
+                    f.authorize()
+                self.assertEqual(self.actions.calls, [])
+                self.assertFalse(self.journal().exists())
+
+    def test_compatibility_proof_must_bind_the_exact_signed_metadata_plan(self):
+        f = self.fixture
+        row = f.receipts["backup"]["artifacts"]["schema_compatibility_evidence"]
+        original = json.loads(Path(row["path"]).read_text())
+        for value in (None, True, "e" * 64, "missing"):
+            with self.subTest(binding=value):
+                proof = copy.deepcopy(original)
+                if value == "missing":
+                    proof.pop("metadata_preservation_plan_sha256")
+                else:
+                    proof["metadata_preservation_plan_sha256"] = value
+                f.replace_compatibility(proof)
+                with self.assertRaises((stage.StageBlocked, ValueError)):
+                    f.authorize()
+                self.assertEqual(self.actions.calls, [])
+                self.assertFalse(self.journal().exists())
+
     def test_native_dependency_heads_require_exact_commit_shapes(self):
         f = self.fixture
         for value in ("not-a-commit", True, "a" * 39):
@@ -854,6 +1036,34 @@ class ERPStageSecurityTests(unittest.TestCase):
         with patch.object(stage.os, "statvfs", return_value=SimpleNamespace(
                 f_bavail=stage.MIN_FREE_BYTES - 1, f_frsize=1)):
             self.assert_no_remote_effects(self.run_stage)
+
+    def test_preflight_requires_read_only_protected_metadata_preimages_before_stage(self):
+        changes = (
+            ("missing", None), ("status", "verified"),
+            ("missing_orphan_scope", None), ("orphan_scope_verified", False),
+            ("orphan_scope_verified", 1),
+            ("mutation_performed", True), ("mutation_performed", 0),
+            ("plan_sha256", "e" * 64), ("before_rows_sha256", "e" * 64),
+            ("protected_row_count", True), ("protected_row_count", 78),
+        )
+        for field, value in changes:
+            with self.subTest(field=field, value=value):
+                def alter(mode, receipt):
+                    if mode != "stage-preflight":
+                        return
+                    detail = receipt["journal"]["erp_stage"]
+                    if field == "missing":
+                        del detail["metadata_preservation"]
+                    elif field == "missing_orphan_scope":
+                        del detail["metadata_preservation"]["orphan_scope_verified"]
+                    else:
+                        detail["metadata_preservation"][field] = value
+                self.actions.alter = alter
+                self.actions.calls.clear()
+                with self.assertRaises(stage.StageBlocked):
+                    self.run_stage()
+                self.assertEqual(self.actions.calls, ["stage-preflight"])
+                self.assertFalse(self.journal().exists())
 
     def test_success_produces_stage_evidence_without_v2_activation(self):
         result = self.run_stage()
@@ -923,6 +1133,34 @@ class ERPStageSecurityTests(unittest.TestCase):
                 with self.assertRaises(stage.StageBlocked):
                     stage._confirm_stage(receipt, f.manifest, f.guest, "stage-readback")
 
+    def test_stage_completion_requires_preserved_rows_and_removed_temporary_exports(self):
+        f = self.fixture
+        changes = (
+            ("missing", None), ("status", "prepared"),
+            ("missing_orphan_scope", None), ("orphan_scope_verified", False),
+            ("orphan_scope_verified", 1),
+            ("plan_sha256", "e" * 64), ("before_rows_sha256", "e" * 64),
+            ("after_rows_sha256", "e" * 64), ("protected_row_count", True),
+            ("protected_row_count", 78), ("source_inventory_sha256", "e" * 64),
+            ("export_files_verified", False), ("temporary_exports_removed", False),
+            ("runtime_source_inventory_verified", False),
+            ("sidebar_classification_retained", False),
+        )
+        for mode in ("stage", "stage-readback"):
+            for field, value in changes:
+                with self.subTest(mode=mode, field=field, value=value):
+                    receipt = f.guest_receipt(mode)
+                    detail = receipt["journal"]["erp_stage"]
+                    if field == "missing":
+                        del detail["metadata_preservation"]
+                    elif field == "missing_orphan_scope":
+                        del detail["metadata_preservation"]["orphan_scope_verified"]
+                    else:
+                        detail["metadata_preservation"][field] = value
+                    with self.assertRaises(stage.StageBlocked):
+                        stage._confirm_stage(receipt, f.manifest, f.guest, mode)
+        self.assertEqual(self.actions.calls, [])
+
     def test_guest_receipt_cannot_claim_other_activation_or_wrong_original(self):
         f = self.fixture
         for field, value in (
@@ -950,6 +1188,48 @@ class ERPStageSecurityTests(unittest.TestCase):
         self.assertFalse(result["original_stage_confirmed"])
         self.assertFalse(result["automatic_retry_permitted"])
         self.assertFalse(result["mutation_performed"])
+
+    def test_completed_reconcile_requires_current_preservation_and_exact_runtime(self):
+        self.run_stage()
+        original = self.journal().read_bytes()
+        changes = ("missing_preservation", "exports_remain", "row_drift",
+                   "missing_orphan_scope", "unverified_orphan_scope", "image_pin", "candidate_image", "infrastructure", "missing_container")
+        for change in changes:
+            with self.subTest(change=change):
+                def alter(mode, receipt):
+                    if mode != "stage-reconcile":
+                        return
+                    detail = receipt["journal"]["erp_stage"]
+                    if change == "missing_preservation":
+                        del detail["metadata_preservation"]
+                    elif change == "exports_remain":
+                        detail["metadata_preservation"]["temporary_exports_removed"] = False
+                    elif change == "row_drift":
+                        detail["metadata_preservation"]["after_rows_sha256"] = "e" * 64
+                    elif change == "missing_orphan_scope":
+                        del detail["metadata_preservation"]["orphan_scope_verified"]
+                    elif change == "unverified_orphan_scope":
+                        detail["metadata_preservation"]["orphan_scope_verified"] = False
+                    elif change == "image_pin":
+                        receipt["image_roles"]["backend_worker"]["config_sha256"] = "e" * 64
+                    elif change == "candidate_image":
+                        receipt["container_roles"]["backend"]["image"] = "sha256:" + "e" * 64
+                    elif change == "infrastructure":
+                        receipt["container_roles"]["db"]["id"] = "e" * 64
+                    else:
+                        receipt["container_roles"].pop("scheduler")
+                    receipt["result_sha256"] = data_hash(receipt["container_roles"])
+                self.actions.alter = alter
+                self.actions.calls.clear()
+                with self.assertRaises(stage.StageBlocked):
+                    self.reconcile()
+                self.assertEqual(self.actions.calls, ["stage-reconcile"])
+                self.assertEqual(original, self.journal().read_bytes())
+        self.actions.alter = None
+        self.actions.calls.clear()
+        self.assertTrue(self.reconcile()["original_stage_confirmed"])
+        self.assertEqual(self.actions.calls, ["stage-reconcile"])
+        self.assertEqual(original, self.journal().read_bytes())
 
     def test_expired_original_approval_allows_only_historical_reconciliation(self):
         self.run_stage()
@@ -1166,6 +1446,49 @@ class ERPStageSecurityTests(unittest.TestCase):
                     stage._confirm_rollback(
                         value, f.manifest, f.guest, approval, "stage-rollback-readback")
 
+
+    def test_rollback_requires_exact_rows_for_each_legitimate_sidebar_classification(self):
+        approval = self.prepare_rollback()
+        f = self.fixture
+        planned = f.guest["erp_stage"]["metadata_preservation"]
+        for retained in (False, True):
+            with self.subTest(retained=retained):
+                receipt = f.guest_receipt("stage-rollback-readback")
+                preservation = receipt["journal"]["erp_stage"]["metadata_preservation"]
+                preservation.update(
+                    sidebar_classification_retained=retained,
+                    observed_rows_sha256=planned[
+                        "after_rows_sha256" if retained else "before_rows_sha256"])
+                stage._confirm_rollback(
+                    receipt, f.manifest, f.guest, approval, "stage-rollback-readback")
+                # The same observation cannot switch classification while
+                # retaining a hash from the other valid state.
+                preservation["sidebar_classification_retained"] = not retained
+                with self.assertRaises(stage.StageBlocked):
+                    stage._confirm_rollback(
+                        receipt, f.manifest, f.guest, approval, "stage-rollback-readback")
+        for field, value in (
+                ("missing", None), ("status", "prepared"),
+                ("missing_orphan_scope", None), ("orphan_scope_verified", False),
+                ("orphan_scope_verified", 1),
+                ("plan_sha256", "e" * 64), ("observed_rows_sha256", "e" * 64),
+                ("protected_row_count", True), ("protected_row_count", 78),
+                ("protected_rows_verified", False),
+                ("sidebar_classification_retained", 1),
+                ("sidebar_classification_retained", 0)):
+            with self.subTest(field=field, value=value):
+                receipt = f.guest_receipt("stage-rollback-readback")
+                detail = receipt["journal"]["erp_stage"]
+                if field == "missing":
+                    del detail["metadata_preservation"]
+                elif field == "missing_orphan_scope":
+                    del detail["metadata_preservation"]["orphan_scope_verified"]
+                else:
+                    detail["metadata_preservation"][field] = value
+                with self.assertRaises(stage.StageBlocked):
+                    stage._confirm_rollback(
+                        receipt, f.manifest, f.guest, approval, "stage-rollback-readback")
+        self.assertEqual(self.actions.calls, [])
 
     def observe_restored_rollback(self, *, held=False):
         """Present a fresh read-only guest observation of the original compensation."""

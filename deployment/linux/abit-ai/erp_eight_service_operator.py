@@ -202,12 +202,42 @@ def validate_original_mount_sources(item):
             "Image-declared volume lacks explicit original source")
 
 
-def verify_staged_mounts(role, old, staged, mtls, image_id, release_id):
+
+def _stage_expected_config(original, stage_plan=None):
+    """The signed metadata phase permits one explicit Env change; all else is exact."""
+    result = copy.deepcopy(original)
+    if stage_plan is None:
+        return result
+    settings = stage_plan["metadata_preservation"]["bytecode_environment"]
+    require(settings == {"PYTHONDONTWRITEBYTECODE": "1"}, "ERP stage bytecode policy differs")
+    source = original.get("Env")
+    require(source is None or type(source) is list, "ERP stage original environment differs")
+    updated, seen, found = [], set(), False
+    for entry in source or []:
+        require(type(entry) is str and "=" in entry and "\x00" not in entry,
+                "ERP stage original environment contains an invalid entry")
+        key = entry.split("=", 1)[0]
+        require(bool(key) and key not in seen, "ERP stage original environment has duplicate keys")
+        seen.add(key)
+        if key == "PYTHONDONTWRITEBYTECODE":
+            updated.append("PYTHONDONTWRITEBYTECODE=1")
+            found = True
+        else:
+            updated.append(entry)
+    if not found:
+        updated.append("PYTHONDONTWRITEBYTECODE=1")
+    result["Env"] = updated
+    return result
+
+def verify_staged_mounts(role, old, staged, mtls, image_id, release_id, stage_plan=None):
     """Check exact old volume names before starting any replacement process."""
     require(staged["State"]["Running"] is False and staged["Image"] == image_id,
             "Staged replacement identity changed: " + role)
     require(staged["Config"].get("Labels", {}).get("org.abit.orch21.erp.release_id") == release_id,
             "Staged replacement release custody changed: " + role)
+    if stage_plan is not None:
+        require(staged["Config"].get("Env") == _stage_expected_config(old["Config"], stage_plan)["Env"],
+                "ERP staged bytecode environment differs")
     expected = mount_identity(old)
     if role in ("backend", "agentic_governance_worker"):
         expected += [("bind", source, target, False) for source, target in mtls]
@@ -243,6 +273,10 @@ def check_images(api, manifest):
         require(labels.get("org.abit.orch21.erp.source_commit") == manifest["source_commit"], "Candidate source commit changed")
         require(labels.get("org.abit.orch21.erp.source_tree") == manifest["source_tree"], "Candidate source tree changed")
         require(labels.get("org.abit.orch21.erp.role") == pin["label_role"], "Candidate role changed")
+        if "erp_stage" in manifest:
+            source = validate_erp_stage_plan(manifest)["metadata_preservation"]["source_inventory"]
+            require(labels.get("org.abit.orch21.erp.source_package_tree") == source["package_tree"],
+                    "ERP stage candidate source package tree changed")
         result[role] = {
             "tag": pin["tag"], "guest_image_id": image["Id"],
             "config_sha256": pin["config_sha256"], "rootfs_sha256": pin["rootfs_sha256"],
@@ -292,8 +326,8 @@ def check_mtls_files(manifest):
     return result
 
 
-def replacement_payload(old, image_id, image_labels, role, mtls, release_id):
-    config = copy.deepcopy(old["Config"])
+def replacement_payload(old, image_id, image_labels, role, mtls, release_id, stage_plan=None):
+    config = _stage_expected_config(old["Config"], stage_plan)
     config["Image"] = image_id
     old_labels = config.get("Labels") or {}
     labels = {k: v for k, v in old_labels.items() if not k.startswith("org.abit.orch21.erp.")}
@@ -320,17 +354,18 @@ def replacement_payload(old, image_id, image_labels, role, mtls, release_id):
 NAMES_BY_NAME = {v: k for k, v in NAMES.items()}
 
 
-def verify_replacements(api, originals, images, result, mtls, release_id):
+def verify_replacements(api, originals, images, result, mtls, release_id, stage_plan=None):
     for role in APP_ROLES:
         new = api.inspect_container(NAMES[role])
         old = originals[role]
+        expected_config = _stage_expected_config(old["Config"], stage_plan)
         require(new["Id"] != old["Id"] and new["State"]["Running"] is True, "Replacement not running: " + role)
         require(new["Image"] == images[IMAGE_ROLE[role]]["guest_image_id"], "Replacement image changed: " + role)
         require(new["Config"].get("Labels", {}).get("org.abit.orch21.erp.release_id") == release_id,
                 "Replacement release custody changed: " + role)
         for field in set(new["Config"]) | set(old["Config"]):
             if field not in {"Image", "Labels"}:
-                require(new["Config"].get(field) == old["Config"].get(field),
+                require(new["Config"].get(field) == expected_config.get(field),
                         "Replacement Config changed: " + role + ":" + field)
         expected_host = copy.deepcopy(old["HostConfig"])
         if role in ("backend", "agentic_governance_worker"):
@@ -345,7 +380,7 @@ def verify_replacements(api, originals, images, result, mtls, release_id):
                 require(actual_value == expected_value,
                         "Replacement HostConfig changed: " + role + ":" + field)
         for field in ("Env", "Cmd", "Entrypoint", "User", "WorkingDir", "Volumes", "ExposedPorts", "Healthcheck"):
-            require(new["Config"].get(field) == old["Config"].get(field), "Replacement runtime Config changed: " + role + ":" + field)
+            require(new["Config"].get(field) == expected_config.get(field), "Replacement runtime Config changed: " + role + ":" + field)
         old_mounts = sorted((m["Type"], m.get("Name") or m.get("Source"), m["Destination"], m["RW"]) for m in old["Mounts"])
         new_mounts = sorted((m["Type"], m.get("Name") or m.get("Source"), m["Destination"], m["RW"]) for m in new["Mounts"])
         expected_mounts = old_mounts + ([("bind", source, target, False) for source, target in mtls]
@@ -446,7 +481,8 @@ def readback(api, manifest, manifest_sha, command_sha):
                       for role in set(NAMES) - set(APP_ROLES)})
     images = check_images(api, manifest)
     mtls = check_mtls_files(manifest)
-    verify_replacements(api, originals, images, current, mtls, release_id)
+    verify_replacements(api, originals, images, current, mtls, release_id,
+                        stage_plan=manifest.get("erp_stage"))
     return receipt("readback", manifest, manifest_sha, command_sha,
                    digest(original), current, images)
 
@@ -459,14 +495,15 @@ def optional_container(api, name):
         return None
 
 
-def verify_partial_candidate(role, current, old, images, release_id):
+def verify_partial_candidate(role, current, old, images, release_id, stage_plan=None):
+    expected_config = _stage_expected_config(old["Config"], stage_plan)
     require(current["Image"] == images[IMAGE_ROLE[role]]["guest_image_id"],
             "Partial replacement image changed: " + role)
     require(current["Config"].get("Labels", {}).get("org.abit.orch21.erp.release_id") == release_id,
             "Partial replacement release custody changed: " + role)
     for field in ("Env", "Cmd", "Entrypoint", "User", "WorkingDir", "Volumes",
                   "ExposedPorts", "Healthcheck"):
-        require(current["Config"].get(field) == old["Config"].get(field),
+        require(current["Config"].get(field) == expected_config.get(field),
                 "Partial replacement runtime Config changed: " + role + ":" + field)
     # A failed staged-mount check must not prevent explicit rollback. The new
     # container is stopped and retained without deleting its volumes.
@@ -483,13 +520,14 @@ def load_install_intent(path):
 
 
 def rollback(api, manifest, manifest_sha, command_sha, *, _stage_context=None,
-             _stage_before_frontend=None):
+             _stage_before_frontend=None, _stage_after_backend=None):
     release_id = manifest["release_id"]
     install_path = Path("/root/orch21-erp-" + release_id + "-install.intent.json")
     installed, install_sha = load_install_intent(install_path)
     require(not installed.get("stage_command_id") or _stage_context is _STAGE_ROLLBACK_CONTEXT,
             "ERP staged install requires separately authorized stage-aware rollback")
-    require(_stage_before_frontend is None or _stage_context is _STAGE_ROLLBACK_CONTEXT,
+    require((_stage_before_frontend is None and _stage_after_backend is None)
+            or _stage_context is _STAGE_ROLLBACK_CONTEXT,
             "Only stage-aware rollback may defer original frontend ingress")
     require(installed.get("manifest_sha256") == manifest_sha and
             installed.get("command_sha256") == command_sha,
@@ -520,7 +558,8 @@ def rollback(api, manifest, manifest_sha, command_sha, *, _stage_context=None,
             recorded = installed.get("new_ids", {}).get(role)
             require(recorded is None or current["Id"] == recorded,
                     "Original replacement identity changed: " + role)
-            verify_partial_candidate(role, current, old, images, release_id)
+            verify_partial_candidate(role, current, old, images, release_id,
+                                     stage_plan=manifest.get("erp_stage"))
             require(optional_container(api, name + ".orch21-postrollback-" + release_id) is None,
                     "Postrollback retention name already exists: " + role)
         else:
@@ -563,6 +602,8 @@ def rollback(api, manifest, manifest_sha, command_sha, *, _stage_context=None,
         if not api.inspect_container(old_id)["State"]["Running"]:
             action(api, intent_path, intent, "start-old:" + role,
                    lambda i=old_id: api.start(i))
+        if role == "backend" and _stage_after_backend is not None:
+            action(api, intent_path, intent, "verify-original-metadata", _stage_after_backend)
     after = inventory(api)
     check_preimage(manifest, after)
     intent["phase"] = "confirmed"
@@ -800,6 +841,479 @@ STAGE_MAX_OUTPUT = 262144
 STAGE_SHA = re.compile(r"[0-9a-f]{64}\Z")
 
 
+STAGE_METADATA_SCHEMA = "abit.orch21.erp-metadata-preservation.v1"
+STAGE_METADATA_PACKAGE = "/home/frappe/frappe-bench/apps/abit_ai_assistant/abit_ai_assistant"
+STAGE_METADATA_EXPORTS = {
+    "ABIT CRM": "workspace/abit_crm/abit_crm.json",
+    "ABiT Sales Intelligence": "workspace/abit_sales_intelligence/abit_sales_intelligence.json",
+    "ABIT.AI": "workspace/abit.ai/abit.ai.json",
+    "BIG AI Chat Workspace Backup": "workspace/big_ai_chat_workspace_backup/big_ai_chat_workspace_backup.json",
+    "Team Chat": "workspace/team_chat/team_chat.json",
+}
+STAGE_METADATA_COUNTS = {
+    "Workspace": 5, "Workspace Chart": 4, "Workspace Custom Block": 4,
+    "Workspace Link": 22, "Workspace Number Card": 10, "Workspace Quick List": 4,
+    "Workspace Shortcut": 26, "Has Role": 2, "Workspace Sidebar": 1,
+    "Workspace Sidebar Item": 1,
+}
+
+
+def _stage_validate_metadata(manifest, value):
+    require(_stage_exact(value, (
+        "schema", "before_rows_sha256", "after_rows_sha256", "row_counts",
+        "sidebar", "exports", "source_inventory", "cache_policy", "bytecode_environment",
+    )) and value["schema"] == STAGE_METADATA_SCHEMA
+            and _stage_hash(value["before_rows_sha256"])
+            and _stage_hash(value["after_rows_sha256"])
+            and value["before_rows_sha256"] != value["after_rows_sha256"]
+            and value["row_counts"] == STAGE_METADATA_COUNTS
+            and all(type(n) is int for n in value["row_counts"].values())
+            and value["cache_policy"] == "forbid"
+            and value["bytecode_environment"] == {"PYTHONDONTWRITEBYTECODE": "1"},
+            "ERP metadata preservation policy differs")
+    sidebar = value["sidebar"]
+    require(_stage_exact(sidebar, ("name", "for_user"))
+            and type(sidebar["for_user"]) is str
+            and re.fullmatch(r"[A-Za-z0-9_.+%-]{1,128}@[A-Za-z0-9.-]{1,128}", sidebar["for_user"])
+            and sidebar["name"] == "My Workspaces-" + sidebar["for_user"],
+            "ERP personal sidebar scope differs")
+    exports = value["exports"]
+    require(type(exports) is list and len(exports) == 5
+            and all(type(item) is dict for item in exports)
+            and [item.get("name") for item in exports] == sorted(STAGE_METADATA_EXPORTS),
+            "ERP metadata export inventory differs")
+    for item in exports:
+        require(_stage_exact(item, (
+            "name", "path", "sha256", "bytes", "uid", "gid", "mode", "preimage_sha256",
+        )) and item["path"] == STAGE_METADATA_EXPORTS[item["name"]]
+                and _stage_hash(item["sha256"])
+                and type(item["bytes"]) is int and 0 < item["bytes"] <= 131072
+                and type(item["uid"]) is int and item["uid"] == 1000
+                and type(item["gid"]) is int and item["gid"] == 1000
+                and type(item["mode"]) is int and item["mode"] == 0o644
+                and item["preimage_sha256"] is None,
+                "ERP metadata export path or pinned bytes differ")
+    source = value["source_inventory"]
+    require(_stage_exact(source, ("commit", "tree", "package_tree", "count", "files"))
+            and source["commit"] == manifest["source_commit"]
+            and source["tree"] == manifest["source_tree"]
+            and type(source["package_tree"]) is str
+            and re.fullmatch(r"[0-9a-f]{40}", source["package_tree"])
+            and type(source["count"]) is int and source["count"] == 269
+            and type(source["files"]) is list and len(source["files"]) == 269,
+            "ERP metadata source inventory identity differs")
+    paths = []
+    for item in source["files"]:
+        require(_stage_exact(item, ("path", "sha256", "bytes", "mode"))
+                and type(item["path"]) is str and len(item["path"]) <= 256
+                and re.fullmatch(r"abit_ai_assistant/[A-Za-z0-9_./-]+", item["path"])
+                and all(part not in {"", ".", "..", "__pycache__"} for part in item["path"].split("/"))
+                and not item["path"].endswith(".pyc")
+                and item["path"].removeprefix("abit_ai_assistant/") not in STAGE_METADATA_EXPORTS.values()
+                and _stage_hash(item["sha256"])
+                and type(item["bytes"]) is int and 0 <= item["bytes"] <= 4 * 1024 * 1024
+                and item["mode"] == "100644",
+                "ERP metadata source file inventory differs")
+        paths.append(item["path"])
+    require(paths == sorted(set(paths)) and len(canonical(value)) <= 131072,
+            "ERP metadata source inventory is unsorted, duplicate or oversized")
+    native = {item["path"]: item["sha256"] for item in source["files"]}
+    require(all(native.get("abit_ai_assistant/" + name) == manifest["erp_stage"]["native_source_sha256"][name]
+                for name in STAGE_NATIVE_FILES), "ERP metadata inventory disagrees with native source pins")
+    return value
+
+
+# Executed verbatim by the isolated rehearsal and the signed fixed guest stage.
+# The plan arrives on bounded stdin. No document bytes or private identities
+# appear in command-line arguments, diagnostics, or source constants.
+_STAGE_METADATA_PROGRAM = r'''
+import base64, contextlib, hashlib, io, json, os, pathlib, stat, sys
+ROOT = pathlib.Path("/home/frappe/frappe-bench/apps/abit_ai_assistant/abit_ai_assistant")
+SITES = pathlib.Path("/home/frappe/frappe-bench/sites")
+SITE = "erp.abit.ai"
+EXPORTS = {
+    "ABIT CRM": "workspace/abit_crm/abit_crm.json",
+    "ABiT Sales Intelligence": "workspace/abit_sales_intelligence/abit_sales_intelligence.json",
+    "ABIT.AI": "workspace/abit.ai/abit.ai.json",
+    "BIG AI Chat Workspace Backup": "workspace/big_ai_chat_workspace_backup/big_ai_chat_workspace_backup.json",
+    "Team Chat": "workspace/team_chat/team_chat.json",
+}
+COUNTS = {"Workspace":5, "Workspace Chart":4, "Workspace Custom Block":4,
+          "Workspace Link":22, "Workspace Number Card":10, "Workspace Quick List":4,
+          "Workspace Shortcut":26, "Has Role":2, "Workspace Sidebar":1,
+          "Workspace Sidebar Item":1}
+def need(value):
+    if not value:
+        raise RuntimeError("ERP metadata preservation check failed")
+def canon(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
+def sha(value):
+    return hashlib.sha256(canon(value)).hexdigest()
+def plan_sha(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
+                                    ensure_ascii=False).encode()).hexdigest()
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        need(key not in result)
+        result[key] = value
+    return result
+def regular(path, limit=4*1024*1024):
+    need(path.resolve(strict=True) == path)
+    info = path.lstat()
+    need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and 0 <= info.st_size <= limit)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        before = os.fstat(fd)
+        need((before.st_dev,before.st_ino,before.st_size) == (info.st_dev,info.st_ino,info.st_size))
+        raw = b""
+        while len(raw) < before.st_size:
+            block = os.read(fd, min(65536, before.st_size-len(raw)))
+            need(block)
+            raw += block
+        after = os.fstat(fd)
+        need(all(getattr(after,k) == getattr(before,k) == getattr(info,k)
+                 for k in ("st_dev","st_ino","st_size","st_mtime_ns")))
+        return raw, info
+    finally:
+        os.close(fd)
+def file_item(path):
+    raw, info = regular(path)
+    return {"path":path.relative_to(ROOT).as_posix(), "bytes":len(raw),
+            "sha256":hashlib.sha256(raw).hexdigest(), "uid":info.st_uid,
+            "gid":info.st_gid, "mode":stat.S_IMODE(info.st_mode)}, raw
+def assert_file(item, expected):
+    need(all(item[key] == expected[key] for key in ("path","bytes","sha256","uid","gid","mode")))
+def export_dirs():
+    return {"workspace", *(str(pathlib.PurePosixPath(p).parent) for p in EXPORTS.values())}
+def dirs_present():
+    result = {}
+    for rel in sorted(export_dirs()):
+        path = ROOT / rel
+        if path.exists() or path.is_symlink():
+            need(path.resolve(strict=True) == path)
+            st = path.lstat()
+            need(stat.S_ISDIR(st.st_mode))
+            result[rel] = {"path":rel,"uid":st.st_uid,"gid":st.st_gid,"mode":stat.S_IMODE(st.st_mode)}
+    return result
+def package_inventory(plan, allow_exports=False):
+    expected = {r["path"].removeprefix("abit_ai_assistant/"):r
+                for r in plan["source_inventory"]["files"]}
+    need(len(expected) == 269 and plan["cache_policy"] == "forbid")
+    need(ROOT.resolve(strict=True) == ROOT)
+    observed = {}
+    for parent, directories, files in os.walk(ROOT, followlinks=False):
+        for name in directories:
+            p = pathlib.Path(parent) / name
+            need(not p.is_symlink() and name != "__pycache__")
+        for name in files:
+            p = pathlib.Path(parent) / name
+            item, raw = file_item(p)
+            need(not name.endswith(".pyc"))
+            observed[item["path"]] = item
+    extras = {r["path"]:r for r in plan["exports"]} if allow_exports else {}
+    need(set(expected) <= set(observed) and set(observed) <= set(expected) | set(extras))
+    for rel, item in observed.items():
+        if rel in expected:
+            want = expected[rel]
+            need(item["sha256"] == want["sha256"] and item["bytes"] == want["bytes"]
+                 and item["uid"] == item["gid"] == 1000 and item["mode"] == 0o644)
+        else:
+            assert_file(item, extras[rel])
+    return {"source_inventory_sha256":plan_sha(plan["source_inventory"]),
+            "source_file_count":len(expected),"observed_file_count":len(observed),
+            "temporary_export_count":len(set(observed)-set(expected)),
+            "compiled_cache_count":0, "cache_policy":"forbid"}
+def snapshot(db, sidebar, for_update=False):
+    names = sorted(EXPORTS)
+    result = {}
+    for table in sorted(COUNTS):
+        if table == "Workspace":
+            condition = "name in (" + ",".join(["%s"]*5) + ")"
+            params = names
+        elif table == "Workspace Sidebar":
+            condition, params = "name=%s", [sidebar["name"]]
+        elif table == "Workspace Sidebar Item":
+            condition, params = "parent=%s and parenttype=%s", [sidebar["name"],"Workspace Sidebar"]
+        else:
+            condition = "parent in (" + ",".join(["%s"]*5) + ") and parenttype=%s"
+            params = names + ["Workspace"]
+        rows = db.sql("SELECT * FROM \u0060tab" + table + "\u0060 WHERE " + condition +
+                      (" FOR UPDATE" if for_update else ""), tuple(params), as_dict=True)
+        result[table] = sorted([dict(row) for row in rows], key=lambda row:row["name"])
+    need({table:len(rows) for table,rows in result.items()} == COUNTS)
+    need([r["name"] for r in result["Workspace"]] == sorted(EXPORTS))
+    sb = result["Workspace Sidebar"][0]
+    need(sb["name"] == sidebar["name"] and sb.get("for_user") == sidebar["for_user"]
+         and sb.get("app") == "frappe" and not sb.get("module"))
+    return json.loads(canon(result))
+def rows_result(value):
+    raw = canon(value)
+    return {"rows_sha256":hashlib.sha256(raw).hexdigest(), "protected_row_count":79,
+            "row_counts":dict(COUNTS), "snapshot_b64":base64.b64encode(raw).decode()}
+def expected_after(value):
+    result = json.loads(canon(value))
+    need(result["Workspace Sidebar"][0]["standard"] == 1)
+    result["Workspace Sidebar"][0]["standard"] = 0
+    return result
+def verify_rows(value, plan, after):
+    need(sha(value) == plan["after_rows_sha256" if after else "before_rows_sha256"])
+    need(value["Workspace Sidebar"][0]["standard"] == (0 if after else 1))
+
+CLEANUP_SOURCES = {
+    "model/sync.py": "1e1ace64c92e59e13035135f5d9e40a5a48a2e1eea086b5423e90106cdad2073",
+    "modules/import_file.py": "521628bbfc45a71d468105d491202ffbd6cd71eca3c1d31a4c67e70090b20f0c",
+}
+def orphan_scope(frappe, plan, expected_workspaces, expected_sidebar):
+    framework = pathlib.Path("/home/frappe/frappe-bench/apps/frappe/frappe")
+    for rel, expected in CLEANUP_SOURCES.items():
+        raw, _ = regular(framework / rel)
+        need(hashlib.sha256(raw).hexdigest() == expected)
+    from frappe.model.sync import create_entity_file_map, check_if_record_exists
+    installed = frappe.get_installed_apps()
+    need(set(installed) == {"frappe","erpnext","hrms","abit_ai_assistant"})
+    entities = ["Workspace","Dashboard","Page","Report","Notification"]
+    mapping = create_entity_file_map(entities)
+    predicates = {
+        "Workspace": "public=1 AND IFNULL(module,'')!='' AND IFNULL(app,'')!=''",
+        "Dashboard": "is_standard=1", "Page": "standard='Yes'",
+        "Report": "is_standard='Yes'", "Notification": "is_standard=1",
+    }
+    candidates = {entity:[] for entity in entities+["Workspace Sidebar","Desktop Icon"]}
+    for entity in entities:
+        rows = frappe.db.sql("SELECT name FROM \u0060tab"+entity+"\u0060 WHERE "+predicates[entity],
+                             as_dict=True)
+        need(len(rows) <= 10000)
+        candidates[entity] = [r["name"] for r in rows if r["name"] not in mapping[entity]]
+    def app_file_exists(entity, row):
+        app = row.get("app")
+        if not app:
+            return True
+        if app not in installed:
+            return False
+        try:
+            path = frappe.get_app_path(app)
+            return check_if_record_exists("app", path, entity, row["name"])
+        except ModuleNotFoundError:
+            return False
+    for entity in ("Workspace Sidebar","Desktop Icon"):
+        rows = frappe.db.sql("SELECT name,app FROM \u0060tab"+entity+"\u0060 WHERE standard=1",
+                             as_dict=True)
+        need(len(rows) <= 10000)
+        candidates[entity] = [r["name"] for r in rows if not app_file_exists(entity,r)]
+    # Native migrate also calls delete_duplicate_icons after orphan deletion.
+    # Evaluate survivors so custom duplicate App icons cannot be lost outside
+    # the reviewed prospective-deletion set.
+    for app in installed:
+        rows = frappe.db.sql("SELECT name,app FROM \u0060tabDesktop Icon\u0060 "
+                             "WHERE icon_type=%s AND app=%s", ("App",app), as_dict=True)
+        rows = [r for r in rows if r["name"] not in candidates["Desktop Icon"]]
+        if len(rows) > 1:
+            candidates["Desktop Icon"].extend(r["name"] for r in rows
+                                             if not app_file_exists("Desktop Icon",r))
+    candidates = {key:sorted(set(value)) for key,value in candidates.items()}
+    expected = {key:[] for key in candidates}
+    expected["Workspace"] = sorted(expected_workspaces)
+    expected["Workspace Sidebar"] = [plan["sidebar"]["name"]] if expected_sidebar else []
+    need(candidates == expected)
+    return {"orphan_scope_verified":True, "orphan_set_sha256":sha(candidates),
+            "prospective_deletion_count":sum(len(v) for v in candidates.values()),
+            "cleanup_source_sha256":dict(CLEANUP_SOURCES)}
+def existing_pinned_exports(plan):
+    present = set()
+    for item in plan["exports"]:
+        path = ROOT/item["path"]
+        if path.exists() or path.is_symlink():
+            assert_file(file_item(path)[0], item)
+            present.add(item["name"])
+    return present
+
+def preview_exports(frappe):
+    from frappe.modules.export_file import strip_default_fields
+    result = []
+    for name in sorted(EXPORTS):
+        doc = frappe.get_doc("Workspace", name)
+        need(doc.name == doc.title == doc.label == name and doc.public == 1)
+        exported = doc.as_dict(no_nulls=True, ignore_computed_child_tables=True)
+        doc.run_method("before_export", exported)
+        exported = strip_default_fields(doc, exported)
+        raw = (frappe.as_json(exported) + "\n").encode()
+        result.append({"name":name,"path":EXPORTS[name],"bytes":len(raw),
+                       "sha256":hashlib.sha256(raw).hexdigest(),"uid":1000,"gid":1000,
+                       "mode":0o644,"preimage_sha256":None})
+    return result
+def export_one(frappe, plan, index):
+    from frappe.model.sync import create_entity_file_map
+    from frappe.modules.export_file import export_to_files
+    from frappe.modules.import_file import import_file_by_path
+    from frappe.utils import get_datetime
+    need(type(index) is int and 0 <= index < 5)
+    item = plan["exports"][index]
+    need(item["name"] == sorted(EXPORTS)[index] and item["path"] == EXPORTS[item["name"]])
+    package_inventory(plan, allow_exports=True)
+    orphan_scope(frappe, plan, sorted(EXPORTS)[index:], True)
+    for i, pin in enumerate(plan["exports"]):
+        path = ROOT / pin["path"]
+        if i < index:
+            assert_file(file_item(path)[0], pin)
+        else:
+            need(not path.exists() and not path.is_symlink())
+    need(create_entity_file_map(["Workspace"])["Workspace"].get(item["name"]) is None)
+    before_dirs = dirs_present()
+    before = snapshot(frappe.db, plan["sidebar"])
+    verify_rows(before, plan, False)
+    doc = frappe.get_doc("Workspace", item["name"])
+    need(doc.name == doc.title == doc.label == item["name"] and doc.public == 1)
+    modified, module, app = str(doc.modified), doc.module, doc.app
+    export_to_files(record_list=[["Workspace",item["name"]]],
+                    record_module="ABIT AI Assistant",create_init=False)
+    observed, raw = file_item(ROOT / item["path"])
+    assert_file(observed, item)
+    exported = json.loads(raw, object_pairs_hook=unique)
+    need(exported["doctype"] == "Workspace" and exported["name"] == item["name"]
+         and exported["module"] == module and exported["app"] == app and exported["public"] == 1
+         and get_datetime(exported["modified"]) == get_datetime(modified))
+    file_map = create_entity_file_map(["Workspace"])["Workspace"]
+    need(pathlib.Path(file_map[item["name"]]).resolve() == ROOT / item["path"])
+    need(import_file_by_path(str(ROOT / item["path"])) is False)
+    verify_rows(snapshot(frappe.db, plan["sidebar"]), plan, False)
+    orphan_scope(frappe, plan, sorted(EXPORTS)[index+1:], True)
+    after_dirs = dirs_present()
+    return {"file":observed,"file_b64":base64.b64encode(raw).decode(),
+            "native_import_skipped":True,"native_file_map_verified":True,
+            "created_directories":[after_dirs[key] for key in sorted(set(after_dirs)-set(before_dirs))]}
+def remove_one(plan, index):
+    need(type(index) is int and 0 <= index < 5)
+    pin = plan["exports"][index]
+    need(pin["name"] == sorted(EXPORTS)[index] and pin["path"] == EXPORTS[pin["name"]])
+    package_inventory(plan, allow_exports=True)
+    path = ROOT / pin["path"]
+    assert_file(file_item(path)[0], pin)
+    parent = path.parent
+    need(parent.resolve(strict=True) == parent)
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        need(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        raw, checked = regular(path)
+        need(hashlib.sha256(raw).hexdigest() == pin["sha256"]
+             and (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns) ==
+                 (checked.st_dev,checked.st_ino,checked.st_size,checked.st_mtime_ns))
+        again = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        need((again.st_dev,again.st_ino,again.st_size,again.st_mtime_ns) ==
+             (info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns))
+        os.unlink(path.name, dir_fd=fd)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return {"removed":True,"verified_sha256":pin["sha256"]}
+def remove_dirs(receipt):
+    need(type(receipt) is list and len(receipt) <= 6)
+    need(len({r["path"] for r in receipt}) == len(receipt))
+    removed = []
+    for row in sorted(receipt, key=lambda r:(len(pathlib.PurePosixPath(r["path"]).parts),r["path"]),
+                      reverse=True):
+        need(set(row) == {"path","uid","gid","mode"} and row["path"] in export_dirs())
+        path = ROOT / row["path"]
+        need(path.resolve(strict=True) == path)
+        st = path.lstat()
+        need(stat.S_ISDIR(st.st_mode) and not any(path.iterdir())
+             and (st.st_uid,st.st_gid,stat.S_IMODE(st.st_mode)) ==
+                 (row["uid"],row["gid"],row["mode"]))
+        path.rmdir()
+        removed.append(row["path"])
+    return {"removed_directory_count":len(removed)}
+def run(payload):
+    plan, mode = payload["plan"], payload["mode"]
+    need(mode in {"preview","before","export","classify","verify","after",
+                  "source","cleanup","cleanup-directories","rollback-before","rollback-after","observe",
+                  "rollback-current-before","rollback-current-after"})
+    sidebar = plan["sidebar"]
+    need(set(sidebar) == {"name","for_user"} and
+         sidebar["name"] == "My Workspaces-" + sidebar["for_user"])
+    if mode == "source":
+        return package_inventory(plan)
+    if mode == "cleanup":
+        return remove_one(plan, payload["index"])
+    if mode == "cleanup-directories":
+        return remove_dirs(payload["directories"])
+    if mode == "observe":
+        found = []
+        for item in plan["exports"]:
+            path = ROOT / item["path"]
+            if path.exists() or path.is_symlink():
+                row, _ = file_item(path)
+                found.append({"path":item["path"],"matches_pin":all(
+                    row[k] == item[k] for k in ("sha256","bytes","uid","gid","mode"))})
+        return {"observed_exports":found}
+    if mode in {"export","classify","verify","rollback-current-before","rollback-current-after"}:
+        package_inventory(plan, allow_exports=True)
+    elif mode == "after":
+        package_inventory(plan)
+    import frappe
+    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+        frappe.init(site=SITE, sites_path=str(SITES))
+        frappe.connect()
+        try:
+            if mode != "classify":
+                frappe.db.sql("START TRANSACTION READ ONLY")
+            else:
+                frappe.db.begin()
+            value = snapshot(frappe.db, sidebar, for_update=mode == "classify")
+            if mode == "preview":
+                need(value["Workspace Sidebar"][0]["standard"] == 1)
+                scope = orphan_scope(frappe, plan, sorted(EXPORTS), True)
+                return {"before":{**rows_result(value), **scope},
+                        "after_rows_sha256":sha(expected_after(value)),
+                        "exports":preview_exports(frappe)}
+            if mode == "export":
+                verify_rows(value, plan, False)
+                return export_one(frappe, plan, payload["index"])
+            if mode == "classify":
+                verify_rows(value, plan, False)
+                orphan_scope(frappe, plan, [], True)
+                for item in plan["exports"]:
+                    assert_file(file_item(ROOT / item["path"])[0], item)
+                frappe.db.set_value("Workspace Sidebar", sidebar["name"], "standard", 0,
+                                    update_modified=False)
+                after = snapshot(frappe.db, sidebar)
+                verify_rows(after, plan, True)
+                need(canon(expected_after(value)) == canon(after))
+                scope = orphan_scope(frappe, plan, [], False)
+                frappe.db.commit()
+                return {**rows_result(after), **scope}
+            after = mode in {"verify","after","rollback-after","rollback-current-after"}
+            verify_rows(value, plan, after)
+            if mode == "verify":
+                for item in plan["exports"]:
+                    assert_file(file_item(ROOT / item["path"])[0], item)
+                expected_workspaces = []
+            elif mode.startswith("rollback-current-"):
+                expected_workspaces = sorted(set(EXPORTS)-existing_pinned_exports(plan))
+            else:
+                expected_workspaces = sorted(EXPORTS)
+            scope = orphan_scope(frappe, plan, expected_workspaces, not after)
+            result = {**rows_result(value), **scope}
+            if mode == "after":
+                result["inventory"] = package_inventory(plan)
+            return result
+        finally:
+            frappe.db.rollback()
+            frappe.destroy()
+def main():
+    raw = sys.stdin.buffer.read(1024*1024+1)
+    need(0 < len(raw) <= 1024*1024)
+    payload = json.loads(raw, object_pairs_hook=unique)
+    result = run(payload)
+    sys.stdout.write(json.dumps(result,sort_keys=True,separators=(",",":"))+"\n")
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        sys.stderr.write("ERP metadata operation failed; reconcile original intent\n")
+        raise SystemExit(1)
+'''
+
 def _stage_hash(value):
     return type(value) is str and STAGE_SHA.fullmatch(value) is not None
 
@@ -814,7 +1328,7 @@ def validate_erp_stage_plan(manifest):
     require(_stage_exact(plan, (
         "schema", "command_id", "site_id", "shared_sites", "source_ci_sha256",
         "backup", "rollback", "native_source_sha256", "site_config_preimages",
-        "legacy_channel",
+        "legacy_channel", "metadata_preservation",
     )), "ERP stage plan shape differs")
     release_id = manifest.get("release_id")
     require(type(release_id) is str and ID.fullmatch(release_id)
@@ -875,6 +1389,7 @@ def validate_erp_stage_plan(manifest):
     require(channel["files"]["site_config"]["preimage_sha256"] ==
             plan["site_config_preimages"][STAGE_SITE],
             "ERP stage site-config preimages disagree")
+    _stage_validate_metadata(manifest, plan["metadata_preservation"])
     return plan
 
 
@@ -936,23 +1451,40 @@ def _stage_private_sha(path):
         os.close(fd)
 
 
-def _stage_run(argv, *, timeout=60, check=True):
-    """Run a fixed argv with bounded output; timeout leaves remote effects unknown."""
+def _stage_run(argv, *, timeout=60, check=True, input_bytes=None):
+    """Fixed argv, bounded stdin/output; timeout leaves remote effects unknown."""
     import selectors
     import time
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+    require(input_bytes is None or type(input_bytes) is bytes and len(input_bytes) <= 1024 * 1024,
+            "ERP stage command input exceeds its finite bound")
+    process = subprocess.Popen(argv, stdin=subprocess.PIPE if input_bytes is not None else subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     selector = selectors.DefaultSelector()
     output = {"stdout": bytearray(), "stderr": bytearray()}
+    offset = 0
     deadline = time.monotonic() + timeout
     try:
         for label, pipe in (("stdout", process.stdout), ("stderr", process.stderr)):
             os.set_blocking(pipe.fileno(), False)
             selector.register(pipe, selectors.EVENT_READ, label)
+        if process.stdin is not None:
+            if input_bytes:
+                os.set_blocking(process.stdin.fileno(), False)
+                selector.register(process.stdin, selectors.EVENT_WRITE, "stdin")
+            else:
+                process.stdin.close()
         while selector.get_map():
             remaining = deadline - time.monotonic()
             require(remaining > 0, "ERP stage command outcome is unknown: timeout")
             for key, _ in selector.select(min(remaining, 1)):
+                if key.data == "stdin":
+                    sent = os.write(key.fileobj.fileno(), input_bytes[offset:offset + 65536])
+                    require(sent > 0, "ERP stage command input was incomplete")
+                    offset += sent
+                    if offset == len(input_bytes):
+                        selector.unregister(key.fileobj)
+                        key.fileobj.close()
+                    continue
                 block = os.read(key.fileobj.fileno(), 65536)
                 if not block:
                     selector.unregister(key.fileobj)
@@ -961,6 +1493,8 @@ def _stage_run(argv, *, timeout=60, check=True):
                 require(sum(len(value) for value in output.values()) <= STAGE_MAX_OUTPUT,
                         "ERP stage command outcome is unknown: output limit")
         code = process.wait(timeout=max(0.01, deadline - time.monotonic()))
+        require(input_bytes is None or offset == len(input_bytes),
+                "ERP stage command input was incomplete")
         require(not check or code == 0, "ERP stage command outcome is unknown")
         return {"returncode": code, "stdout": bytes(output["stdout"]),
                 "stderr": bytes(output["stderr"])}
@@ -969,8 +1503,9 @@ def _stage_run(argv, *, timeout=60, check=True):
         if process.poll() is None:
             process.kill()
             process.wait()
-        for pipe in (process.stdout, process.stderr):
-            pipe.close()
+        for pipe in (process.stdin, process.stdout, process.stderr):
+            if pipe is not None and not pipe.closed:
+                pipe.close()
 
 
 def _stage_unit_state(unit):
@@ -1280,7 +1815,9 @@ def stage_preflight(api, manifest, manifest_sha, command_sha):
     images = check_images(api, manifest)
     check_mtls_files(manifest)
     for role in APP_ROLES:
-        validate_original_mount_sources(api.inspect_container(NAMES[role]))
+        original = api.inspect_container(NAMES[role])
+        validate_original_mount_sources(original)
+        _stage_expected_config(original["Config"], plan)
     units = _stage_unit_files(plan)
     for unit, (raw, _) in units.items():
         _stage_render_unit(unit, raw, manifest["containers"]["backend"]["id"], "0" * 64)
@@ -1289,12 +1826,221 @@ def stage_preflight(api, manifest, manifest_sha, command_sha):
     require(all(_stage_unit_state(unit) == "active" for unit in STAGE_UNITS)
             and _stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
             "ERP stage original workers or v2 hold state differs")
+    metadata_before = _stage_metadata_call(manifest["containers"]["backend"]["id"], manifest, "before")
+    _stage_metadata_rows(metadata_before, plan["metadata_preservation"], after=False)
     queues = _stage_queues(api)
     detail = {**_stage_base_detail(manifest, plan), "status": "ready", "ready": True,
               "mutation_performed": False, "intent_phase": "absent",
-              "intent_sha256": None, "queues": queues, "drain_required": not queues["idle"]}
+              "intent_sha256": None, "queues": queues, "drain_required": not queues["idle"],
+              "metadata_preservation": {"status": "ready", "mutation_performed": False,
+                  "plan_sha256": digest(plan["metadata_preservation"]),
+                  "before_rows_sha256": metadata_before["rows_sha256"], "protected_row_count": 79,
+                  "orphan_scope_verified": True}}
     return receipt("stage-preflight", manifest, manifest_sha, command_sha,
                    before_sha, before, images, journal={"erp_stage": detail})
+
+
+def _stage_metadata_call(backend_id, manifest, mode, **fields):
+    plan = validate_erp_stage_plan(manifest)["metadata_preservation"]
+    require(mode in {"before", "source", "export", "classify", "verify", "cleanup",
+                     "cleanup-directories", "after", "rollback-before", "rollback-after", "observe",
+                     "rollback-current-before", "rollback-current-after"},
+            "ERP metadata operation is outside the signed finite lifecycle")
+    payload = {"plan": plan, "mode": mode, **fields}
+    argv = ["/usr/bin/docker", "exec", "-i", "--user", "frappe", "--workdir",
+            "/home/frappe/frappe-bench/sites", backend_id,
+            "/home/frappe/frappe-bench/env/bin/python", "-B", "-c", _STAGE_METADATA_PROGRAM]
+    result = _stage_run(argv, timeout=120, input_bytes=canonical(payload))
+    value = json.loads(result["stdout"], object_pairs_hook=_stage_unique)
+    require(type(value) is dict, "ERP metadata readback is not an object")
+    return value
+
+
+def _stage_metadata_rows(value, plan, *, after):
+    import base64
+    require(type(value) is dict
+            and value.get("rows_sha256") == plan["after_rows_sha256" if after else "before_rows_sha256"]
+            and value.get("protected_row_count") == 79
+            and value.get("row_counts") == STAGE_METADATA_COUNTS
+            and value.get("orphan_scope_verified") is True
+            and _stage_hash(value.get("orphan_set_sha256"))
+            and type(value.get("snapshot_b64")) is str,
+            "ERP metadata protected rows differ")
+    raw = base64.b64decode(value["snapshot_b64"], validate=True)
+    require(0 < len(raw) <= 196608
+            and hashlib.sha256(raw).hexdigest() == value["rows_sha256"],
+            "ERP metadata private preimage bytes differ")
+    rows = json.loads(raw, object_pairs_hook=_stage_unique)
+    require(_stage_exact(rows, STAGE_METADATA_COUNTS)
+            and all(type(rows[key]) is list and len(rows[key]) == count
+                    for key, count in STAGE_METADATA_COUNTS.items()),
+            "ERP metadata protected row inventory differs")
+    return raw
+
+
+def _stage_metadata_inventory(value, plan):
+    require(type(value) is dict
+            and value.get("source_inventory_sha256") == digest(plan["source_inventory"])
+            and value.get("source_file_count") == value.get("observed_file_count") == 269
+            and value.get("temporary_export_count") == 0
+            and value.get("compiled_cache_count") == 0
+            and value.get("cache_policy") == "forbid",
+            "ERP metadata full source inventory differs")
+    return value
+
+
+def _stage_metadata_prepare(backend_id, manifest, current, effect, prefix):
+    import base64
+    plan = manifest["erp_stage"]["metadata_preservation"]
+    metadata = current["metadata_preservation"]
+    _stage_metadata_inventory(_stage_metadata_call(backend_id, manifest, "source"), plan)
+    # This second protected-row check is under the producer/site fence, directly
+    # before native exports; preflight alone cannot authorize stale live bytes.
+    before = _stage_metadata_call(backend_id, manifest, "before")
+    before_raw = _stage_metadata_rows(before, plan, after=False)
+    effect("save-metadata-preimage",
+           lambda: _stage_private_write(prefix + "metadata.before.json", before_raw))
+    metadata["before_rows_sha256"] = plan["before_rows_sha256"]
+    metadata["phase"] = "exporting"
+    for index, pin in enumerate(plan["exports"]):
+        value = effect("metadata-export:" + str(index),
+                       lambda i=index: _stage_metadata_call(backend_id, manifest, "export", index=i))
+        require(value.get("native_import_skipped") is True
+                and value.get("native_file_map_verified") is True
+                and type(value.get("file")) is dict
+                and all(value["file"].get(key) == pin[key]
+                        for key in ("path", "sha256", "bytes", "uid", "gid", "mode")),
+                "ERP metadata native export proof differs")
+        raw = base64.b64decode(value["file_b64"], validate=True)
+        require(len(raw) == pin["bytes"] and hashlib.sha256(raw).hexdigest() == pin["sha256"],
+                "ERP metadata native export bytes differ")
+        effect("save-metadata-export:" + str(index),
+               lambda i=index, b=raw: _stage_private_write(prefix + "metadata.export-" + str(i) + ".json", b))
+        metadata["exports"][str(index)] = {"sha256": pin["sha256"], "native_import_skipped": True}
+        for row in value.get("created_directories", []):
+            require(type(row) is dict and set(row) == {"path", "uid", "gid", "mode"}
+                    and row["path"] in {"workspace", *(str(Path(p).parent)
+                                                       for p in STAGE_METADATA_EXPORTS.values())}
+                    and row["uid"] == row["gid"] == 1000
+                    and type(row["mode"]) is int and row["mode"] in {0o755, 0o775},
+                    "ERP metadata created-directory custody differs")
+            require(not any(existing["path"] == row["path"]
+                            for existing in metadata["created_directories"]),
+                    "ERP metadata created-directory receipt was repeated")
+            metadata["created_directories"].append(row)
+    corrected = effect("metadata-classify-sidebar",
+                       lambda: _stage_metadata_call(backend_id, manifest, "classify"))
+    after_raw = _stage_metadata_rows(corrected, plan, after=True)
+    metadata["classification_applied"] = True
+    metadata["phase"] = "prepared_for_migration"
+    effect("save-metadata-classification",
+           lambda: _stage_private_write(prefix + "metadata.classified.json", after_raw))
+    ready = _stage_metadata_call(backend_id, manifest, "verify")
+    _stage_metadata_rows(ready, plan, after=True)
+    require(ready.get("prospective_deletion_count") == 0,
+            "ERP metadata unreviewed orphan deletion remains before migration")
+    proof = {key: ready[key] for key in (
+        "orphan_scope_verified", "orphan_set_sha256", "prospective_deletion_count",
+        "cleanup_source_sha256")}
+    metadata["pre_migration_orphan_scope_verified"] = True
+    metadata["pre_migration_orphan_set_sha256"] = proof["orphan_set_sha256"]
+    metadata["orphan_proof_sha256"] = digest(proof)
+    effect("save-metadata-orphan-proof",
+           lambda: _stage_private_write(prefix + "metadata.orphan-proof.json", canonical(proof)))
+
+
+def _stage_metadata_finish(backend_id, manifest, current, effect, prefix):
+    plan = manifest["erp_stage"]["metadata_preservation"]
+    metadata = current["metadata_preservation"]
+    verified = _stage_metadata_call(backend_id, manifest, "verify")
+    after_raw = _stage_metadata_rows(verified, plan, after=True)
+    effect("save-metadata-after",
+           lambda: _stage_private_write(prefix + "metadata.after.json", after_raw))
+    metadata["phase"] = "verified_before_cleanup"
+    for index, pin in enumerate(plan["exports"]):
+        require(_stage_private_sha(prefix + "metadata.export-" + str(index) + ".json") ==
+                pin["sha256"], "ERP metadata private native export copy differs")
+        result = effect("metadata-cleanup:" + str(index),
+                        lambda i=index: _stage_metadata_call(backend_id, manifest, "cleanup", index=i))
+        require(result.get("removed") is True and result.get("verified_sha256") == pin["sha256"],
+                "ERP metadata transient export cleanup differs")
+    effect("metadata-cleanup-directories",
+           lambda: _stage_metadata_call(backend_id, manifest, "cleanup-directories",
+                                       directories=metadata["created_directories"]))
+    observed = _stage_metadata_call(backend_id, manifest, "after")
+    _stage_metadata_rows(observed, plan, after=True)
+    _stage_metadata_inventory(observed.get("inventory"), plan)
+    metadata["phase"] = "verified"
+    metadata["after_rows_sha256"] = plan["after_rows_sha256"]
+    metadata["temporary_exports_removed"] = True
+    metadata["runtime_source_inventory_verified"] = True
+
+
+def _stage_metadata_completed(backend_id, manifest, intent):
+    plan = manifest["erp_stage"]["metadata_preservation"]
+    metadata = intent.get("metadata_preservation")
+    require(type(metadata) is dict and metadata.get("phase") == "verified"
+            and metadata.get("classification_applied") is True
+            and metadata.get("temporary_exports_removed") is True
+            and metadata.get("runtime_source_inventory_verified") is True
+            and metadata.get("pre_migration_orphan_scope_verified") is True
+            and _stage_hash(metadata.get("pre_migration_orphan_set_sha256"))
+            and _stage_hash(metadata.get("orphan_proof_sha256"))
+            and set(metadata.get("exports", {})) == {str(i) for i in range(5)},
+            "ERP metadata original preservation outcome is not verified")
+    prefix = "/root/orch21-erp-stage-" + manifest["release_id"] + "-"
+    require(_stage_private_sha(prefix + "metadata.before.json") == plan["before_rows_sha256"]
+            and _stage_private_sha(prefix + "metadata.after.json") == plan["after_rows_sha256"]
+            and _stage_private_sha(prefix + "metadata.orphan-proof.json") == metadata["orphan_proof_sha256"],
+            "ERP metadata private preservation evidence drifted")
+    for index, pin in enumerate(plan["exports"]):
+        require(metadata["exports"][str(index)] ==
+                {"sha256": pin["sha256"], "native_import_skipped": True}
+                and _stage_private_sha(prefix + "metadata.export-" + str(index) + ".json") == pin["sha256"],
+                "ERP metadata retained export evidence drifted")
+    observed = _stage_metadata_call(backend_id, manifest, "after")
+    _stage_metadata_rows(observed, plan, after=True)
+    _stage_metadata_inventory(observed.get("inventory"), plan)
+    return {"status": "verified", "plan_sha256": digest(plan),
+            "before_rows_sha256": plan["before_rows_sha256"],
+            "after_rows_sha256": plan["after_rows_sha256"],
+            "protected_row_count": 79, "export_files_verified": True,
+            "temporary_exports_removed": True, "runtime_source_inventory_verified": True,
+            "source_inventory_sha256": digest(plan["source_inventory"]),
+            "sidebar_classification_retained": True, "orphan_scope_verified": True}
+
+
+
+def _stage_metadata_classification_retained(manifest, original):
+    metadata = original.get("metadata_preservation") or {}
+    if metadata.get("classification_applied") is True:
+        return True
+    if original.get("phase") != "after:metadata-classify-sidebar":
+        return False
+    # effect() has durably acknowledged the successful helper before the caller
+    # records its returned state. This exact crash window is known, not a retry.
+    expected = {str(index): {"sha256": item["sha256"], "native_import_skipped": True}
+                for index, item in enumerate(manifest["erp_stage"]["metadata_preservation"]["exports"])}
+    require(metadata.get("classification_applied") is False
+            and metadata.get("phase") == "exporting"
+            and metadata.get("exports") == expected
+            and original.get("migration") is None,
+            "ERP metadata classification acknowledgement is not the exact known window")
+    return True
+
+
+def _stage_metadata_rollback_readback(backend_id, manifest, original, *, candidate=False):
+    plan = manifest["erp_stage"]["metadata_preservation"]
+    metadata = original.get("metadata_preservation") or {}
+    retained = _stage_metadata_classification_retained(manifest, original)
+    mode = ("rollback-current-after" if retained else "rollback-current-before") if candidate else (
+        "rollback-after" if retained else "rollback-before")
+    observed = _stage_metadata_call(backend_id, manifest, mode)
+    _stage_metadata_rows(observed, plan, after=retained)
+    return {"status": "verified", "plan_sha256": digest(plan),
+            "observed_rows_sha256": plan["after_rows_sha256" if retained else "before_rows_sha256"],
+            "protected_row_count": 79, "protected_rows_verified": True,
+            "sidebar_classification_retained": retained, "orphan_scope_verified": True}
 
 
 def _stage_render_unit(unit, original, old_id, new_id):
@@ -1565,6 +2311,8 @@ def _stage_once(api, manifest, manifest_sha, command_sha):
                "command_sha256": command_sha, "phase": "prepared",
                "preimage_sha256": before["preimage_sha256"], "new_ids": {},
                "migration": None, "channel_files": {}, "unit_sha256": {},
+               "metadata_preservation": {"phase": "not_started", "classification_applied": False,
+                                          "exports": {}, "created_directories": []},
                "preimage_metadata": {
                    **{"config:" + site: {"uid": info.st_uid, "gid": info.st_gid,
                                         "mode": stat.S_IMODE(info.st_mode)}
@@ -1660,7 +2408,7 @@ def _stage_once(api, manifest, manifest_sha, command_sha):
         image = images[IMAGE_ROLE[role]]
         labels = api.inspect_image(manifest["images"][IMAGE_ROLE[role]]["tag"])["Config"].get("Labels")
         payload = replacement_payload(originals[role], image["guest_image_id"], labels,
-                                      role, mtls, manifest["release_id"])
+                                      role, mtls, manifest["release_id"], stage_plan=plan)
         created = effect("create:" + role,
                          lambda p=payload, r=role: api.create_container_from_config(p, name=NAMES[r]))
         install_intent["new_ids"][role] = created["Id"]
@@ -1668,9 +2416,10 @@ def _stage_once(api, manifest, manifest_sha, command_sha):
         atomic_intent(install_path, install_intent)
         atomic_intent(stage_path, current)
         verify_staged_mounts(role, originals[role], api.inspect_container(created["Id"]),
-                             mtls, image["guest_image_id"], manifest["release_id"])
+                             mtls, image["guest_image_id"], manifest["release_id"], stage_plan=plan)
     backend_id = current["new_ids"]["backend"]
     effect("start:backend", lambda: api.start(backend_id))
+    _stage_metadata_prepare(backend_id, manifest, current, effect, prefix)
     migration_cmd = ["/usr/bin/docker", "exec", "--user", "frappe", "--workdir",
                      "/home/frappe/frappe-bench", backend_id,
                      "bench", "--site", STAGE_SITE, "migrate", "--skip-search-index"]
@@ -1708,6 +2457,7 @@ def _stage_once(api, manifest, manifest_sha, command_sha):
         "stdout_sha256": hashlib.sha256(indexed["stdout"]).hexdigest(),
         "stderr_sha256": hashlib.sha256(indexed["stderr"]).hexdigest(),
     }
+    _stage_metadata_finish(backend_id, manifest, current, effect, prefix)
     require(_stage_queues(api, require_workers=False)["idle"],
             "ERP migration enqueued work; stage held for original queue reconciliation")
     for role, (candidate, old, info) in files.items():
@@ -1757,7 +2507,8 @@ def _stage_once(api, manifest, manifest_sha, command_sha):
     current["governance_queue_readback"] = _stage_governance_receipt(native, manifest, http)
     effect("start:frontend", lambda: api.start(current["new_ids"]["frontend"]))
     after = inventory(api)
-    verify_replacements(api, originals, images, after, mtls, manifest["release_id"])
+    verify_replacements(api, originals, images, after, mtls, manifest["release_id"],
+                        stage_plan=plan)
     require(all(_stage_unit_state(unit) == "active" for unit in STAGE_UNITS)
             and _stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
             "ERP stage final worker/channel or v2 hold state differs")
@@ -1824,13 +2575,18 @@ def stage_readback(api, manifest, manifest_sha, command_sha, *, mode="stage-read
                 "ERP stage shared site configuration drifted")
     require(_stage_unit_state("abit-erp-agentic-channel-v2.service") == "inactive",
             "ERP stage cannot claim v2 route activation")
+    metadata = _stage_metadata_completed(intent["new_ids"]["backend"], manifest, intent)
+    for role in APP_ROLES:
+        if role != "backend":
+            _stage_metadata_inventory(_stage_metadata_call(intent["new_ids"][role], manifest, "source"),
+                                      plan["metadata_preservation"])
     native = _stage_native_readback(intent["new_ids"]["backend"], manifest, require_worker=True)
     http = _stage_http_queue_readback(intent["new_ids"]["backend"], native)
     detail = {**_stage_base_detail(manifest, plan), "status": "completed",
               "ready": False, "mutation_performed": mode == "stage",
               "intent_phase": "confirmed", "intent_sha256": intent_sha,
               "migration_verified": True, "legacy_channel_verified": True,
-              "migration_readback": intent["migration"],
+              "migration_readback": intent["migration"], "metadata_preservation": metadata,
               "drain_readback": intent.get("drain"),
               "legacy_channel_readback": {"files": intent["channel_files"],
                                           "units": intent["unit_sha256"],
@@ -1864,7 +2620,22 @@ def stage_reconcile(api, manifest, manifest_sha, command_sha):
               "ready": False, "mutation_performed": False,
               "intent_phase": intent.get("phase"), "intent_sha256": intent_sha,
               "migration_verified": False, "legacy_channel_verified": False,
-              "drain_readback": intent.get("drain")}
+              "drain_readback": intent.get("drain"),
+              "metadata_preservation": {
+                  "status": "held", "plan_sha256": digest(plan["metadata_preservation"]),
+                  "phase": (intent.get("metadata_preservation") or {}).get("phase", "not_started"),
+                  "classification_applied": (intent.get("metadata_preservation") or {}).get("classification_applied", False)}}
+    backend = optional_container(api, NAMES["backend"])
+    if backend is not None and backend["State"]["Running"]:
+        try:
+            detail["metadata_preservation"]["observed"] = _stage_metadata_call(
+                backend["Id"], manifest, "observe")
+            if intent.get("phase") == "after:metadata-classify-sidebar":
+                detail["metadata_preservation"]["classification_retained_readback"] = (
+                    _stage_metadata_rollback_readback(backend["Id"], manifest, intent,
+                        candidate=backend["Id"] != manifest["containers"]["backend"]["id"]))
+        except Exception:
+            detail["metadata_preservation"]["observation_unavailable"] = True
     if rollback_value is not None:
         detail.update(rollback_intent_phase=rollback_value[0].get("phase"),
                       rollback_intent_sha256=rollback_value[1],
@@ -2073,6 +2844,7 @@ def _stage_verify_restored_files(manifest, stage_intent):
 
 def _stage_rollback_containers(api, manifest, stage_intent, images):
     """Validate retained originals and each current name without starting any."""
+    plan = validate_erp_stage_plan(manifest)
     observed = {}
     for role, pin in manifest["containers"].items():
         old = api.inspect_container(pin["id"])
@@ -2089,7 +2861,8 @@ def _stage_rollback_containers(api, manifest, stage_intent, images):
             if current is not None and current["Id"] != pin["id"]:
                 require(current["Id"] == stage_intent.get("new_ids", {}).get(role),
                         "ERP stage current replacement was not recorded")
-                verify_partial_candidate(role, current, old, images, manifest["release_id"])
+                verify_partial_candidate(role, current, old, images, manifest["release_id"],
+                                         stage_plan=plan)
                 require(optional_container(api, NAMES[role] + ".orch21-postrollback-" +
                                            manifest["release_id"]) is None,
                         "ERP stage replacement retention name already exists")
@@ -2124,6 +2897,7 @@ def _stage_cancel_drain(api, manifest, manifest_sha, command_sha,
             "ERP stage drain install journal crossed the original producer fence")
     require(_stage_load_rollback(manifest, manifest_sha, command_sha) is None,
             "ERP stage rollback intent already exists; read-only reconciliation required")
+    _stage_metadata_rollback_readback(manifest["containers"]["backend"]["id"], manifest, original)
     after = inventory(api)
     expected = copy.deepcopy(manifest["containers"])
     for role in ("frontend", "scheduler"):
@@ -2226,6 +3000,15 @@ def stage_rollback(api, manifest, manifest_sha, command_sha, *,
         require(_stage_private_sha(plan["legacy_channel"]["rollback_archive_path"]) ==
                 plan["legacy_channel"]["rollback_archive_sha256"],
                 "ERP stage legacy rollback archive changed")
+        metadata = original.get("metadata_preservation") or {}
+        current_backend = optional_container(api, NAMES["backend"])
+        if current_backend is not None and current_backend["State"]["Running"]:
+            _stage_metadata_rollback_readback(current_backend["Id"], manifest, original,
+                candidate=current_backend["Id"] != manifest["containers"]["backend"]["id"])
+        else:
+            require(metadata.get("classification_applied") is not True
+                    and original.get("migration") is None,
+                    "ERP metadata cannot be verified before rollback")
         restore = _stage_restore_inputs(manifest, original)
         images = check_images(api, manifest)
         _stage_rollback_containers(api, manifest, original, images)
@@ -2301,6 +3084,9 @@ def stage_rollback(api, manifest, manifest_sha, command_sha, *,
                            mode=st["mode"], expected_sha=hashlib.sha256(old).hexdigest()))
         effect("daemon-reload", lambda: _stage_run(["/usr/bin/systemctl", "daemon-reload"]))
         _stage_verify_restored_files(manifest, original)
+        def verify_original_metadata():
+            _stage_metadata_rollback_readback(manifest["containers"]["backend"]["id"], manifest, original)
+
         def prepare_original_ingress():
             _stage_verify_restored_files(manifest, original)
             for unit in STAGE_UNITS:
@@ -2353,7 +3139,9 @@ def stage_rollback_readback(api, manifest, manifest_sha, command_sha, *,
               "rollback_command_id": current["rollback_command_id"],
               "original_stage_intent_sha256": original_sha,
               "legacy_preimages_verified": True,
-              "drain_cancelled": current.get("kind") == "drain_cancellation"}
+              "drain_cancelled": current.get("kind") == "drain_cancellation",
+              "metadata_preservation": _stage_metadata_rollback_readback(
+                  manifest["containers"]["backend"]["id"], manifest, original)}
     return receipt(mode, manifest, manifest_sha, command_sha,
                    digest(manifest["containers"]), after, images,
                    journal={"erp_stage": detail})

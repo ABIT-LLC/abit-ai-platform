@@ -125,7 +125,7 @@ def _verify_schema_compatibility(path: Path, manifest: dict, guest: dict) -> Non
         "migration_command", "migration_exit_code", "search_index_command",
         "search_index_exit_code", "old_application_probe_passed",
         "shared_site_probe_passed", "database_restore_required", "schema_change_class",
-        "evidence_sha256",
+        "evidence_sha256", "data_preservation", "metadata_preservation_plan_sha256",
     }
     require(type(proof) is dict and set(proof) == expected
             and proof["schema"] == "abit.orch21.erp-schema-compatibility.v1"
@@ -133,6 +133,8 @@ def _verify_schema_compatibility(path: Path, manifest: dict, guest: dict) -> Non
             and proof["erp_app_tree"] == manifest["native_erp_deployment"]["app_tree"]
             and proof["protected_sites"] == ["erp.abit.ai", "megabuild.abit.ai"]
             and proof["backup_sha256"] == guest["erp_stage"]["backup"]["sha256"]
+            and proof["metadata_preservation_plan_sha256"] ==
+                hashed(guest["erp_stage"]["metadata_preservation"])
             and proof["migration_command"] == ["bench", "--site", SITE, "migrate", "--skip-search-index"]
             and proof["search_index_command"] == ["bench", "--site", SITE, "build-search-index"]
             and type(proof["search_index_exit_code"]) is int
@@ -150,6 +152,20 @@ def _verify_schema_compatibility(path: Path, manifest: dict, guest: dict) -> Non
             and all(type(value) is str and HASH.fullmatch(value)
                     for value in proof["evidence_sha256"].values()),
             "ERP stage migration compatibility evidence is incomplete or for different source")
+    preservation = proof["data_preservation"]
+    require(type(preservation) is dict and set(preservation) == {
+                "critical_business_data_preserved", "shared_site_data_preserved",
+                "custom_configuration_preserved", "workspace_visibility_preserved",
+                "runtime_source_inventory_preserved", "unreviewed_deletions", "review_sha256"}
+            and all(preservation[key] is True for key in (
+                "critical_business_data_preserved", "shared_site_data_preserved",
+                "custom_configuration_preserved", "workspace_visibility_preserved",
+                "runtime_source_inventory_preserved"))
+            and type(preservation["unreviewed_deletions"]) is int
+            and preservation["unreviewed_deletions"] == 0
+            and type(preservation["review_sha256"]) is str
+            and HASH.fullmatch(preservation["review_sha256"]),
+            "ERP stage migration data/configuration preservation has not been verified")
     require(release.sha256_bytes(raw) ==
             guest["erp_stage"]["rollback"]["compatibility_evidence_sha256"],
             "ERP stage migration compatibility evidence changed during validation")
@@ -444,7 +460,30 @@ def _stage_detail(receipt: dict, manifest: dict, guest: dict, mode: str) -> dict
             and receipt.get("original_request_replayed") is False
             and receipt.get("result_sha256") == hashed(receipt.get("container_roles")),
             "ERP stage guest envelope is not the exact original operation")
-    if mode != "stage-reconcile":
+    journal = receipt.get("journal")
+    require(type(journal) is dict and set(journal) == {"erp_stage"},
+            "ERP stage guest evidence is missing")
+    detail = journal["erp_stage"]
+    require(type(detail) is dict and detail.get("command_id") == manifest["command_id"]
+            and detail.get("site_id") == SITE
+            and detail.get("source_commit") == manifest["native_erp_deployment"]["app_commit"]
+            and detail.get("plan_sha256") == hashed(guest["erp_stage"]),
+            "ERP stage guest evidence has different immutable bindings")
+    if mode == "stage-preflight":
+        preservation = detail.get("metadata_preservation")
+        planned = guest["erp_stage"]["metadata_preservation"]
+        require(type(preservation) is dict and set(preservation) == {
+                    "status", "mutation_performed", "plan_sha256",
+                    "before_rows_sha256", "protected_row_count", "orphan_scope_verified"}
+                and preservation["status"] == "ready"
+                and preservation["orphan_scope_verified"] is True
+                and preservation["mutation_performed"] is False
+                and preservation["plan_sha256"] == hashed(planned)
+                and preservation["before_rows_sha256"] == planned["before_rows_sha256"]
+                and type(preservation["protected_row_count"]) is int
+                and preservation["protected_row_count"] == 79,
+                "ERP stage protected metadata preimages have not been verified")
+    if mode != "stage-reconcile" or detail.get("status") == "completed":
         require(receipt.get("image_roles") == manifest["candidate_images"]
                 and type(receipt.get("container_roles")) is dict
                 and set(receipt["container_roles"]) == transport.GUEST_CONTAINER_ROLES,
@@ -470,15 +509,6 @@ def _stage_detail(receipt: dict, manifest: dict, guest: dict, mode: str) -> dict
                 else:
                     require(item == original,
                             "ERP stage preserved infrastructure changed: " + role)
-    journal = receipt.get("journal")
-    require(type(journal) is dict and set(journal) == {"erp_stage"},
-            "ERP stage guest evidence is missing")
-    detail = journal["erp_stage"]
-    require(type(detail) is dict and detail.get("command_id") == manifest["command_id"]
-            and detail.get("site_id") == SITE
-            and detail.get("source_commit") == manifest["native_erp_deployment"]["app_commit"]
-            and detail.get("plan_sha256") == hashed(guest["erp_stage"]),
-            "ERP stage guest evidence has different immutable bindings")
     return detail
 
 
@@ -593,6 +623,26 @@ def _confirm_stage(receipt: dict, manifest: dict, guest: dict, mode: str) -> dic
             and detail.get("v2_activation_performed") is False
             and detail.get("database_rollback_performed") is False,
             "ERP stage is not confirmed or claims unrelated activation")
+    preservation = detail.get("metadata_preservation")
+    planned = guest["erp_stage"]["metadata_preservation"]
+    require(type(preservation) is dict and set(preservation) == {
+                "status", "plan_sha256", "before_rows_sha256", "after_rows_sha256",
+                "protected_row_count", "export_files_verified",
+                "temporary_exports_removed", "runtime_source_inventory_verified",
+                "source_inventory_sha256", "sidebar_classification_retained", "orphan_scope_verified"}
+            and preservation["status"] == "verified"
+            and preservation["orphan_scope_verified"] is True
+            and preservation["plan_sha256"] == hashed(planned)
+            and preservation["before_rows_sha256"] == planned["before_rows_sha256"]
+            and preservation["after_rows_sha256"] == planned["after_rows_sha256"]
+            and type(preservation["protected_row_count"]) is int
+            and preservation["protected_row_count"] == 79
+            and preservation["source_inventory_sha256"] ==
+                hashed(planned["source_inventory"])
+            and all(preservation[key] is True for key in (
+                "export_files_verified", "temporary_exports_removed",
+                "runtime_source_inventory_verified", "sidebar_classification_retained")),
+            "ERP stage live metadata preservation or exact source readback is incomplete")
     queue = detail.get("governance_queue_readback")
     dependencies = {
         "pr20_head": manifest["native_governance_pr20_head"],
@@ -683,6 +733,8 @@ def reconcile_v2_erp_stage(manifest_path: Path, expected_sha256: str,
     require(detail.get("mutation_performed") is False,
             "ERP stage reconciliation must be read-only")
     original_verified = any(row.get("phase") == "erp_stage_verified" for row in rows)
+    if detail.get("status") == "completed":
+        _confirm_stage(observed, manifest, guest, "stage-reconcile")
     rollback_confirmed = False
     rollback_journal_sha = None
     if detail.get("status") == "rolled_back":
@@ -823,7 +875,23 @@ def _confirm_rollback(receipt: dict, manifest: dict, guest: dict,
             and detail.get("legacy_preimages_verified") is True
             and detail.get("database_rollback_performed") is False
             and detail.get("v2_activation_performed") is False,
-            "ERP stage rollback has not restored the original containers and configuration")
+            "ERP stage rollback has not restored the original containers and runtime files")
+    preservation = detail.get("metadata_preservation")
+    planned = guest["erp_stage"]["metadata_preservation"]
+    require(type(preservation) is dict and set(preservation) == {
+                "status", "plan_sha256", "observed_rows_sha256", "protected_row_count",
+                "protected_rows_verified", "sidebar_classification_retained", "orphan_scope_verified"}
+            and preservation["status"] == "verified"
+            and preservation["orphan_scope_verified"] is True
+            and preservation["plan_sha256"] == hashed(planned)
+            and type(preservation["protected_row_count"]) is int
+            and preservation["protected_row_count"] == 79
+            and preservation["protected_rows_verified"] is True
+            and type(preservation["sidebar_classification_retained"]) is bool
+            and preservation["observed_rows_sha256"] == planned[
+                "after_rows_sha256" if preservation["sidebar_classification_retained"]
+                else "before_rows_sha256"],
+            "ERP stage rollback has not verified the protected metadata")
     require(receipt.get("image_roles") == manifest["candidate_images"]
             and receipt.get("container_roles") == guest["containers"],
             "ERP stage rollback inventory differs from the original eight containers")

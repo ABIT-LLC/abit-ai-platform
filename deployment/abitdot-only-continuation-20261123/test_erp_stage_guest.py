@@ -1,6 +1,7 @@
 """Isolated ERP-stage guest regressions: no Docker, systemd, ERP or network effects."""
 from __future__ import annotations
 
+import base64
 import copy
 from contextlib import ExitStack, nullcontext
 import hashlib
@@ -28,6 +29,58 @@ def sha(value):
     return hashlib.sha256(value if isinstance(value, bytes) else value.encode()).hexdigest()
 
 
+
+def metadata_rows(*, after=False):
+    names = sorted(guest.STAGE_METADATA_EXPORTS)
+    user = "fixture@example.test"
+    sidebar = "My Workspaces-" + user
+    rows = {}
+    for table, count in guest.STAGE_METADATA_COUNTS.items():
+        if table == "Workspace":
+            rows[table] = [{"name": name, "title": name, "label": name, "module": "Fixture",
+                            "app": "fixture", "public": 1, "hide_custom": 0,
+                            "modified": "2026-01-01 00:00:00", "content": "[]"} for name in names]
+        elif table == "Workspace Sidebar":
+            rows[table] = [{"name": sidebar, "for_user": user, "app": "frappe",
+                            "module": None, "standard": 0 if after else 1,
+                            "modified": "2026-01-01 00:00:00"}]
+        else:
+            rows[table] = [{"name": table + "-" + str(i),
+                            "parent": sidebar if table == "Workspace Sidebar Item" else names[0],
+                            "parenttype": "Workspace Sidebar" if table == "Workspace Sidebar Item" else "Workspace",
+                            "idx": i + 1, "value": "retained"} for i in range(count)]
+            rows[table].sort(key=lambda row: row["name"])
+    return rows
+
+
+def metadata_raw(rows):
+    return json.dumps(rows, sort_keys=True, separators=(",", ":"), default=str).encode()
+
+
+def metadata_fixture(manifest):
+    source_files = [{"path": "abit_ai_assistant/" + name,
+                     "sha256": sha(name), "bytes": len(name.encode()), "mode": "100644"}
+                    for name in guest.STAGE_NATIVE_FILES]
+    source_files.extend({"path": "abit_ai_assistant/fixture/source_" + str(i).zfill(3) + ".txt",
+                         "sha256": sha("source-" + str(i)), "bytes": len(("source-" + str(i)).encode()),
+                         "mode": "100644"} for i in range(266))
+    source_files.sort(key=lambda row: row["path"])
+    exports = []
+    for name, path in sorted(guest.STAGE_METADATA_EXPORTS.items()):
+        raw = json.dumps({"doctype": "Workspace", "name": name}, sort_keys=True).encode()
+        exports.append({"name": name, "path": path, "sha256": sha(raw), "bytes": len(raw),
+                        "uid": 1000, "gid": 1000, "mode": 0o644, "preimage_sha256": None})
+    return {"schema": guest.STAGE_METADATA_SCHEMA,
+            "before_rows_sha256": sha(metadata_raw(metadata_rows())),
+            "after_rows_sha256": sha(metadata_raw(metadata_rows(after=True))),
+            "row_counts": dict(guest.STAGE_METADATA_COUNTS),
+            "sidebar": {"name": "My Workspaces-fixture@example.test", "for_user": "fixture@example.test"},
+            "exports": exports,
+            "source_inventory": {"commit": manifest["source_commit"], "tree": manifest["source_tree"],
+                                 "package_tree": "a" * 40, "count": 269, "files": source_files},
+            "cache_policy": "forbid", "bytecode_environment": {"PYTHONDONTWRITEBYTECODE": "1"}}
+
+
 def fixture():
     release = "ABIT-ORCH-21-stage-fixture"
     config = b'{"db_name":"retained-db","db_password":"test-only","pause_scheduler":1}\n'
@@ -53,6 +106,7 @@ def fixture():
     }
     manifest = {"release_id": release, "source_commit": "1" * 40,
                 "source_tree": "2" * 40, "erp_stage": plan, "containers": {}, "images": {}}
+    plan["metadata_preservation"] = metadata_fixture(manifest)
     files = {}
     for role, path in guest.STAGE_TARGETS.items():
         original = config if role == "site_config" else ("old-" + role).encode()
@@ -91,7 +145,8 @@ class DockerFixture:
             label_role = role.replace("_", "-")
             config = {"Labels": {"org.abit.orch21.erp.source_commit": manifest["source_commit"],
                                  "org.abit.orch21.erp.source_tree": manifest["source_tree"],
-                                 "org.abit.orch21.erp.role": label_role}}
+                                 "org.abit.orch21.erp.role": label_role,
+                                 "org.abit.orch21.erp.source_package_tree": manifest["erp_stage"]["metadata_preservation"]["source_inventory"]["package_tree"]}}
             image = {"Id": "sha256:" + f"{index:064x}", "Config": config,
                      "RootFS": {"Type": "layers", "Layers": [role]}}
             self.images[tag] = image
@@ -158,6 +213,14 @@ class StageFixture:
         self.units["abit-erp-agentic-channel-v2.service"] = "inactive"
         self.queue_busy = False
         self.fail_migration = False
+        self.metadata_classified = False
+        self.metadata_exports = {}
+        self.metadata_calls = []
+        self.metadata_corrupt_rows = False
+        self.metadata_source_drift = False
+        self.metadata_fail_export = None
+        self.metadata_fail_cleanup = None
+        self.metadata_unreviewed_orphan = False
         self.temp = tempfile.TemporaryDirectory()
         self.stage_path = Path(self.temp.name) / "stage.json"
         self.install_path = Path(self.temp.name) / "install.json"
@@ -172,6 +235,7 @@ class StageFixture:
             "_stage_rollback_path": lambda manifest: self.rollback_path,
             "_stage_operation_lock": lambda manifest: nullcontext(),
             "_stage_run": self.run, "_stage_queues": self.queues,
+            "_stage_metadata_call": self.metadata_call,
             "check_mtls_files": lambda manifest: [],
             "atomic_intent": self.atomic, "load_install_intent": self.load_intent,
             "optional_container": lambda api, name: next((copy.deepcopy(v) for v in api.containers.values() if v["Name"].lstrip("/") == name), None),
@@ -185,6 +249,8 @@ class StageFixture:
         self.temp.cleanup()
 
     def private_sha(self, path):
+        if str(path) in self.files:
+            return sha(self.files[str(path)])
         plan = self.manifest["erp_stage"]
         if str(path) == plan["backup"]["guest_path"]:
             return plan["backup"]["sha256"]
@@ -238,6 +304,69 @@ class StageFixture:
         return {"idle": not self.queue_busy, "queue_lengths": {},
                 "worker_states": {"worker": "idle"}, "inflight_count": 0,
                 "queued_jobs": 1 if self.queue_busy else 0}
+
+
+    def metadata_call(self, backend_id, manifest, mode, **kwargs):
+        plan = manifest["erp_stage"]["metadata_preservation"]
+        self.metadata_calls.append((mode, kwargs.get("index"), len(self.events)))
+        if mode in {"export", "classify", "cleanup", "cleanup-directories"}:
+            self.events.append(("metadata", mode, kwargs.get("index")))
+        def inventory():
+            return {"source_inventory_sha256": "0" * 64 if self.metadata_source_drift else guest.digest(plan["source_inventory"]),
+                    "source_file_count": 269, "observed_file_count": 269 + len(self.metadata_exports),
+                    "temporary_export_count": len(self.metadata_exports),
+                    "compiled_cache_count": 0, "cache_policy": "forbid"}
+        def observed_rows():
+            rows = metadata_rows(after=self.metadata_classified)
+            if self.metadata_corrupt_rows:
+                rows["Workspace"][0]["content"] = "unexpected change"
+            raw = metadata_raw(rows)
+            return {"rows_sha256": sha(raw), "protected_row_count": 79,
+                    "row_counts": dict(guest.STAGE_METADATA_COUNTS),
+                    "orphan_scope_verified": not self.metadata_unreviewed_orphan,
+                    "orphan_set_sha256": sha("fixture-orphan-set-" + mode),
+                    "prospective_deletion_count": 0 if mode in {"verify", "classify"} else (5 if self.metadata_classified else 6),
+                    "cleanup_source_sha256": {"model/sync.py": sha("reviewed-sync")},
+                    "snapshot_b64": base64.b64encode(raw).decode()}
+        if mode == "source":
+            return inventory()
+        if mode in {"before", "verify", "rollback-before", "rollback-after",
+                    "rollback-current-before", "rollback-current-after"}:
+            return observed_rows()
+        if mode == "after":
+            return {**observed_rows(), "inventory": inventory()}
+        if mode == "export":
+            index = kwargs["index"]
+            if index == self.metadata_fail_export:
+                raise RuntimeError("unknown metadata export outcome")
+            item = plan["exports"][index]
+            raw = json.dumps({"doctype": "Workspace", "name": item["name"]}, sort_keys=True).encode()
+            self.metadata_exports[index] = raw
+            directories = [{"path": str(Path(item["path"]).parent), "uid": 1000, "gid": 1000, "mode": 0o755}]
+            if index == 0:
+                directories.insert(0, {"path": "workspace", "uid": 1000, "gid": 1000, "mode": 0o755})
+            return {"file": {key: item[key] for key in ("path", "bytes", "sha256", "uid", "gid", "mode")},
+                    "file_b64": base64.b64encode(raw).decode(), "native_import_skipped": True,
+                    "native_file_map_verified": True, "created_directories": directories}
+        if mode == "classify":
+            self.metadata_classified = True
+            return observed_rows()
+        if mode == "cleanup":
+            index = kwargs["index"]
+            if index == self.metadata_fail_cleanup:
+                raise RuntimeError("unknown metadata cleanup outcome")
+            pin = plan["exports"][index]
+            if sha(self.metadata_exports[index]) != pin["sha256"]:
+                raise RuntimeError("metadata export bytes changed")
+            del self.metadata_exports[index]
+            return {"removed": True, "verified_sha256": pin["sha256"]}
+        if mode == "cleanup-directories":
+            return {"removed_directory_count": len(kwargs["directories"])}
+        if mode == "observe":
+            return {"observed_exports": [{"path": plan["exports"][i]["path"],
+                                          "matches_pin": sha(raw) == plan["exports"][i]["sha256"]}
+                                         for i, raw in sorted(self.metadata_exports.items())]}
+        raise AssertionError("Unexpected finite metadata mode")
 
     def run(self, argv, **kwargs):
         self.events.append(("command", tuple(argv)))
@@ -503,7 +632,7 @@ class ERPStageGuestTests(unittest.TestCase):
             self.assertTrue(f.queue_busy)
             self.assertFalse(f.api.inspect_container(
                 guest.NAMES["agentic_governance_worker"])["State"]["Running"])
-            self.assertEqual(f.intents[str(f.stage_path)]["phase"], "after:search-index")
+            self.assertEqual(f.intents[str(f.stage_path)]["phase"], "after:metadata-cleanup-directories")
 
     def test_unknown_index_execution_blocks_rollback_without_effects(self):
         with StageFixture() as f:
@@ -824,6 +953,417 @@ class ERPStageGuestTests(unittest.TestCase):
                              "/home/frappe/frappe-bench/sites")
             self.assertEqual(argv[argv.index("--workdir") + 3],
                              "/home/frappe/frappe-bench/env/bin/python")
+
+
+
+
+class MetadataPreservationTests(unittest.TestCase):
+    def test_signed_metadata_scope_rejects_expanded_exports_or_bytecode_policy(self):
+        with StageFixture() as f:
+            guest.validate_erp_stage_plan(f.manifest)
+            for change in (
+                lambda p: p["exports"][0].update(path="../unrelated.json"),
+                lambda p: p["exports"][0].update(preimage_sha256="a" * 64),
+                lambda p: p["exports"][0].update(uid=0),
+                lambda p: p.update(cache_policy="ignore"),
+                lambda p: p.update(bytecode_environment={"PYTHONDONTWRITEBYTECODE": "0"}),
+                lambda p: p["source_inventory"]["files"].pop(),
+                lambda p: p["source_inventory"]["files"][0].update(sha256="0" * 64),
+                lambda p: p["sidebar"].update(name="Unrelated"),
+            ):
+                bad = copy.deepcopy(f.manifest)
+                change(bad["erp_stage"]["metadata_preservation"])
+                with self.assertRaises(RuntimeError):
+                    guest.validate_erp_stage_plan(bad)
+
+    def test_live_metadata_drift_blocks_read_only_preflight(self):
+        with StageFixture() as f:
+            f.metadata_corrupt_rows = True
+            with self.assertRaisesRegex(RuntimeError, "protected rows differ"):
+                guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            self.assertFalse(f.intents)
+            self.assertFalse(f.metadata_exports)
+            self.assertFalse(f.metadata_classified)
+
+    def test_protected_rows_are_rechecked_under_fence_before_first_export(self):
+        with StageFixture() as f:
+            original = f.metadata_call
+            observations = []
+            def drift_after_preflight(backend, manifest, mode, **kwargs):
+                if mode == "before":
+                    observations.append(mode)
+                    if len(observations) == 2:
+                        f.metadata_corrupt_rows = True
+                return original(backend, manifest, mode, **kwargs)
+            with patch.object(guest, "_stage_metadata_call", drift_after_preflight):
+                with self.assertRaisesRegex(RuntimeError, "protected rows differ"):
+                    guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            self.assertEqual(len(observations), 2)
+            self.assertFalse(f.metadata_exports)
+            self.assertFalse(any(e[0] == "command" and e[1][-2:] ==
+                                 ("migrate", "--skip-search-index") for e in f.events))
+
+    def test_native_exports_are_saved_and_removed_before_any_worker_start(self):
+        with StageFixture() as f:
+            result = guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            events = f.events
+            migration = next(i for i,e in enumerate(events) if e[0] == "command" and
+                             e[1][-2:] == ("migrate", "--skip-search-index"))
+            index = next(i for i,e in enumerate(events) if e[0] == "command" and
+                         e[1][-1] == "build-search-index")
+            worker = next(i for i,e in enumerate(events) if e[0] == "start" and
+                          e[1] == "/" + guest.NAMES["agentic_governance_worker"])
+            exports = [i for i,e in enumerate(events) if e[:2] == ("metadata", "export")]
+            cleanup = [i for i,e in enumerate(events) if e[:2] == ("metadata", "cleanup")]
+            self.assertEqual(len(exports), 5)
+            self.assertEqual(len(cleanup), 5)
+            self.assertLess(max(exports), migration)
+            self.assertLess(index, min(cleanup))
+            self.assertLess(max(cleanup), worker)
+            self.assertFalse(f.metadata_exports)
+            full_after = [position for mode, _, position in f.metadata_calls if mode == "after"]
+            self.assertTrue(any(position < worker for position in full_after))
+            detail = result["journal"]["erp_stage"]["metadata_preservation"]
+            self.assertEqual(detail["protected_row_count"], 79)
+            self.assertTrue(detail["temporary_exports_removed"])
+            self.assertEqual(detail["source_inventory_sha256"],
+                             guest.digest(f.manifest["erp_stage"]["metadata_preservation"]["source_inventory"]))
+            private_exports = [p for p in f.files if "/root/" in p and ".export-" in p]
+            self.assertEqual(len(private_exports), 5)
+            self.assertTrue(all(events.index(("private-write", p)) < migration for p in private_exports))
+
+    def test_unknown_cleanup_stays_held_and_never_replays_or_starts_workers(self):
+        with StageFixture() as f:
+            f.metadata_fail_cleanup = 2
+            with self.assertRaisesRegex(RuntimeError, "unknown metadata cleanup"):
+                guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            self.assertEqual(f.intents[str(f.stage_path)]["phase"], "before:metadata-cleanup:2")
+            self.assertEqual(set(f.metadata_exports), {2, 3, 4})
+            self.assertFalse(any(e[0] == "start" and e[1] in {
+                "/" + guest.NAMES["agentic_governance_worker"], "/" + guest.NAMES["frontend"]}
+                for e in f.events))
+            before = list(f.events)
+            receipt = guest.stage_reconcile(f.api, f.manifest, "a" * 64, "b" * 64)
+            self.assertEqual(receipt["journal"]["erp_stage"]["status"], "held")
+            self.assertEqual(before, f.events)
+            _, intent_sha = guest._stage_load_intent(f.manifest, "a" * 64, "b" * 64)
+            with self.assertRaisesRegex(RuntimeError, "uncertain"):
+                guest.stage_rollback(f.api, f.manifest, "a" * 64, "b" * 64,
+                                     rollback_command_id="rollback-metadata-001",
+                                     stage_intent_sha256=intent_sha)
+
+    def test_post_migration_row_loss_blocks_cleanup_activation_and_image_rollback(self):
+        with StageFixture() as f:
+            run = f.run
+            def corrupt_after_index(argv, **kwargs):
+                value = run(argv, **kwargs)
+                if argv[-1] == "build-search-index":
+                    f.metadata_corrupt_rows = True
+                return value
+            with patch.object(guest, "_stage_run", corrupt_after_index):
+                with self.assertRaisesRegex(RuntimeError, "protected rows differ"):
+                    guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            self.assertEqual(set(f.metadata_exports), set(range(5)))
+            self.assertFalse(any(e[:2] == ("metadata", "cleanup") for e in f.events))
+            _, intent_sha = guest._stage_load_intent(f.manifest, "a" * 64, "b" * 64)
+            before = list(f.events)
+            with self.assertRaisesRegex(RuntimeError, "protected rows differ"):
+                guest.stage_rollback(f.api, f.manifest, "a" * 64, "b" * 64,
+                                     rollback_command_id="rollback-row-loss-001",
+                                     stage_intent_sha256=intent_sha)
+            self.assertFalse(any(e[0] in {"write", "private-write", "intent", "start", "stop", "rename", "metadata"}
+                                 for e in f.events[len(before):]))
+
+    def test_source_drift_blocks_export_and_later_readback(self):
+        with StageFixture() as f:
+            f.metadata_source_drift = True
+            with self.assertRaisesRegex(RuntimeError, "source inventory differs"):
+                guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            self.assertFalse(f.metadata_exports)
+        with StageFixture() as f:
+            guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            f.metadata_source_drift = True
+            with self.assertRaisesRegex(RuntimeError, "source inventory differs"):
+                guest.stage_readback(f.api, f.manifest, "a" * 64, "b" * 64)
+
+    def test_bytecode_environment_is_one_order_preserving_stage_only_change(self):
+        with StageFixture() as f:
+            for role in guest.APP_ROLES:
+                old = f.api.containers[f.manifest["containers"][role]["id"]]
+                old["Config"]["Env"] = ["FIRST=unchanged", "PYTHONDONTWRITEBYTECODE=0", "LAST=unchanged"]
+                f.manifest["containers"][role] = guest.container_identity(old)
+            original = copy.deepcopy(f.api.containers)
+            result = guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            for role in guest.APP_ROLES:
+                new = f.api.inspect_container(guest.NAMES[role])
+                self.assertEqual(new["Config"]["Env"],
+                                 ["FIRST=unchanged", "PYTHONDONTWRITEBYTECODE=1", "LAST=unchanged"])
+                old_id = f.manifest["containers"][role]["id"]
+                self.assertEqual(f.api.containers[old_id]["Config"], original[old_id]["Config"])
+                raw = guest.replacement_payload(original[old_id], new["Image"], {}, role, [],
+                                                f.manifest["release_id"])
+                self.assertEqual(raw["Env"], original[old_id]["Config"]["Env"])
+            new = f.api.inspect_container(guest.NAMES["backend"])
+            f.api.containers[new["Id"]]["Config"]["Env"].append("UNAPPROVED=1")
+            with self.assertRaisesRegex(RuntimeError, "Config changed|Installed eight-container result differs"):
+                guest.stage_readback(f.api, f.manifest, "a" * 64, "b" * 64)
+        with StageFixture() as f:
+            old = f.api.containers[f.manifest["containers"]["backend"]["id"]]
+            old["Config"]["Env"] = ["DUP=one", "DUP=two"]
+            f.manifest["containers"]["backend"] = guest.container_identity(old)
+            with self.assertRaisesRegex(RuntimeError, "duplicate keys"):
+                guest.stage_preflight(f.api, f.manifest, "a" * 64, "b" * 64)
+            self.assertFalse(f.intents)
+
+    def test_image_package_tree_is_bound_to_all_three_pins(self):
+        with StageFixture() as f:
+            pin = f.manifest["images"]["frontend"]
+            image = f.api.images[pin["tag"]]
+            image["Config"]["Labels"]["org.abit.orch21.erp.source_package_tree"] = "f" * 40
+            pin["config_sha256"] = guest.digest(image["Config"])
+            with self.assertRaisesRegex(RuntimeError, "package tree"):
+                guest.stage_preflight(f.api, f.manifest, "a" * 64, "b" * 64)
+
+    def test_metadata_rollback_retains_only_confirmed_sidebar_correction(self):
+        with StageFixture() as f:
+            guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            _, intent_sha = guest._stage_load_intent(f.manifest, "a" * 64, "b" * 64)
+            result = guest.stage_rollback(f.api, f.manifest, "a" * 64, "b" * 64,
+                                         rollback_command_id="rollback-retain-001",
+                                         stage_intent_sha256=intent_sha)
+            detail = result["journal"]["erp_stage"]["metadata_preservation"]
+            self.assertTrue(detail["sidebar_classification_retained"])
+            self.assertEqual(detail["observed_rows_sha256"],
+                             f.manifest["erp_stage"]["metadata_preservation"]["after_rows_sha256"])
+        with StageFixture() as f:
+            f.queue_busy = True
+            with patch("time.monotonic", side_effect=[0, 301]):
+                with self.assertRaises(guest._StageDrainTimeout):
+                    guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            _, intent_sha = guest._stage_load_intent(f.manifest, "a" * 64, "b" * 64)
+            result = guest.stage_rollback(f.api, f.manifest, "a" * 64, "b" * 64,
+                                         rollback_command_id="rollback-precorrection-001",
+                                         stage_intent_sha256=intent_sha)
+            self.assertFalse(result["journal"]["erp_stage"]["metadata_preservation"]["sidebar_classification_retained"])
+            self.assertFalse(any(mode in {"source", "export", "after", "classify"}
+                                 for mode, _, _ in f.metadata_calls))
+
+    def test_bounded_stdin_transfers_private_bytes_without_command_line_payload(self):
+        raw = b"finite-private-input-" * 8192
+        result = guest._stage_run(
+            ["python3", "-B", "-c", "import sys,hashlib;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())"],
+            input_bytes=raw, timeout=10)
+        self.assertEqual(result["stdout"].strip().decode(), sha(raw))
+        with patch.object(guest.subprocess, "Popen") as process:
+            with self.assertRaisesRegex(RuntimeError, "input exceeds"):
+                guest._stage_run(["unexecuted"], input_bytes=b"x" * (1024 * 1024 + 1))
+            process.assert_not_called()
+
+    def test_shared_helper_inventory_and_cleanup_reject_drift_symlinks_and_caches(self):
+        namespace = {"__name__": "metadata_helper_unit"}
+        exec(compile(guest._STAGE_METADATA_PROGRAM, "<metadata-helper>", "exec"), namespace)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "abit_ai_assistant"
+            root.mkdir()
+            namespace["ROOT"] = root
+            with StageFixture() as f:
+                plan = f.manifest["erp_stage"]["metadata_preservation"]
+                for item in plan["source_inventory"]["files"]:
+                    path = root / item["path"].removeprefix("abit_ai_assistant/")
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if path.name in guest.STAGE_NATIVE_FILES:
+                        raw = path.name.encode()
+                    else:
+                        raw = ("source-" + str(int(path.stem.split("_")[-1]))).encode()
+                    path.write_bytes(raw)
+                    path.chmod(0o644)
+                real_file_item = namespace["file_item"]
+                def fixture_owned(path):
+                    item, raw = real_file_item(path)
+                    item.update(uid=1000, gid=1000)
+                    return item, raw
+                namespace["file_item"] = fixture_owned
+                observed = namespace["package_inventory"](plan)
+                self.assertEqual(observed["source_file_count"], 269)
+                pin = plan["exports"][0]
+                export = root / pin["path"]
+                export.parent.mkdir(parents=True)
+                raw = json.dumps({"doctype": "Workspace", "name": pin["name"]}, sort_keys=True).encode()
+                export.write_bytes(raw)
+                export.chmod(0o644)
+                namespace["package_inventory"](plan, allow_exports=True)
+                export.write_bytes(raw + b"changed")
+                with self.assertRaises(RuntimeError):
+                    namespace["remove_one"](plan, 0)
+                self.assertTrue(export.exists())
+                export.unlink()
+                outside = Path(directory) / "unrelated.json"
+                outside.write_bytes(raw)
+                export.symlink_to(outside)
+                with self.assertRaises(RuntimeError):
+                    namespace["remove_one"](plan, 0)
+                self.assertTrue(outside.exists())
+                export.unlink()
+                export.write_bytes(raw)
+                export.chmod(0o644)
+                namespace["remove_one"](plan, 0)
+                self.assertFalse(export.exists())
+                cache = root / "__pycache__"
+                cache.mkdir()
+                (cache / "unexpected.pyc").write_bytes(b"unowned-cache")
+                with self.assertRaises(RuntimeError):
+                    namespace["package_inventory"](plan)
+                self.assertEqual((cache / "unexpected.pyc").read_bytes(), b"unowned-cache")
+
+
+
+    def test_acknowledged_classification_crash_can_be_verified_without_replay(self):
+        with StageFixture() as f:
+            rows_check = guest._stage_metadata_rows
+            def interrupt_after_ack(value, plan, *, after):
+                result = rows_check(value, plan, after=after)
+                current = f.intents.get(str(f.stage_path), {})
+                if after and current.get("phase") == "after:metadata-classify-sidebar":
+                    raise RuntimeError("interrupted after acknowledged classification")
+                return result
+            with patch.object(guest, "_stage_metadata_rows", interrupt_after_ack):
+                with self.assertRaisesRegex(RuntimeError, "interrupted after acknowledged"):
+                    guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            original = copy.deepcopy(f.intents[str(f.stage_path)])
+            self.assertEqual(original["phase"], "after:metadata-classify-sidebar")
+            self.assertFalse(original["metadata_preservation"]["classification_applied"])
+            self.assertTrue(f.metadata_classified)
+            observed = guest.stage_reconcile(f.api, f.manifest, "a" * 64, "b" * 64)
+            proof = observed["journal"]["erp_stage"]["metadata_preservation"]["classification_retained_readback"]
+            self.assertTrue(proof["sidebar_classification_retained"])
+            self.assertEqual(original, f.intents[str(f.stage_path)])
+            _, stage_sha = guest._stage_load_intent(f.manifest, "a" * 64, "b" * 64)
+            result = guest.stage_rollback(f.api, f.manifest, "a" * 64, "b" * 64,
+                                         rollback_command_id="rollback-known-ack-001",
+                                         stage_intent_sha256=stage_sha)
+            self.assertTrue(result["journal"]["erp_stage"]["metadata_preservation"]["sidebar_classification_retained"])
+            self.assertEqual(original, f.intents[str(f.stage_path)])
+            self.assertEqual(len([e for e in f.events if e[:2] == ("metadata", "classify")]), 1)
+            self.assertFalse(any(e[0] == "command" and e[1][-2:] ==
+                                 ("migrate", "--skip-search-index") for e in f.events))
+
+    def test_unacknowledged_classification_remains_held_even_if_database_changed(self):
+        with StageFixture() as f:
+            original_call = f.metadata_call
+            def unknown_classification(backend_id, manifest, mode, **kwargs):
+                result = original_call(backend_id, manifest, mode, **kwargs)
+                if mode == "classify":
+                    raise RuntimeError("unknown classification acknowledgement")
+                return result
+            with patch.object(guest, "_stage_metadata_call", unknown_classification):
+                with self.assertRaisesRegex(RuntimeError, "unknown classification"):
+                    guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            self.assertTrue(f.metadata_classified)
+            original = copy.deepcopy(f.intents[str(f.stage_path)])
+            self.assertEqual(original["phase"], "before:metadata-classify-sidebar")
+            _, stage_sha = guest._stage_load_intent(f.manifest, "a" * 64, "b" * 64)
+            with self.assertRaisesRegex(RuntimeError, "uncertain"):
+                guest.stage_rollback(f.api, f.manifest, "a" * 64, "b" * 64,
+                                     rollback_command_id="rollback-unknown-ack-001",
+                                     stage_intent_sha256=stage_sha)
+            self.assertEqual(original, f.intents[str(f.stage_path)])
+
+
+    def test_unreviewed_orphan_blocks_stage_before_any_mutation(self):
+        with StageFixture() as f:
+            f.metadata_unreviewed_orphan = True
+            with self.assertRaises(RuntimeError):
+                guest.stage(f.api, f.manifest, "a" * 64, "b" * 64)
+            self.assertFalse(f.intents)
+            self.assertFalse(f.metadata_exports)
+            self.assertFalse(f.metadata_classified)
+
+    def test_shared_helper_orphan_guard_covers_all_seven_types_and_phase_sets(self):
+        namespace = {"__name__": "metadata_orphan_unit"}
+        exec(compile(guest._STAGE_METADATA_PROGRAM, "<metadata-helper>", "exec"), namespace)
+        source_bytes = {"model/sync.py": b"reviewed-sync", "modules/import_file.py": b"reviewed-import"}
+        namespace["CLEANUP_SOURCES"] = {key: sha(value) for key, value in source_bytes.items()}
+        namespace["regular"] = lambda path: (
+            source_bytes["/".join(path.parts[-2:])], None)
+        entities = ["Workspace", "Dashboard", "Page", "Report", "Notification",
+                    "Workspace Sidebar", "Desktop Icon"]
+        names = sorted(guest.STAGE_METADATA_EXPORTS)
+        sidebar = {"name": "My Workspaces-fixture@example.test", "for_user": "fixture@example.test"}
+        tables = {entity: [] for entity in entities}
+        tables["Workspace"] = [{"name": name} for name in names]
+        tables["Workspace Sidebar"] = [{"name": sidebar["name"], "app": "frappe"}]
+        mappings = {entity: {} for entity in entities[:5]}
+        files_present = set()
+        duplicates = []
+        class Database:
+            def __init__(self):
+                self.calls = []
+            def sql(self, query, params=None, as_dict=False):
+                self.calls.append(query)
+                table = query.split("tab", 1)[1].split(chr(96), 1)[0]
+                if "icon_type=%s" in query:
+                    return [row for row in duplicates if row["app"] == params[1]]
+                return copy.deepcopy(tables[table])
+        db = Database()
+        fake = types.ModuleType("frappe")
+        fake.db = db
+        fake.get_installed_apps = lambda: ["frappe", "erpnext", "hrms", "abit_ai_assistant"]
+        fake.get_app_path = lambda app: "/fixed/" + app
+        model = types.ModuleType("frappe.model")
+        sync = types.ModuleType("frappe.model.sync")
+        sync.create_entity_file_map = lambda requested: {k: mappings[k] for k in requested}
+        sync.check_if_record_exists = lambda kind, path, entity, name: name in files_present
+        with patch.dict("sys.modules", {"frappe": fake, "frappe.model": model, "frappe.model.sync": sync}):
+            policy = {"sidebar": sidebar}
+            guard = namespace["orphan_scope"]
+            result = guard(fake, policy, names, True)
+            self.assertEqual(result["prospective_deletion_count"], 6)
+            self.assertTrue(result["orphan_scope_verified"])
+            for entity in entities:
+                row = {"name": "unreviewed-" + entity, "app": "missing-app"}
+                tables[entity].append(row)
+                with self.assertRaises(RuntimeError, msg=entity):
+                    guard(fake, policy, names, True)
+                tables[entity].pop()
+            mappings["Workspace"] = {name: "/fixed/" + name for name in names}
+            self.assertEqual(guard(fake, policy, [], True)["prospective_deletion_count"], 1)
+            tables["Workspace Sidebar"] = []
+            self.assertEqual(guard(fake, policy, [], False)["prospective_deletion_count"], 0)
+            mappings["Workspace"] = {}
+            self.assertEqual(guard(fake, policy, names, False)["prospective_deletion_count"], 5)
+            duplicates.extend([{"name": "native-icon", "app": "frappe"},
+                               {"name": "unreviewed-custom-icon", "app": "frappe"}])
+            files_present.add("native-icon")
+            with self.assertRaises(RuntimeError):
+                guard(fake, policy, names, False)
+            duplicates.clear()
+            db.calls.clear()
+            source_bytes["model/sync.py"] = b"changed-cleanup-code"
+            with self.assertRaises(RuntimeError):
+                guard(fake, policy, names, False)
+            self.assertFalse(db.calls)
+
+
+    def test_shared_helper_canonicalization_sorts_full_parent_and_child_rows(self):
+        namespace = {"__name__": "metadata_helper_rows_unit"}
+        exec(compile(guest._STAGE_METADATA_PROGRAM, "<metadata-helper>", "exec"), namespace)
+        expected = metadata_rows()
+        class Database:
+            def __init__(self):
+                self.queries = []
+            def sql(self, query, values, as_dict):
+                self.queries.append((query, values))
+                table = query.split("tab", 1)[1].split(chr(96), 1)[0]
+                return list(reversed(expected[table]))
+        db = Database()
+        sidebar = {"name": "My Workspaces-fixture@example.test", "for_user": "fixture@example.test"}
+        value = namespace["snapshot"](db, sidebar)
+        self.assertEqual(namespace["canon"](value), metadata_raw(expected))
+        self.assertEqual(sum(len(rows) for rows in value.values()), 79)
+        self.assertTrue(all(query.startswith("SELECT * FROM") for query, _ in db.queries))
+        role_query = next((q, p) for q, p in db.queries if "tabHas Role" in q)
+        self.assertIn("parenttype=%s", role_query[0])
+        self.assertEqual(role_query[1][-1], "Workspace")
 
 
 if __name__ == "__main__":

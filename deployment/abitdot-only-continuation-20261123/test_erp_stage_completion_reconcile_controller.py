@@ -19,6 +19,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
@@ -786,7 +787,8 @@ class ReconciliationReadOnlyFlowTests(ReconciliationCase):
         output = io.StringIO()
         # Only the protected-context check and external observation boundary
         # are simulated. Manifest/Git/history/signature validators stay real.
-        with patch.object(reconcile.os, "geteuid", return_value=0), \
+        with patch.object(reconcile, "os",
+                          SimpleNamespace(environ=os.environ, geteuid=lambda: 0)), \
              patch.object(release, "verify_source_identity",
                           wraps=release.verify_source_identity) as source_validator, \
              patch.object(reconcile, "_load_certificate", return_value=self.certified), \
@@ -815,7 +817,8 @@ class ReconciliationReadOnlyFlowTests(ReconciliationCase):
     def test_cli_string_source_root_still_rejects_dirty_source_before_guest_reads(self):
         path = self.fixture.repository / reconcile.SOURCE_PATHS["reconciliation_controller"]
         path.write_bytes(path.read_bytes() + b"\n# uncommitted fixture source drift\n")
-        with patch.object(reconcile.os, "geteuid", return_value=0), \
+        with patch.object(reconcile, "os",
+                          SimpleNamespace(environ=os.environ, geteuid=lambda: 0)), \
              patch.object(release, "verify_source_identity",
                           wraps=release.verify_source_identity) as source_validator, \
              patch.object(reconcile, "_load_certificate") as certificate, \

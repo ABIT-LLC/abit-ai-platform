@@ -932,6 +932,7 @@ def reconcile_completion(manifest_path, expected_sha256, receipts_dir, trust_dir
     require(os.geteuid() == 0, "read-only reconciliation requires the protected operator context")
     path, directory = Path(manifest_path), Path(receipts_dir)
     source_root = Path(source_root)
+    trust_dir = Path(trust_dir)
     require(path.parent == directory, "reconciliation manifest/receipt directories differ")
     manifest, digest, commit = load_reconciliation_manifest(path, expected_sha256, source_root)
     historical = _load_historical_context(manifest, directory, trust_dir, source_root)

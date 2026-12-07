@@ -6281,5 +6281,423 @@ class SignedCanaryPhasesTests(unittest.TestCase):
         self.assertTrue(any(str(path).endswith(".install-intent.json") for path in files))
 
 
+
+class SignedV2PreparationTests(unittest.TestCase):
+    """Isolated signatures and fake effects; no production path is opened."""
+
+    def setUp(self):
+        self.harness = ReleaseControllerTests()
+        self.harness.setUp()
+        self.addCleanup(self.harness.doCleanups)
+        self.root = self.harness.root
+        self.manifest = v2_manifest()
+        self.commit = self.manifest["worktree"]["head"]
+        self.now = int(time.time())
+        for name, filename in (("prep", "v2_preparation.py"), ("transport", "v2_operator_transport.py")):
+            spec = importlib.util.spec_from_file_location("preparation_" + name, SOURCE.with_name(filename))
+            module = importlib.util.module_from_spec(spec)
+            raw = v2_source_bytes("operator_transport") if name == "transport" else SOURCE.with_name(filename).read_bytes()
+            exec(compile(raw, str(SOURCE.with_name(filename)), "exec"), module.__dict__)
+            setattr(self, name, module)
+        core = self.manifest["owner_route_v2"]["core"]
+        files = {}
+        for label, (path, uid) in self.transport.CORE_INSTALLED_FILES.items():
+            files[label] = {
+                "sha256": (None if label == "core_canary_policy" else
+                    hashlib.sha256(("preimage:" + label).encode()).hexdigest()
+                    if label in self.prep.DEPLOY_LABELS else
+                    self.manifest["owner_route_v2"]["source_sha256"][label]),
+                "uid": uid, "gid": 0 if uid == 0 else self.prep.SERVICE_GID,
+                "mode": 0o644 if uid == 0 else 0o640,
+                "size": 0 if label == "core_canary_policy" else 100,
+            }
+        self.plan = {
+            "schema": self.prep.SCHEMA, "files": files,
+            "services_before": {name: "active" if name == core["service"] else "inactive"
+                                for name in self.transport.FixedV2NewServiceStopper.STOP_ORDER},
+            "ledger_before": {
+                "path": self.transport.CORE_PRIVATE_DATA_DIR + "/agentic-governance.sqlite",
+                "dev": 177, "ino": 3000, "schema_sha256": "7" * 64,
+                "row_counts": {name: 0 for name in self.prep.TABLES}},
+            "private_db_before": {
+                "path": core["private_webui_db_path"], "old_primary_path": core["old_primary_webui_db_path"],
+                "owner_uid": core["owner_uid"], "mode": 0o600,
+                "private_dev": 177, "private_ino": 2000, "old_primary_dev": 177, "old_primary_ino": 1000,
+                "owner_user_verified": True, "distinct_inode_verified": True,
+                "backup_sha256": core["private_webui_db_backup_sha256"]},
+            "observed_at_unix": self.now,
+            "live_difference_review_sha256": "8" * 64,
+        }
+        self.manifest["v2_preparation"] = self.plan
+        self.digest = release.sha256_bytes(release.canonical_json(self.manifest))
+        self.plan_sha = release.sha256_bytes(release.canonical_json(self.plan))
+        self.trust, self.private, self.pins = self.harness.pinned_trust()
+        self.receipts = self.root / "receipts"
+        self.receipts.mkdir()
+        self.harness.signed_pre_release_receipts(
+            self.manifest, self.digest, self.receipts, self.private)
+        self.envelopes = {}
+        for role in self.prep.STATIC_ROLES:
+            value = json.loads((self.receipts / (role + ".json")).read_bytes())["receipt"]
+            if role == "operator_recovery":
+                value.update(attestation_type="v2_preparation_snapshot",
+                             preparation_plan_sha256=self.plan_sha, preparation_readback=self.plan)
+            if role in ("independent_review", "qa"):
+                value.update(preparation_plan_sha256=self.plan_sha,
+                             live_difference_review_sha256=self.plan["live_difference_review_sha256"],
+                             live_only_changes_preserved=True)
+            path = self.receipts / (self.prep.prefix(self.manifest) + role + ".json")
+            self.envelopes[role] = self.sign(role, value, path)
+        policy = self.manifest["release_authorization"]["signoff_policy"]
+        self.approval = {
+            "schema": "abit.dot-only.release-receipt.v1", "kind": "release_approval",
+            "status": "approved", "release_id": self.manifest["release_id"],
+            "manifest_sha256": self.digest, "commit": self.commit,
+            "attestation_type": "v2_runtime_preparation", "purpose": self.prep.PURPOSE,
+            "approved_by": policy["operator_id"], "approved_at_unix": self.now - 10,
+            "expires_at_unix": self.now + 500, "signoff_mode": policy["mode"],
+            "delegation_source_sha256": policy["delegation_source_sha256"],
+            "independent_human_review_claimed": False,
+            "evidence_envelope_sha256": self.envelopes, "preparation_plan_sha256": self.plan_sha,
+            "enable_permitted": False, "native_mutations_permitted": False,
+            "original_request_replayed": False,
+        }
+        self.approval_path = self.receipts / (self.manifest["release_id"] + ".v2-preparation-approval.json")
+        self.sign("release_approval", self.approval, self.approval_path)
+
+    def sign(self, role, value, path):
+        raw = release.canonical_json({
+            "receipt": value,
+            "signature": base64.b64encode(self.private[role].sign(release.canonical_json(value))).decode(),
+        })
+        path.write_bytes(raw)
+        return release.sha256_bytes(raw)
+
+    def trust_context(self):
+        import contextlib
+        context = contextlib.ExitStack()
+        context.enter_context(patch.object(release, "APPROVED_TRUST_DIR", self.trust))
+        context.enter_context(patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()))
+        context.enter_context(patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, self.pins, clear=True))
+        return context
+
+    def authority(self):
+        with self.trust_context():
+            return self.prep.authority(
+                release, self.manifest, self.digest, self.receipts, self.trust,
+                self.root, self.commit, self.transport)
+
+    def test_separate_preparation_authority_keeps_prior_backup_and_final_receipts(self):
+        original = {path.name: path.read_bytes() for path in self.receipts.glob("*.json")}
+        verified = self.authority()
+        self.assertEqual(set(verified["required"]), set(self.prep.STATIC_ROLES))
+        self.assertEqual(verified["plan_sha256"], self.plan_sha)
+        self.assertFalse(verified["approval"]["enable_permitted"])
+        self.assertNotIn("dot_scope", verified["required"])
+        self.assertEqual({path.name: path.read_bytes() for path in self.receipts.glob("*.json")}, original)
+        self.assertFalse(list(self.receipts.glob("*.sqlite")))
+        self.assertEqual(set(self.prep.DEPLOY_LABELS) - {"core_worker_launcher"},
+                         set(self.transport.CORE_INSTALLED_FILES) - {
+                             "core_recovery", "core_dot_execution", "core_launcher",
+                             "core_worker_launcher", "core_operator", "core_unit", "core_worker_unit"})
+
+    def test_service_uid_and_gid_are_distinct_and_replacement_preserves_both(self):
+        value = copy.deepcopy(self.manifest)
+        plan = value["v2_preparation"]
+        value["owner_route_v2"]["core"]["owner_uid"] = 999
+        plan["private_db_before"]["owner_uid"] = 999
+        installed = {}
+        for label, (name, uid) in self.transport.CORE_INSTALLED_FILES.items():
+            service_uid = 0 if uid == 0 else 999
+            installed[label] = (name, service_uid)
+            plan["files"][label]["uid"] = service_uid
+            plan["files"][label]["gid"] = 0 if uid == 0 else 988
+        transport = types.SimpleNamespace(
+            CORE_INSTALLED_FILES=installed, CORE_OWNER_UID=999,
+            CORE_PRIVATE_DATA_DIR=self.transport.CORE_PRIVATE_DATA_DIR,
+            FixedV2NewServiceStopper=self.transport.FixedV2NewServiceStopper)
+        self.prep.validate_plan(release, value, transport)
+        self.assertEqual((plan["files"]["core_events"]["uid"], plan["files"]["core_events"]["gid"]),
+                         (999, 988))
+        self.assertEqual((plan["files"]["core_unit"]["uid"], plan["files"]["core_unit"]["gid"]), (0, 0))
+        bad = copy.deepcopy(value)
+        bad["v2_preparation"]["files"]["core_events"]["gid"] = 999
+        with self.assertRaisesRegex(release.ReleaseBlocked, "custody"):
+            self.prep.validate_plan(release, bad, transport)
+
+        # Exercise the actual installer with synthetic paths and mocked syscalls;
+        # the test never changes ownership or opens an installed runtime file.
+        label, raw = "core_events", b"reviewed isolated source\n"
+        before = dict(plan["files"][label])
+        after = {**before, "sha256": release.sha256_bytes(raw), "size": len(raw)}
+        runtime = object.__new__(self.prep.FixedPreparation)
+        runtime.rc, runtime.manifest, runtime.plan = release, value, plan
+        runtime.transport = types.SimpleNamespace(
+            CORE_INSTALLED_FILES={label: (str(self.root / "fixture-runtime.py"), 999)})
+        runtime.sources = {label: raw}
+        runtime.effect_prestate = lambda **kwargs: None
+        runtime.fresh = lambda: None
+        states = iter(({label: before}, {label: before}, {label: after}))
+        runtime.file_preimages = lambda: next(states)
+        with patch.object(self.prep.os, "open", return_value=991), \
+             patch.object(self.prep.os, "write", return_value=len(raw)), \
+             patch.object(self.prep.os, "fchown") as chown, \
+             patch.object(self.prep.os, "fchmod") as chmod, \
+             patch.object(self.prep.os, "fsync"), patch.object(self.prep.os, "close"), \
+             patch.object(self.prep.os, "replace") as replace_file, \
+             patch.object(release, "_fsync_directory"):
+            self.assertTrue(runtime.install_file(label))
+            chown.assert_called_once_with(991, 999, 988)
+            chmod.assert_called_once_with(991, 0o640)
+            replace_file.assert_called_once()
+
+    def test_preparation_rejects_wrong_purpose_scope_evidence_lease_or_signature(self):
+        original = copy.deepcopy(self.approval)
+        for changes in (
+                {"purpose": "abit.owner-route.canary.enrollment-approval.v1"},
+                {"enable_permitted": True}, {"native_mutations_permitted": True},
+                {"original_request_replayed": True}, {"evidence_envelope_sha256": {}},
+                {"preparation_plan_sha256": "0" * 64}, {"expires_at_unix": self.now - 1},
+                {"approved_at_unix": self.now + 60}, {"expires_at_unix": self.now + 4000},
+                {"independent_human_review_claimed": True}, {"unknown_permission": True}):
+            with self.subTest(changes=changes):
+                self.sign("release_approval", {**original, **changes}, self.approval_path)
+                with self.assertRaises((ValueError, release.ReleaseBlocked)):
+                    self.authority()
+        self.sign("release_approval", original, self.approval_path)
+        envelope = json.loads(self.approval_path.read_bytes())
+        envelope["receipt"]["enable_permitted"] = True
+        self.approval_path.write_bytes(release.canonical_json(envelope))
+        with self.assertRaises(ValueError):
+            self.authority()
+
+    def test_preparation_requires_real_prefixed_role_envelopes_and_existing_backup(self):
+        path = self.receipts / (self.prep.prefix(self.manifest) + "backup.json")
+        raw = path.read_bytes()
+        path.unlink()
+        with self.assertRaises(release.ReleaseBlocked):
+            self.authority()
+        path.write_bytes(raw)
+        envelope = json.loads(raw)
+        artifact = Path(envelope["receipt"]["artifacts"]["webui_db"]["path"])
+        artifact.write_bytes(b"changed after the existing backup was signed")
+        with self.assertRaisesRegex(release.ReleaseBlocked, "backup artifact"):
+            self.authority()
+        with self.assertRaisesRegex(release.ReleaseBlocked, "prefix"):
+            release._verify_receipt_set(
+                self.manifest, self.digest, self.receipts, self.trust, self.commit,
+                kinds=self.prep.STATIC_ROLES, filename_prefix="../")
+
+    def test_plan_rejects_unreviewed_files_units_existing_work_or_shared_database(self):
+        def change_file(field, value):
+            return lambda plan: plan["files"]["core_events"].__setitem__(field, value)
+        changes = (
+            change_file("uid", 0), change_file("gid", 0), change_file("mode", 0o666),
+            change_file("sha256", None), change_file("size", True),
+            lambda plan: plan["files"]["core_operator"].__setitem__("sha256", "0" * 64),
+            lambda plan: plan["files"].__setitem__("main_runtime", plan["files"]["core_events"]),
+            lambda plan: plan["services_before"].__setitem__(release.CORE_SERVICE, "active"),
+            lambda plan: plan["services_before"].__setitem__(
+                self.manifest["owner_route_v2"]["core"]["service"], "failed"),
+            lambda plan: plan["ledger_before"]["row_counts"].__setitem__("governance_invocation", 1),
+            lambda plan: plan["ledger_before"]["row_counts"].__setitem__("governance_event", False),
+            lambda plan: plan["ledger_before"].__setitem__("schema_sha256", "bad"),
+            lambda plan: plan["private_db_before"].__setitem__("private_ino", 1000),
+            lambda plan: plan["private_db_before"].__setitem__("owner_user_verified", False),
+        )
+        for modify in changes:
+            changed = copy.deepcopy(self.manifest)
+            modify(changed["v2_preparation"])
+            with self.subTest(change=repr(modify)), self.assertRaises(release.ReleaseBlocked):
+                self.prep.validate_plan(release, changed, self.transport)
+
+    def guarded_runtime(self):
+        runtime = object.__new__(self.prep.FixedPreparation)
+        runtime.rc, runtime.manifest, runtime.plan = release, self.manifest, self.plan
+        runtime.expected_services = dict(self.plan["services_before"])
+        runtime.transport = self.transport
+        runtime.fresh = lambda: None
+        runtime.primary = lambda: None
+        runtime.policy_absent = lambda: None
+        runtime.no_original_cas_intent = lambda: None
+        runtime.unit_sources = lambda: None
+        runtime.ledger = lambda: copy.deepcopy(self.plan["ledger_before"])
+        runtime.route = types.SimpleNamespace(
+            read_owner_route_optional=lambda: None,
+            read_private_webui_db=lambda: copy.deepcopy(self.plan["private_db_before"]),
+            read_new_v2_services=lambda: dict(self.plan["services_before"]))
+        return runtime
+
+    def test_changed_route_ledger_policy_or_private_database_denies_before_service_command(self):
+        for scenario in ("route", "ledger", "policy", "database"):
+            runtime = self.guarded_runtime()
+            if scenario == "route":
+                runtime.route.read_owner_route_optional = lambda: {"state": "enabled"}
+            elif scenario == "ledger":
+                wrong = copy.deepcopy(self.plan["ledger_before"])
+                wrong["row_counts"]["governance_invocation"] = 1
+                runtime.ledger = lambda: wrong
+            elif scenario == "database":
+                runtime.route.read_private_webui_db = lambda: {
+                    **self.plan["private_db_before"], "private_ino": 9999}
+            else:
+                runtime.policy_absent = lambda: (_ for _ in ()).throw(
+                    release.ReleaseBlocked("policy appeared"))
+            with self.subTest(scenario=scenario), patch.object(self.prep.subprocess, "run") as command:
+                with self.assertRaises(release.ReleaseBlocked):
+                    runtime.service("stop", self.manifest["owner_route_v2"]["core"]["service"])
+                command.assert_not_called()
+
+    def test_file_replacement_is_denied_while_any_private_writer_remains_active(self):
+        runtime = self.guarded_runtime()
+        with patch.object(self.prep.os, "open") as opened:
+            with self.assertRaisesRegex(release.ReleaseBlocked, "writers"):
+                runtime.install_file("core_events")
+            opened.assert_not_called()
+
+    def test_any_prior_original_prepare_fence_blocks_new_preparation(self):
+        runtime = self.guarded_runtime()
+        del runtime.no_original_cas_intent
+        runtime.directory = self.receipts
+        runtime.transport = types.SimpleNamespace(CORE_PRIVATE_DATA_DIR=str(self.root))
+        for path in (
+                self.receipts / (self.manifest["release_id"] + ".v2-prepare.intent.json"),
+                self.root / ("operator-orch21-v2-prepare-" + "f" * 64 + ".intent")):
+            path.write_bytes(b"original uncertain evidence")
+            saved = path.read_bytes()
+            with self.assertRaisesRegex(release.ReleaseBlocked, "without replay"):
+                runtime.unused_intents()
+            self.assertEqual(path.read_bytes(), saved)
+            path.unlink()  # Isolated fixture only, so the second independent scenario can run.
+
+    def fake_runtime(self, fail=None):
+        events, states, held = [], dict(self.plan["services_before"]), {"value": None}
+        runtime = types.SimpleNamespace(
+            transport=self.transport, acquire=lambda: events.append(("acquire",)),
+            close=lambda: events.append(("close",)), before=lambda: events.append(("before",)),
+            fresh=lambda: None, effect_prestate=lambda **kwargs: events.append(("guard", kwargs)),
+            primary=lambda: None, policy_absent=lambda: None)
+        runtime.events = events
+        runtime.route = types.SimpleNamespace(
+            read_new_v2_services=lambda: dict(states),
+            read_owner_route=lambda: held["value"],
+            read_owner_route_optional=lambda: held["value"])
+        def backup(path, name):
+            events.append(("backup", name))
+            if fail == "main-backup" and name == "main-webui":
+                raise TimeoutError("backup was not verified")
+            return {"name": name + ".sqlite", "sha256": "1" * 64}
+        runtime.backup_database = backup
+        runtime.backup_files = lambda: events.append(("file-backups",)) or {}
+        def service(action, name):
+            events.append((action, name))
+            states[name] = "inactive" if action == "stop" else "active"
+            if fail == action:
+                raise TimeoutError("effect may have committed; acknowledgement was lost")
+        runtime.service = service
+        runtime.install_file = lambda label: events.append(("install", label)) or True
+        def cas(command):
+            events.append(("cas", command))
+            if fail == "cas":
+                raise TimeoutError("CAS acknowledgement was lost")
+            route = command["route"]
+            held["value"] = {key: route[key] for key in (
+                "owner", "connection_hash", "target_id", "key_sha256", "state")}
+            held["value"]["epoch"] = route["expected_epoch"] + 1
+            value = {
+                "schema": "abit.dot-only.release-receipt.v1", "kind": "operator_recovery",
+                "status": "accepted", "release_id": self.manifest["release_id"],
+                "manifest_sha256": self.digest, "commit": self.commit,
+                "attestation_type": "v2_owner_route_prepare_ack",
+                "command_sha256": release.sha256_bytes(release.canonical_json(command)),
+                "command_id": route["command_id"], "resulting_route": held["value"],
+                "original_request_replayed": False,
+            }
+            self.sign("operator_recovery", value,
+                      self.receipts / (self.manifest["release_id"] + ".v2-prepare.json"))
+            return True
+        runtime.cas = types.SimpleNamespace(prepare_owner_route=cas)
+        runtime.prepared = lambda: {"services": dict(states), "owner_route": held["value"]}
+        runtime._write = lambda path, raw: self.transport.FixedV2CanaryPermitStore._write_new(path, raw, 0o600)
+        return runtime
+
+    def execute(self, runtime, verified):
+        with self.trust_context():
+            return self.prep.execute(
+                release, runtime, verified, self.manifest, self.digest, self.commit,
+                self.receipts, self.trust)
+
+    def test_fresh_backups_precede_stops_and_only_held_private_runtime_is_prepared(self):
+        verified, runtime = self.authority(), self.fake_runtime()
+        result = self.execute(runtime, verified)
+        events = runtime.events
+        self.assertLess(events.index(("backup", "main-webui")),
+                        next(index for index, event in enumerate(events) if event[0] == "stop"))
+        self.assertLess(events.index(("backup", "private-ledger")),
+                        next(index for index, event in enumerate(events) if event[0] == "install"))
+        self.assertLess(next(index for index, event in enumerate(events) if event[0] == "cas"),
+                        next(index for index, event in enumerate(events) if event[0] == "start"))
+        self.assertEqual({event[1] for event in events if event[0] == "install"}, self.prep.DEPLOY_LABELS)
+        self.assertEqual([event[1] for event in events if event[0] == "start"],
+                         list(reversed(self.transport.FixedV2NewServiceStopper.STOP_ORDER)))
+        self.assertNotIn(("stop", release.CORE_SERVICE), events)
+        self.assertTrue(result["prepared"])
+        self.assertEqual((result["route_state"], result["route_epoch"]), ("held", 1))
+        self.assertFalse(result["activation_performed"])
+        self.assertFalse(result["production_accepted"])
+        self.assertFalse(result["original_request_replayed"])
+        self.assertEqual(json.loads((self.receipts / (
+            self.manifest["release_id"] + ".v2-preparation.result.json")).read_bytes()), result)
+
+    def test_failed_fresh_main_backup_prevents_all_service_file_and_cas_effects(self):
+        runtime = self.fake_runtime("main-backup")
+        with self.assertRaisesRegex(release.ReleaseBlocked, "no automatic retry"):
+            self.execute(runtime, self.authority())
+        self.assertFalse(any(event[0] in ("stop", "start", "install", "cas") for event in runtime.events))
+
+    def assert_unknown_effect_preserved(self, failure):
+        verified, runtime = self.authority(), self.fake_runtime(failure)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "no automatic retry"):
+            self.execute(runtime, verified)
+        journal = self.receipts / (self.manifest["release_id"] + ".v2-preparation.journal.jsonl")
+        original = journal.read_bytes()
+        self.assertIn(b"held_for_operator_reconciliation", original)
+        effect_count = len([event for event in runtime.events if event[0] in ("stop", "start", "install", "cas")])
+        with self.assertRaises(release.ReleaseBlocked):
+            self.execute(runtime, verified)
+        self.assertEqual(journal.read_bytes(), original)
+        self.assertEqual(len([event for event in runtime.events if event[0] in ("stop", "start", "install", "cas")]),
+                         effect_count)
+        self.assertFalse((self.receipts / (
+            self.manifest["release_id"] + ".v2-preparation.result.json")).exists())
+
+    def test_unknown_stop_cannot_repeat_any_original_effect(self):
+        self.assert_unknown_effect_preserved("stop")
+
+    def test_unknown_cas_cannot_repeat_any_original_effect(self):
+        self.assert_unknown_effect_preserved("cas")
+
+    def test_unknown_start_cannot_repeat_any_original_effect(self):
+        self.assert_unknown_effect_preserved("start")
+
+    def test_prepare_cli_precedes_final_activation_adapter_binding(self):
+        arguments = [
+            str(SOURCE), "--manifest", "/fixture/manifest.json",
+            "--manifest-sha256", self.digest, "--receipts-dir", "/fixture/receipts",
+            "--trust-dir", "/fixture/trust", "--source-root", "/fixture/repo/backend/open_webui",
+            "--guest-operator-manifest-copy", "/fixture/guest.json",
+            "--guest-journal-backup", "/fixture/guest-journal.json", "--canary-prepare"]
+        with patch.object(sys, "argv", arguments), patch("sys.stdout", new=io.StringIO()), \
+             patch.object(release, "prepare_v2_runtime", return_value={"prepared": True}) as prepare, \
+             patch.object(release, "bind_v2_release_actions") as activation:
+            self.assertEqual(release.main(), 0)
+            prepare.assert_called_once()
+            activation.assert_not_called()
+        with patch.object(sys, "argv", arguments[:-5] + ["--canary-prepare"]), \
+             patch.object(release, "prepare_v2_runtime") as prepare:
+            with self.assertRaises(SystemExit):
+                release.main()
+            prepare.assert_not_called()
+
 if __name__ == "__main__":
     unittest.main()

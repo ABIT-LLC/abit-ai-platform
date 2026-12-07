@@ -187,6 +187,7 @@ private guest-artifact arguments with exactly one of:
 | Mode | Permitted effect |
 | --- | --- |
 | --canary-preflight | Read source, signatures and enrollment readiness only |
+| --canary-prepare | Separately authorized preservation, fixed private runtime installation, original absent-to-held CAS and start of the five existing v2 units |
 | --canary-enroll | Install the zero-invocation enrollment policy, then perform the one acknowledged held-to-enabled route CAS |
 | --canary-execute | Install the one-original execution policy after signed actual adoption and live enrollment-pin readback; does not Start a Task |
 | --canary-accept | Read actual original job/result evidence and live runtime/event pins |
@@ -230,3 +231,80 @@ Tasks or successors requires separately reviewed source policy and fresh
 authority. Source edits, Azure test success, runtime preparation, route
 enrollment, original execution and final signed acceptance remain distinct
 states.
+
+## Separate signed runtime preparation
+
+The explicit --canary-prepare operation closes the preparation prerequisite
+without treating unfinished runtime installation as successful activation.
+Its separate approval purpose is abit.owner-route.preparation.v1. The source
+manifest includes an exact v2_preparation object with schema
+abit.orch21.v2-preparation.v1 and these seven fields:
+
+| Field | Required binding |
+| --- | --- |
+| schema | Exact preparation schema above |
+| files | All 24 fixed Core runtime entries, with before SHA-256, UID, GID, mode and size; only the new policy module may be absent |
+| services_before | Exactly the five existing private v2 unit states |
+| ledger_before | Fixed private ledger path, device/inode, schema digest and all 16 table counts equal to zero |
+| private_db_before | Exact private WebUI/primary inode separation, ownership and existing private backup readback |
+| observed_at_unix | Actual observation within five minutes when authority is checked |
+| live_difference_review_sha256 | Review of the actual installed/source differences, including preservation of valid live-only code |
+
+Preparation reads eight distinct signed role envelopes named
+<release>.v2-preparation.<role>.json for operator_recovery, backup,
+independent_review, azure_ci, namespace_canary, erp_dependencies,
+erp_channel_client and qa. The operator binds the complete preparation snapshot;
+review and QA bind that snapshot and the live-difference review.
+The backup role still proves existing verified DB/WAL/SHM, uploads, vector,
+configuration and source preimage artifacts. It does not claim the new
+preparation backups already exist. The separate
+<release>.v2-preparation-approval.json binds all eight exact envelopes and the
+complete plan, expires within one hour, and explicitly forbids route enable,
+native mutations and original-request replay. Normal enrollment/execution
+receipts are not overwritten.
+
+Before any private service stop, the controller preserves a new online main
+WebUI SQLite snapshot and integrity-checks it; the snapshot contains committed
+WAL content. It preserves the exact reviewed source preimages, stops only
+currently active members of the fixed five-unit set, and backs up both stopped
+private databases. Existing database files, WAL/SHM, uploads, vector data and
+configuration remain in place. No main service stop/restart or private database
+restoration is performed.
+
+The only installation targets are the 17 canary enforcement Python files and
+the worker launcher, in their existing directories. Each replacement requires
+the reviewed before hash/custody and preserved preimage. All other Core files,
+the five unit files and their effective systemd configuration, guest runtime
+files, original ERP history and legacy serving channel must already match.
+There is no unit write, daemon reload, guest source deployment or historical ERP
+stage action. Unknown live differences require separate review.
+
+An exclusive preparation journal and the original CAS fences prevent a second
+attempt after an uncertain effect. An advisory lock also serializes this
+preparer, but does not substitute for the per-effect route, empty-table,
+private-database, absent-policy and old-primary checks. Every runtime replacement requires all
+five private units stopped. The controller performs one genuine epoch-zero to
+held-epoch-one CAS, verifies its original signed acknowledgement, and starts the
+five existing private units while the route remains held and no canary permit
+is installed. Final readback requires all units active, exact installed hashes,
+the original guest journal still empty, only the two expected route/CAS rows,
+and a fresh signed-lineage ERP baseline. No Task, invocation or provider request
+is admitted by preparation.
+
+The fixed private artifacts are:
+
+- <release>.v2-preparation.journal.jsonl and
+  <release>.v2-preparation.result.json;
+- <release>.v2-preparation.main-webui.sqlite,
+  <release>.v2-preparation.private-webui.sqlite and
+  <release>.v2-preparation.private-ledger.sqlite;
+- <release>.v2-preparation.<source-label>.preimage for replaced existing files;
+- the existing original <release>.v2-prepare.intent.json and
+  <release>.v2-prepare.json CAS artifacts.
+
+Database and source preimages remain private; Azure publishes bounded result
+and journal metadata. An uncertain backup, service command, replacement, CAS
+or acknowledgement is held for reconciliation. No automatic retry or restore
+is offered. A successful result reports prepared=true, route_state=held,
+route_epoch=1, activation_performed=false and production_accepted=false.
+Enrollment and actual signed execution/acceptance are still required afterward.

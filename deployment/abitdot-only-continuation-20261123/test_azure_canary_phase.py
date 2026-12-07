@@ -62,6 +62,27 @@ class AzureCanaryPhaseTests(unittest.TestCase):
     def summary(self):
         return json.loads((self.artifacts / "canary-phase-summary.json").read_text())
 
+    def test_preparation_may_not_enable_route_or_claim_acceptance(self):
+        self.args.action = "prepare"
+        value = {**self.result, "prepared": True, "route_state": "enabled",
+                 "route_epoch": 2, "activation_performed": True,
+                 "production_accepted": False}
+        with mock.patch.object(entry.subprocess, "run", side_effect=self.process(value)) as run:
+            self.assertEqual(entry.run_phase(self.args), 2)
+        self.assertEqual(run.call_count, 1)
+        self.assertTrue(self.summary()["mutation_outcome_requires_reconciliation"])
+        self.assertFalse(self.summary()["production_acceptance_proven"])
+
+    def test_preparation_success_remains_held(self):
+        self.args.action = "prepare"
+        value = {**self.result, "prepared": True, "route_state": "held",
+                 "route_epoch": 1, "activation_performed": False,
+                 "production_accepted": False}
+        with mock.patch.object(entry.subprocess, "run", side_effect=self.process(value)) as run:
+            self.assertEqual(entry.run_phase(self.args), 0)
+        self.assertEqual(run.call_count, 1)
+        self.assertFalse(self.summary()["production_acceptance_proven"])
+
     def test_successful_preflight_does_not_claim_acceptance(self):
         with mock.patch.object(entry.subprocess, "run", side_effect=self.process()) as run:
             self.assertEqual(entry.run_phase(self.args), 0)
@@ -69,7 +90,7 @@ class AzureCanaryPhaseTests(unittest.TestCase):
         result = self.summary()
         self.assertFalse(result["production_acceptance_proven"])
         self.assertFalse(result["general_autonomous_governance_enabled"])
-        self.assertFalse(result["signing_performed"])
+        self.assertFalse(result["approval_signing_performed"])
         self.assertEqual(result["status"], "succeeded")
 
     def test_nonzero_exit_preserves_original_without_retry(self):

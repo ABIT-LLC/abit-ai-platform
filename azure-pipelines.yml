@@ -327,7 +327,7 @@ jobs:
           raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs' / 'azure-canary-phase.log').read_bytes()
           text = raw.decode()
           counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
-          assert len(counts) == 1 and int(counts[0]) >= 15, 'Azure canary boundary tests missing'
+          assert len(counts) == 1 and int(counts[0]) >= 17, 'Azure canary boundary tests missing'
           assert re.search(r'^OK$', text, re.M), 'Azure canary boundary tests failed'
           assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
           paths = [
@@ -336,6 +336,10 @@ jobs:
               'deployment/abitdot-only-continuation-20261123/test_azure_canary_phase.py',
               'deployment/abitdot-only-continuation-20261123/completed_erp_baseline.py',
               'deployment/abitdot-only-continuation-20261123/v2_canary_release.py',
+              'deployment/abitdot-only-continuation-20261123/v2_preparation.py',
+              'scripts/run_agentic_namespace_canaries.py',
+              'src/lib/utils/projectConnector.ts',
+              'src/lib/utils/projectConnector.test.ts',
               'deployment/abitdot-only-continuation-20261123/release_controller.py',
               'deployment/abitdot-only-continuation-20261123/test_release_controller.py',
               'deployment/abitdot-only-continuation-20261123/v2_operator_transport.py',
@@ -431,6 +435,96 @@ jobs:
         displayName: Verify frontend, Relay, release controller and signed ERP staging
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)
+      - bash: |
+          set -euo pipefail
+          test "$(Agent.Id)" = 258
+          test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
+          namespace_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          test "$(git -C "$namespace_source" rev-parse HEAD)" = "$(Build.SourceVersion)"
+          test -z "$(git -C "$namespace_source" status --porcelain=v1 --untracked-files=all)"
+          cmp scripts/run_agentic_namespace_canaries.py "$namespace_source/scripts/run_agentic_namespace_canaries.py"
+          # Use the existing readable checkout at the identical immutable commit;
+          # no Azure agent credential directory or permission needs to be exposed.
+          # Dedicated test-only service; the five production v2 units are untouched.
+          sudo -n systemd-run --quiet --wait --pipe --collect \
+            --unit="abit-agov-ci-namespace-$(Build.BuildId).service" \
+            --property=Type=exec --property=User=mcpdev --property=Group=mcpdev \
+            --property=Delegate=yes --property=DelegateSubgroup=controller \
+            --property=AppArmorProfile=chatgpt --property=NoNewPrivileges=yes \
+            --property=PrivateTmp=yes --property=ProtectSystem=strict \
+            --property="InaccessiblePaths=/srv/abit-dev-linux/abit-ai/data /etc/abit-ai /srv/abit-dev-linux/abit-ai/releases /srv/abit-dev-linux/abit-ai/deployment -/srv/abit-dev-linux/abit-ai/config -/srv/abit-dev-linux/abit-ai/final-snapshot /srv/abit-dev-linux/.config /srv/abit-dev-linux/relay-runtime" \
+            --property=ProtectHome=yes --property=UMask=0077 \
+            --property=MemoryMax=2G --property=MemorySwapMax=0 \
+            --property=TasksMax=160 --property=RuntimeMaxSec=600 \
+            /srv/abit-dev-linux/abit-ai/venv/bin/python -I -B \
+            "$namespace_source/scripts/run_agentic_namespace_canaries.py" \
+            --source-root "$namespace_source" --expected-commit "$(Build.SourceVersion)" \
+            --azure-run-id "$(Build.BuildId)" --azure-agent-id "$(Agent.Id)" \
+            > "$(Build.ArtifactStagingDirectory)/orch21/native-namespace-summary.json" \
+            2> "$(Agent.TempDirectory)/orch21-logs/native-namespace.log"
+          "$ABIT_PYTHON" - <<'NATIVE_NAMESPACE_SUMMARY'
+          import json, os, pathlib
+          path = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/native-namespace-summary.json'
+          value = json.loads(path.read_bytes())
+          assert value['source_commit'] == os.environ['BUILD_SOURCEVERSION']
+          assert value['azure_run_id'] == int(os.environ['BUILD_BUILDID'])
+          assert value['azure_agent_id'] == 258 and value['service_uid'] == 999 and value['service_gid'] == 988
+          assert value['tests'] == 2 and value['failed'] == value['skipped'] == 0
+          assert value['passed'] is value['network_isolation_passed'] is value['attachment_isolation_passed'] is True
+          assert value['production_data_used'] is value['provider_request_performed'] is False
+          assert value['production_paths_masked'] is True
+          print(json.dumps(value))
+          NATIVE_NAMESPACE_SUMMARY
+        displayName: Verify actual delegated network and attachment isolation
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 15
+      - bash: |
+          set -euo pipefail
+          "$ABIT_PYTHON" - <<'FRONTEND_RESOURCE_CHECK'
+          import pathlib, shutil
+          gib = 1024**3
+          meminfo = dict(line.split(':', 1) for line in pathlib.Path('/proc/meminfo').read_text().splitlines())
+          available = int(meminfo['MemAvailable'].strip().split()[0]) * 1024
+          assert shutil.disk_usage('/').free >= 45 * gib, 'full-build disk headroom is below the workspace guard'
+          assert shutil.disk_usage('/dev/shm').free >= 8 * gib, 'frontend build tmpfs headroom is insufficient'
+          assert available >= 8 * gib, 'frontend build memory headroom is insufficient'
+          print({'memory_available': available, 'root_free': shutil.disk_usage('/').free,
+                 'tmpfs_free': shutil.disk_usage('/dev/shm').free})
+          FRONTEND_RESOURCE_CHECK
+          test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          npm run build 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/production-frontend-build.log"
+          test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test -f build/index.html
+          tar -C build -czf "$(Build.ArtifactStagingDirectory)/orch21/frontend-production.tar.gz" .
+          "$ABIT_PYTHON" - <<'FRONTEND_BUILD_SUMMARY'
+          import hashlib, json, os, pathlib
+          artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/frontend-production.tar.gz'
+          source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          log = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/production-frontend-build.log'
+          summary = {
+              'schema': 'abit.orch21.frontend-production-build.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'build_succeeded': True, 'artifact_sha256': hashlib.sha256(artifact.read_bytes()).hexdigest(),
+              'artifact_bytes': artifact.stat().st_size,
+              'index_sha256': hashlib.sha256((source / 'build/index.html').read_bytes()).hexdigest(),
+              'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest(),
+              'live_customization_parity_verified': False,
+              'frontend_deployed': False, 'production_acceptance_proven': False,
+          }
+          artifact.with_name('frontend-build-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          FRONTEND_BUILD_SUMMARY
+        displayName: Build exact-source frontend candidate and record publication limits
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+          NODE_OPTIONS: --max-old-space-size=6144
+          APP_BUILD_HASH: $(Build.SourceVersion)
+        timeoutInMinutes: 35
       # Detailed test output remains in Azure run logs. Publish only aggregate and identity data.
       - bash: |
           set -euo pipefail

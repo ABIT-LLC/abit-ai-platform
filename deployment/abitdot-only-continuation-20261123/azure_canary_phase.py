@@ -23,8 +23,12 @@ AZURE_WORK = Path("/dev/shm/orch21-azure-agent-5.282.0/_work")
 RELATIVE = "deployment/abitdot-only-continuation-20261123"
 PRIVATE_UID = 0
 AGENT_UID = 722237112
-ACTIONS = ("preflight", "enroll", "execute", "accept", "rollback")
+ACTIONS = ("prepare", "preflight", "enroll", "execute", "accept", "rollback")
 SUFFIXES = (
+    ".v2-preparation.journal.jsonl",
+    ".v2-preparation.result.json",
+    ".v2-prepare.json",
+    ".v2-prepare.intent.json",
     ".v2-canary-enrollment.journal.jsonl",
     ".v2-canary-execution.journal.jsonl",
     ".v2-canary-enrollment.install-intent.json",
@@ -152,7 +156,8 @@ def run_phase(args):
         "azure_agent_id": args.azure_agent_id,
         "started_at_unix": int(time.time()),
         "automatic_retry_permitted": False,
-        "signing_performed": False,
+        "approval_signing_performed": False,
+        "signing_key_generation_performed": False,
     }
     intent = TRUST / (prefix + ".intent.json")
     write_new(intent, encoded(identity))
@@ -204,7 +209,13 @@ def run_phase(args):
                  and value.get("commit") == args.expected_commit
                  and value.get("manifest_sha256") == args.manifest_sha256,
                  "phase result identity differs")
-            if args.action == "accept":
+            if args.action == "prepare":
+                need(value.get("prepared") is True and value.get("route_state") == "held"
+                     and value.get("route_epoch") == 1
+                     and value.get("activation_performed") is False
+                     and value.get("production_accepted") is False,
+                     "preparation must keep the original route held")
+            elif args.action == "accept":
                 need(value.get("accepted") is True and value.get("bounded_canary") is True
                      and value.get("general_autonomous_governance_enabled") is False
                      and value.get("result_count") == 1 and value.get("duplicate_count") == 0,
@@ -240,7 +251,7 @@ def run_phase(args):
         "status": "succeeded" if result is not None else "held",
         "failure_class": failure,
         "mutation_outcome_requires_reconciliation":
-            result is None and launched and args.action in {"enroll", "execute", "rollback"},
+            result is None and launched and args.action in {"prepare", "enroll", "execute", "rollback"},
         "stdout_sha256": digest(output), "stderr_sha256": digest(error),
         "production_acceptance_proven": args.action == "accept" and result is not None,
         "general_autonomous_governance_enabled": False,

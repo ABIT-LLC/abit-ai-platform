@@ -12,6 +12,7 @@ parameters:
     type: string
     default: preflight
     values:
+      - prepare
       - preflight
       - enroll
       - execute

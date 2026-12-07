@@ -63,6 +63,7 @@ V2_SOURCE_PATHS = {
     "core_onboarding": "backend/open_webui/utils/agentic_onboarding.py",
     "core_contract_validator": "backend/open_webui/utils/agentic_contracts/validator.py",
     "canary_controller": "deployment/abitdot-only-continuation-20261123/v2_canary_release.py",
+    "canary_preparation": "deployment/abitdot-only-continuation-20261123/v2_preparation.py",
     "core_gateway": "backend/open_webui/routers/agentic_owner_gateway.py",
     "core_primary": "backend/open_webui/utils/agentic_relay_scope_v2.py",
     "core_relay_scope": "backend/open_webui/utils/agentic_relay_scope.py",
@@ -111,6 +112,10 @@ V2_SOURCE_PATHS = {
 }
 V2_CANARY_PHASE_CONTRACT = {
     "policy_version": "owner-route-canary.v1",
+    "preparation_approval_purpose": "abit.owner-route.preparation.v1",
+    "preparation_scope": "fixed_private_runtime_source_original_empty_to_held_cas",
+    "preparation_route_state": "held",
+    "preparation_creates_business_work": False,
     "enrollment_approval_purpose": "abit.owner-route.canary.enrollment-approval.v1",
     "execution_approval_purpose": "abit.owner-route.canary.execution-approval.v1",
     "acceptance_approval_purpose": "abit.owner-route.canary.acceptance-approval.v1",
@@ -2414,7 +2419,8 @@ def _verify_required_receipts(manifest: dict, digest: str, receipts_dir: Path,
 
 
 def _verify_receipt_set(manifest: dict, digest: str, receipts_dir: Path,
-                        trust_dir: Path, commit: str, *, kinds: tuple) -> tuple[dict, list[str]]:
+                        trust_dir: Path, commit: str, *, kinds: tuple,
+                        filename_prefix: str = "") -> tuple[dict, list[str]]:
     """Recheck the exact signed approval set without revisiting live preimages."""
     blockers = []
     receipts = {}
@@ -2425,8 +2431,10 @@ def _verify_receipt_set(manifest: dict, digest: str, receipts_dir: Path,
             manifest, manifest["owner_route_v2"]["source_sha256"])
     if not kinds or len(set(kinds)) != len(kinds) or any(kind not in REQUIRED_RECEIPTS for kind in kinds):
         raise ReleaseBlocked("release receipt selection is invalid")
+    if filename_prefix not in ("", manifest["release_id"] + ".v2-preparation."):
+        raise ReleaseBlocked("release receipt filename prefix is invalid")
     for kind in kinds:
-        path = receipts_dir / (kind + ".json")
+        path = receipts_dir / (filename_prefix + kind + ".json")
         try:
             receipt, envelope_sha256 = verify_signed_receipt(
                 path, _trusted_key(trust_dir, kind), kind=kind,
@@ -2500,6 +2508,37 @@ def _verify_receipt_set(manifest: dict, digest: str, receipts_dir: Path,
         blockers.append(str(error))
     return receipts, blockers
 
+
+
+def prepare_v2_runtime(manifest_path: Path, expected_sha256: str, receipts_dir: Path,
+                       trust_dir: Path, source_root: Path, *,
+                       guest_manifest_copy: Path, guest_journal_backup: Path) -> dict:
+    """One separately authorized preparation of the fixed private runtime.
+
+    This intentionally precedes final activation-adapter binding: no installed
+    canary policy or active five-service set exists until preparation succeeds.
+    Its own eight signed roles, purpose-specific approval and exact live
+    preimages are mandatory. No release acceptance is implied.
+    """
+    manifest, _ = load_manifest(manifest_path, expected_sha256)
+    verify_source_identity(manifest, source_root)
+    verify_v2_release_sources(manifest, source_root)
+    path = Path(__file__).with_name("v2_preparation.py")
+    raw = _read_regular(path, 131072)
+    expected = manifest["owner_route_v2"]["source_sha256"]["canary_preparation"]
+    if sha256_bytes(raw) != expected:
+        raise ReleaseBlocked("signed v2 preparation source differs")
+    spec = importlib.util.spec_from_file_location("orch21_v2_preparation", path)
+    if spec is None or spec.loader is None:
+        raise ReleaseBlocked("signed v2 preparation is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(raw, str(path), "exec"), module.__dict__)
+    if sha256_file(path) != expected:
+        raise ReleaseBlocked("signed v2 preparation changed during load")
+    return module.prepare(
+        SimpleNamespace(**globals()), manifest_path, expected_sha256, receipts_dir,
+        trust_dir, source_root, guest_manifest_copy=guest_manifest_copy,
+        guest_journal_backup=guest_journal_backup)
 
 
 def _v2_canary_controller(manifest):
@@ -4092,6 +4131,7 @@ def main():
     mode.add_argument("--verify-acceptance", action="store_true")
     mode.add_argument("--rollback", action="store_true")
     mode.add_argument("--canary-preflight", action="store_true")
+    mode.add_argument("--canary-prepare", action="store_true")
     mode.add_argument("--canary-enroll", action="store_true")
     mode.add_argument("--canary-execute", action="store_true")
     mode.add_argument("--canary-accept", action="store_true")
@@ -4109,13 +4149,19 @@ def main():
                     else "execution" if args.canary_execute
                     else "acceptance" if args.canary_accept
                     else "rollback" if args.canary_rollback else None)
-    if args.guest_operator_manifest_copy is not None:
+    if args.guest_operator_manifest_copy is not None and not args.canary_prepare:
         bind_v2_release_actions(
             args.manifest, args.manifest_sha256, args.receipts_dir,
             args.public_key, args.source_root,
             guest_manifest_copy=args.guest_operator_manifest_copy,
             guest_journal_backup=args.guest_journal_backup, canary_phase=canary_phase)
-    if args.canary_execute:
+    if args.canary_prepare:
+        result = prepare_v2_runtime(
+            args.manifest, args.manifest_sha256, args.receipts_dir,
+            args.public_key, args.source_root,
+            guest_manifest_copy=args.guest_operator_manifest_copy,
+            guest_journal_backup=args.guest_journal_backup)
+    elif args.canary_execute:
         result = prepare_v2_canary_execution(
             args.manifest, args.manifest_sha256, args.receipts_dir,
             args.public_key, args.source_root, actions=APPROVED_V2_ACTIVATION)

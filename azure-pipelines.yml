@@ -142,6 +142,172 @@ jobs:
         timeoutInMinutes: 5
       - bash: |
           set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 "$ABIT_PYTHON" -B -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_azure_core_backup.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/core-backup-boundary.log"
+          "$ABIT_PYTHON" - <<'CORE_BACKUP_BOUNDARY_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          log = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/core-backup-boundary.log'
+          raw = log.read_bytes()
+          text = raw.decode()
+          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
+          assert len(counts) == 1 and int(counts[0]) == 19, 'Core backup boundary test inventory differs'
+          assert re.search(r'^OK$', text, re.M), 'Core backup boundary tests did not pass'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
+          paths = [
+              'azure-core-backup.yml',
+              'deployment/abitdot-only-continuation-20261123/azure_core_backup.py',
+              'deployment/abitdot-only-continuation-20261123/test_azure_core_backup.py',
+              'deployment/abitdot-only-continuation-20261123/v2_operator_transport.py',
+          ]
+          summary = {
+              'schema': 'abit.orch21.core-backup-boundary-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_build_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'tests': int(counts[0]), 'passed': True, 'failed': 0, 'skipped': 0,
+              'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in paths},
+              'production_data_used': False, 'live_backup_performed': False,
+              'deployment_performed': False, 'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/core-backup-boundary-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          CORE_BACKUP_BOUNDARY_SUMMARY
+        displayName: Verify private Core backup boundaries with isolated fixtures
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 10
+      - bash: |
+          set -euo pipefail
+          fixture_root="$(mktemp -d "$(Agent.TempDirectory)/orch21-relay-edge-fixtures.XXXXXXXX")"
+          mkdir -p "$fixture_root/data" "$fixture_root/static"
+          DATA_DIR="$fixture_root/data" STATIC_DIR="$fixture_root/static" \
+            WEBUI_SECRET_KEY=ORCH21-AZURE-RELAY-EDGE-FIXTURE-ONLY \
+            PYTHONDONTWRITEBYTECODE=1 "$ABIT_PYTHON" -B -m unittest discover \
+              -s deployment/abitdot-only-continuation-20261123 \
+              -p test_v2_relay_edge_preparation.py -v \
+            2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/relay-edge-preparation.log"
+          "$ABIT_PYTHON" - <<'RELAY_EDGE_PREPARATION_SUMMARY'
+          import ast, hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/relay-edge-preparation.log').read_bytes()
+          text = raw.decode()
+          expected_count = 32
+          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
+          assert len(counts) == 1 and int(counts[0]) == expected_count, 'Relay/Edge preparation test inventory differs'
+          assert re.search(r'^OK$', text, re.M), 'Relay/Edge preparation tests did not pass'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
+          observed_tests = re.findall(
+              r'^(test_[A-Za-z0-9_]+) \(test_v2_relay_edge_preparation\.([A-Za-z0-9_]+)\.[A-Za-z0-9_]+\)',
+              text, re.M
+          )
+          assert len(observed_tests) == len(set(observed_tests)) == expected_count, 'Relay/Edge original test results are incomplete'
+          controller_path = root / 'deployment/abitdot-only-continuation-20261123/release_controller.py'
+          source_nodes = [node.value for node in ast.parse(controller_path.read_text()).body
+                          if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Name) and target.id == 'V2_SOURCE_PATHS'
+                                  for target in node.targets)]
+          assert len(source_nodes) == 1, 'V2 source inventory is ambiguous'
+          source_inventory = ast.literal_eval(source_nodes[0])
+          assert type(source_inventory) is dict and len(source_inventory) == 60, 'V2 source inventory differs'
+          for label, relative in source_inventory.items():
+              assert isinstance(label, str) and isinstance(relative, str)
+              source_path = root / relative
+              assert source_path.resolve().is_relative_to(root.resolve()) and source_path.is_file()
+          paths = [
+              'azure-pipelines.yml',
+              'azure-canary-release.yml',
+              'deployment/abitdot-only-continuation-20261123/azure_canary_phase.py',
+              'deployment/abitdot-only-continuation-20261123/release_controller.py',
+              'deployment/abitdot-only-continuation-20261123/v2_operator_transport.py',
+              'deployment/abitdot-only-continuation-20261123/v2_preparation.py',
+              'deployment/linux/abit-ai/agentic-gateway/relay-send-boundary-v2-live.patch',
+              'deployment/linux/abit-ai/agentic-gateway/gateway-v2-live.patch',
+              'deployment/abitdot-only-continuation-20261123/v2_relay_edge_preparation.py',
+              'deployment/abitdot-only-continuation-20261123/test_v2_relay_edge_preparation.py',
+          ]
+          summary = {
+              'schema': 'abit.orch21.relay-edge-preparation-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_build_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'test_module': 'test_v2_relay_edge_preparation',
+              'tests': int(counts[0]), 'passed': True, 'failed': 0, 'skipped': 0,
+              'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
+                                for path in paths},
+              'v2_source_inventory': {
+                  label: {'path': relative, 'sha256': hashlib.sha256((root / relative).read_bytes()).hexdigest()}
+                  for label, relative in sorted(source_inventory.items())
+              },
+              'production_data_used': False, 'relay_edge_prepared': False,
+              'deployment_performed': False, 'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/relay-edge-preparation-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          RELAY_EDGE_PREPARATION_SUMMARY
+        displayName: Verify Relay and Edge preparation with isolated fixtures
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 10
+      - bash: |
+          set -euo pipefail
+          fixture_root="$(mktemp -d "$(Agent.TempDirectory)/orch21-frontend-publisher-fixtures.XXXXXXXX")"
+          mkdir -p "$fixture_root/data" "$fixture_root/static"
+          DATA_DIR="$fixture_root/data" STATIC_DIR="$fixture_root/static" \
+            WEBUI_SECRET_KEY=ORCH21-AZURE-FRONTEND-PUBLISHER-FIXTURE-ONLY \
+            PYTHONDONTWRITEBYTECODE=1 "$ABIT_PYTHON" -B -m unittest discover \
+              -s deployment/abitdot-only-continuation-20261123 \
+              -p test_azure_frontend_publish.py -v \
+            2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend-publisher-boundary.log"
+          "$ABIT_PYTHON" - <<'FRONTEND_PUBLISHER_BOUNDARY_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/frontend-publisher-boundary.log').read_bytes()
+          text = raw.decode()
+          expected_count = 39
+          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
+          assert len(counts) == 1 and int(counts[0]) == expected_count, 'Frontend publisher test inventory differs'
+          assert re.search(r'^OK$', text, re.M), 'Frontend publisher boundary tests did not pass'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
+          observed_tests = re.findall(
+              r'^(test_[A-Za-z0-9_]+) \(test_azure_frontend_publish\.([A-Za-z0-9_]+)\.[A-Za-z0-9_]+\)',
+              text, re.M
+          )
+          assert len(observed_tests) == len(set(observed_tests)) == expected_count, 'Frontend publisher original test results are incomplete'
+          paths = [
+              'azure-pipelines.yml',
+              'azure-frontend-publish.yml',
+              'deployment/abitdot-only-continuation-20261123/azure_frontend_publish.py',
+              'deployment/abitdot-only-continuation-20261123/test_azure_frontend_publish.py',
+              'deployment/abitdot-only-continuation-20261123/azure_core_backup.py',
+              'deployment/abitdot-only-continuation-20261123/frontend-publish-contract.md',
+          ]
+          summary = {
+              'schema': 'abit.orch21.frontend-publisher-boundary-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'test_module': 'test_azure_frontend_publish',
+              'tests': int(counts[0]), 'passed': True, 'failed': 0, 'skipped': 0,
+              'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
+                                for path in paths},
+              'production_data_used': False, 'frontend_published': False,
+              'browser_acceptance_proven': False, 'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/frontend-publisher-boundary-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          FRONTEND_PUBLISHER_BOUNDARY_SUMMARY
+        displayName: Verify frontend publication boundaries with isolated fixtures
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 10
+      - bash: |
+          set -euo pipefail
           mkdir -p "$(Agent.TempDirectory)/orch21-logs" "$(Build.ArtifactStagingDirectory)/orch21"
           npm ci --force 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/npm-ci.log"
           # Capture advisories only; never run npm audit fix or accept these reports as release approval.
@@ -822,172 +988,6 @@ jobs:
         displayName: Verify frontend, Relay, release controller and signed ERP staging
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)
-      - bash: |
-          set -euo pipefail
-          PYTHONDONTWRITEBYTECODE=1 "$ABIT_PYTHON" -B -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_azure_core_backup.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/core-backup-boundary.log"
-          "$ABIT_PYTHON" - <<'CORE_BACKUP_BOUNDARY_SUMMARY'
-          import hashlib, json, os, pathlib, re
-          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
-          log = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/core-backup-boundary.log'
-          raw = log.read_bytes()
-          text = raw.decode()
-          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
-          assert len(counts) == 1 and int(counts[0]) == 19, 'Core backup boundary test inventory differs'
-          assert re.search(r'^OK$', text, re.M), 'Core backup boundary tests did not pass'
-          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
-          paths = [
-              'azure-core-backup.yml',
-              'deployment/abitdot-only-continuation-20261123/azure_core_backup.py',
-              'deployment/abitdot-only-continuation-20261123/test_azure_core_backup.py',
-              'deployment/abitdot-only-continuation-20261123/v2_operator_transport.py',
-          ]
-          summary = {
-              'schema': 'abit.orch21.core-backup-boundary-tests.v1',
-              'source_commit': os.environ['BUILD_SOURCEVERSION'],
-              'azure_build_id': int(os.environ['BUILD_BUILDID']),
-              'azure_agent_id': int(os.environ['AGENT_ID']),
-              'tests': int(counts[0]), 'passed': True, 'failed': 0, 'skipped': 0,
-              'log_sha256': hashlib.sha256(raw).hexdigest(),
-              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in paths},
-              'production_data_used': False, 'live_backup_performed': False,
-              'deployment_performed': False, 'production_acceptance_proven': False,
-          }
-          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/core-backup-boundary-summary.json'
-          target.write_text(json.dumps(summary, indent=2) + '\n')
-          print(json.dumps(summary))
-          CORE_BACKUP_BOUNDARY_SUMMARY
-        displayName: Verify private Core backup boundaries with isolated fixtures
-        env:
-          ABIT_PYTHON: $(ABIT_PYTHON)
-        timeoutInMinutes: 10
-      - bash: |
-          set -euo pipefail
-          fixture_root="$(mktemp -d "$(Agent.TempDirectory)/orch21-relay-edge-fixtures.XXXXXXXX")"
-          mkdir -p "$fixture_root/data" "$fixture_root/static"
-          DATA_DIR="$fixture_root/data" STATIC_DIR="$fixture_root/static" \
-            WEBUI_SECRET_KEY=ORCH21-AZURE-RELAY-EDGE-FIXTURE-ONLY \
-            PYTHONDONTWRITEBYTECODE=1 "$ABIT_PYTHON" -B -m unittest discover \
-              -s deployment/abitdot-only-continuation-20261123 \
-              -p test_v2_relay_edge_preparation.py -v \
-            2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/relay-edge-preparation.log"
-          "$ABIT_PYTHON" - <<'RELAY_EDGE_PREPARATION_SUMMARY'
-          import ast, hashlib, json, os, pathlib, re
-          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
-          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/relay-edge-preparation.log').read_bytes()
-          text = raw.decode()
-          expected_count = 32
-          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
-          assert len(counts) == 1 and int(counts[0]) == expected_count, 'Relay/Edge preparation test inventory differs'
-          assert re.search(r'^OK$', text, re.M), 'Relay/Edge preparation tests did not pass'
-          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
-          observed_tests = re.findall(
-              r'^(test_[A-Za-z0-9_]+) \(test_v2_relay_edge_preparation\.([A-Za-z0-9_]+)\.[A-Za-z0-9_]+\)',
-              text, re.M
-          )
-          assert len(observed_tests) == len(set(observed_tests)) == expected_count, 'Relay/Edge original test results are incomplete'
-          controller_path = root / 'deployment/abitdot-only-continuation-20261123/release_controller.py'
-          source_nodes = [node.value for node in ast.parse(controller_path.read_text()).body
-                          if isinstance(node, ast.Assign)
-                          and any(isinstance(target, ast.Name) and target.id == 'V2_SOURCE_PATHS'
-                                  for target in node.targets)]
-          assert len(source_nodes) == 1, 'V2 source inventory is ambiguous'
-          source_inventory = ast.literal_eval(source_nodes[0])
-          assert type(source_inventory) is dict and len(source_inventory) == 60, 'V2 source inventory differs'
-          for label, relative in source_inventory.items():
-              assert isinstance(label, str) and isinstance(relative, str)
-              source_path = root / relative
-              assert source_path.resolve().is_relative_to(root.resolve()) and source_path.is_file()
-          paths = [
-              'azure-pipelines.yml',
-              'azure-canary-release.yml',
-              'deployment/abitdot-only-continuation-20261123/azure_canary_phase.py',
-              'deployment/abitdot-only-continuation-20261123/release_controller.py',
-              'deployment/abitdot-only-continuation-20261123/v2_operator_transport.py',
-              'deployment/abitdot-only-continuation-20261123/v2_preparation.py',
-              'deployment/linux/abit-ai/agentic-gateway/relay-send-boundary-v2-live.patch',
-              'deployment/linux/abit-ai/agentic-gateway/gateway-v2-live.patch',
-              'deployment/abitdot-only-continuation-20261123/v2_relay_edge_preparation.py',
-              'deployment/abitdot-only-continuation-20261123/test_v2_relay_edge_preparation.py',
-          ]
-          summary = {
-              'schema': 'abit.orch21.relay-edge-preparation-tests.v1',
-              'source_commit': os.environ['BUILD_SOURCEVERSION'],
-              'azure_build_id': int(os.environ['BUILD_BUILDID']),
-              'azure_agent_id': int(os.environ['AGENT_ID']),
-              'test_module': 'test_v2_relay_edge_preparation',
-              'tests': int(counts[0]), 'passed': True, 'failed': 0, 'skipped': 0,
-              'log_sha256': hashlib.sha256(raw).hexdigest(),
-              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
-                                for path in paths},
-              'v2_source_inventory': {
-                  label: {'path': relative, 'sha256': hashlib.sha256((root / relative).read_bytes()).hexdigest()}
-                  for label, relative in sorted(source_inventory.items())
-              },
-              'production_data_used': False, 'relay_edge_prepared': False,
-              'deployment_performed': False, 'production_acceptance_proven': False,
-          }
-          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/relay-edge-preparation-summary.json'
-          target.write_text(json.dumps(summary, indent=2) + '\n')
-          print(json.dumps(summary))
-          RELAY_EDGE_PREPARATION_SUMMARY
-        displayName: Verify Relay and Edge preparation with isolated fixtures
-        env:
-          ABIT_PYTHON: $(ABIT_PYTHON)
-        timeoutInMinutes: 10
-      - bash: |
-          set -euo pipefail
-          fixture_root="$(mktemp -d "$(Agent.TempDirectory)/orch21-frontend-publisher-fixtures.XXXXXXXX")"
-          mkdir -p "$fixture_root/data" "$fixture_root/static"
-          DATA_DIR="$fixture_root/data" STATIC_DIR="$fixture_root/static" \
-            WEBUI_SECRET_KEY=ORCH21-AZURE-FRONTEND-PUBLISHER-FIXTURE-ONLY \
-            PYTHONDONTWRITEBYTECODE=1 "$ABIT_PYTHON" -B -m unittest discover \
-              -s deployment/abitdot-only-continuation-20261123 \
-              -p test_azure_frontend_publish.py -v \
-            2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend-publisher-boundary.log"
-          "$ABIT_PYTHON" - <<'FRONTEND_PUBLISHER_BOUNDARY_SUMMARY'
-          import hashlib, json, os, pathlib, re
-          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
-          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/frontend-publisher-boundary.log').read_bytes()
-          text = raw.decode()
-          expected_count = 39
-          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
-          assert len(counts) == 1 and int(counts[0]) == expected_count, 'Frontend publisher test inventory differs'
-          assert re.search(r'^OK$', text, re.M), 'Frontend publisher boundary tests did not pass'
-          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
-          observed_tests = re.findall(
-              r'^(test_[A-Za-z0-9_]+) \(test_azure_frontend_publish\.([A-Za-z0-9_]+)\.[A-Za-z0-9_]+\)',
-              text, re.M
-          )
-          assert len(observed_tests) == len(set(observed_tests)) == expected_count, 'Frontend publisher original test results are incomplete'
-          paths = [
-              'azure-pipelines.yml',
-              'azure-frontend-publish.yml',
-              'deployment/abitdot-only-continuation-20261123/azure_frontend_publish.py',
-              'deployment/abitdot-only-continuation-20261123/test_azure_frontend_publish.py',
-              'deployment/abitdot-only-continuation-20261123/azure_core_backup.py',
-              'deployment/abitdot-only-continuation-20261123/frontend-publish-contract.md',
-          ]
-          summary = {
-              'schema': 'abit.orch21.frontend-publisher-boundary-tests.v1',
-              'source_commit': os.environ['BUILD_SOURCEVERSION'],
-              'azure_run_id': int(os.environ['BUILD_BUILDID']),
-              'azure_agent_id': int(os.environ['AGENT_ID']),
-              'test_module': 'test_azure_frontend_publish',
-              'tests': int(counts[0]), 'passed': True, 'failed': 0, 'skipped': 0,
-              'log_sha256': hashlib.sha256(raw).hexdigest(),
-              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
-                                for path in paths},
-              'production_data_used': False, 'frontend_published': False,
-              'browser_acceptance_proven': False, 'production_acceptance_proven': False,
-          }
-          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/frontend-publisher-boundary-summary.json'
-          target.write_text(json.dumps(summary, indent=2) + '\n')
-          print(json.dumps(summary))
-          FRONTEND_PUBLISHER_BOUNDARY_SUMMARY
-        displayName: Verify frontend publication boundaries with isolated fixtures
-        env:
-          ABIT_PYTHON: $(ABIT_PYTHON)
-        timeoutInMinutes: 10
       - bash: |
           set -euo pipefail
           test "$(Agent.Id)" = 258

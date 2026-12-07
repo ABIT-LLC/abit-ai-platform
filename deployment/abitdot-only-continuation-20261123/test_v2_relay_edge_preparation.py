@@ -277,7 +277,7 @@ class RelayEdgePreparationTests(unittest.TestCase):
         )
         def action(name, value=None):
             events.append((name,) if value is None else (name, value))
-            if fail == name or fail == value:
+            if fail is not None and (fail == name or fail == value):
                 raise TimeoutError("original effect acknowledgement was lost")
         def install(label):
             action("install", label)

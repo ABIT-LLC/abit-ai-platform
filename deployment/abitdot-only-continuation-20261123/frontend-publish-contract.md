@@ -94,6 +94,18 @@ none are overwritten or silently skipped as accepted. This protects branding
 and the existing static mount while making any further compatibility work
 reviewable.
 
+Before building, pipeline 191 rematerializes exactly five fixed tracked assets
+through Git according to their declared CRLF attributes. It preserves the HEAD,
+tree and index entries, verifies source-pinned working-file hashes, and checks
+the same bytes in the generated build and unique regular archive members.
+The build summary records fixed_asset_sha256; no generated file is rewritten.
+
+Main and worker source maps use the stable historical open-webui-custom/
+namespace for relative node_modules/ source labels. Application paths, mapping
+data, source contents and executable bytes are preserved. Linux remains the
+authoritative source and deployment environment. Maps remain included and
+subject to the existing immutable-file collision checks.
+
 Existing _app/immutable names may only be identical. Existing root JS/CSS
 overlays and Developer/Slack modules may only be identical. Existing mutable
 files are restricted to index.html, 200.html, 404.html, manifest.json,

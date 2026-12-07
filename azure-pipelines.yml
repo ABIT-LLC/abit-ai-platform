@@ -595,6 +595,74 @@ jobs:
           FRONTEND_RESOURCE_CHECK
           test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          "$ABIT_PYTHON" - <<'FIXED_ASSET_SOURCE_GUARD'
+          import hashlib, json, os, pathlib, re, stat, subprocess
+
+          source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY']).resolve()
+          assert pathlib.Path.cwd().resolve() == source
+          paths = (
+              'static/assets/emojis/1f921.svg',
+              'static/opensearch.xml',
+              'static/static/favicon.svg',
+              'static/static/site.webmanifest',
+              'static/static/user-import.csv',
+          )
+          fixed = json.loads(os.environ['ORCH21_FIXED_ASSET_SHA256'])
+          assert isinstance(fixed, dict) and set(fixed) == set(paths)
+          assert all(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value)
+                     for value in fixed.values())
+
+          def git(*args):
+              return subprocess.check_output(
+                  ['git', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', *args],
+                  cwd=source,
+              )
+
+          def check_attributes():
+              wanted = {
+                  'text': 'set', 'eol': 'crlf',
+                  'filter': 'unspecified', 'working-tree-encoding': 'unspecified',
+              }
+              fields = git('check-attr', '-z', *wanted, '--', *paths).decode().split('\0')
+              assert fields.pop() == ''
+              assert len(fields) == len(paths) * len(wanted) * 3
+              actual = {
+                  (fields[i], fields[i + 1]): fields[i + 2]
+                  for i in range(0, len(fields), 3)
+              }
+              assert actual == {
+                  (path, attribute): value
+                  for path in paths for attribute, value in wanted.items()
+              }, 'Fixed asset checkout attributes differ'
+
+          assert not git('status', '--porcelain=v1', '--untracked-files=all').strip()
+          head_tree = git('rev-parse', 'HEAD', 'HEAD^{tree}')
+          assert head_tree.splitlines()[0].decode() == os.environ['BUILD_SOURCEVERSION']
+          index_before = git('ls-files', '--stage', '-z')
+          check_attributes()
+
+          for relative in paths:
+              blob = git('rev-parse', 'HEAD:' + relative).decode().strip()
+              assert git('ls-files', '--stage', '--', relative).decode().rstrip('\n') == (
+                  f'100644 {blob} 0\t{relative}'
+              ), 'Fixed asset index entry differs from HEAD'
+              parts = pathlib.PurePosixPath(relative).parts
+              assert all(not source.joinpath(*parts[:i]).is_symlink()
+                         for i in range(1, len(parts) + 1))
+              assert stat.S_ISREG((source / relative).lstat().st_mode)
+
+          git('checkout-index', '--force', '--', *paths)
+
+          check_attributes()
+          assert git('rev-parse', 'HEAD', 'HEAD^{tree}') == head_tree
+          assert git('ls-files', '--stage', '-z') == index_before
+          assert {
+              relative: hashlib.sha256((source / relative).read_bytes()).hexdigest()
+              for relative in paths
+          } == fixed, 'Fixed asset working bytes differ from preserved CRLF bytes'
+          assert not git('status', '--porcelain=v1', '--untracked-files=all').strip()
+          print(json.dumps({'fixed_asset_sha256': fixed}, sort_keys=True))
+          FIXED_ASSET_SOURCE_GUARD
           "$ABIT_PYTHON" - <<'PYODIDE_PREBUILD_GUARD'
           import hashlib, json, os, pathlib
           source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
@@ -626,6 +694,7 @@ jobs:
           artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/frontend-production.tar.gz'
           source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
           log = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/production-frontend-build.log'
+          fixed = json.loads(os.environ['ORCH21_FIXED_ASSET_SHA256'])
           proof_raw = artifact.with_name('pyodide-bundle-test-summary.json').read_bytes()
           proof = json.loads(proof_raw)
           assert proof.get('schema') == 'abit.orch21.pyodide-bundle-tests.v1'
@@ -652,6 +721,23 @@ jobs:
               assert matches[0].size == (source / 'static/pyodide/pyodide-lock.json').stat().st_size
               with archive.extractfile(matches[0]) as lock_file:
                   assert hashlib.sha256(lock_file.read(matches[0].size + 1)).hexdigest() == lock_sha256
+              for relative, expected_sha256 in fixed.items():
+                  asset = relative.removeprefix('static/')
+                  source_bytes = (source / relative).read_bytes()
+                  assert hashlib.sha256(source_bytes).hexdigest() == expected_sha256
+                  assert hashlib.sha256(
+                      (source / 'build' / asset).read_bytes()
+                  ).hexdigest() == expected_sha256
+                  matches = [
+                      item for item in archive.getmembers()
+                      if item.name.removeprefix('./') == asset
+                  ]
+                  assert len(matches) == 1 and matches[0].isfile()
+                  assert matches[0].size == len(source_bytes)
+                  with archive.extractfile(matches[0]) as asset_file:
+                      assert hashlib.sha256(
+                          asset_file.read(len(source_bytes) + 1)
+                      ).hexdigest() == expected_sha256
           summary = {
               'schema': 'abit.orch21.frontend-production-build.v1',
               'source_commit': os.environ['BUILD_SOURCEVERSION'],
@@ -659,6 +745,7 @@ jobs:
               'azure_agent_id': int(os.environ['AGENT_ID']),
               'pyodide_build_mode': 'full', 'pyodide_lock_unchanged': True,
               'pyodide_lock_sha256': lock_sha256,
+              'fixed_asset_sha256': fixed,
               'pyodide_bundle_test_summary_sha256': hashlib.sha256(proof_raw).hexdigest(),
               'build_succeeded': True, 'artifact_sha256': hashlib.sha256(artifact.read_bytes()).hexdigest(),
               'artifact_bytes': artifact.stat().st_size,
@@ -676,6 +763,14 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=6144
           APP_BUILD_HASH: $(Build.SourceVersion)
           USE_SLIM: 'false'
+          ORCH21_FIXED_ASSET_SHA256: >-
+            {
+              "static/assets/emojis/1f921.svg": "5d99831e9ffd306c01225c90d40dd4593da3427801745749a6be72b7fee499dc",
+              "static/opensearch.xml": "26676acbacb53e48f39dc84e96517893c9f283257f3a7e6749d45ef97dbc1042",
+              "static/static/favicon.svg": "687e94e0ea24615d46375b903e6801535d52329249ba96ef0dd28eeb2de5e68d",
+              "static/static/site.webmanifest": "898fae2876b6822f4e3bddf3906f54ededd9190eab193e5822b1930891649be1",
+              "static/static/user-import.csv": "313d81fa54cc9abe0d278eaa9128a84a25ffb91793e2f23cba22f1c4c54534dd"
+            }
         timeoutInMinutes: 35
       # Detailed test output remains in Azure run logs. Publish only aggregate and identity data.
       - bash: |
@@ -984,6 +1079,7 @@ jobs:
               native_results[label] = {**fields, 'source_paths': spec['paths'],
                                        'log_sha256': hashlib.sha256(raw).hexdigest()}
           implementation_paths = [
+              'vite.config.ts',
               'src/developer/session.ts',
               'static/agent-run.html',
               'static/agent-run.js',

@@ -6451,6 +6451,70 @@ class SignedV2PreparationTests(unittest.TestCase):
             chmod.assert_called_once_with(991, 0o640)
             replace_file.assert_called_once()
 
+    def test_database_custody_distinguishes_primary_from_private_without_changes(self):
+        runtime = object.__new__(self.prep.FixedPreparation)
+        runtime.rc = release
+        runtime.manifest = copy.deepcopy(self.manifest)
+        primary = self.root / "fixture-primary.db"
+        runtime.manifest["owner_route_v2"]["core"]["old_primary_webui_db_path"] = str(primary)
+        private = self.root / "fixture-private"
+        runtime.transport = types.SimpleNamespace(
+            CORE_OWNER_UID=999, CORE_PRIVATE_DATA_DIR=str(private))
+        for path, mode in (
+                (primary, 0o664),
+                (private / "webui.db", 0o600),
+                (private / "agentic-governance.sqlite", 0o600)):
+            with self.subTest(path=path, mode=mode):
+                info = types.SimpleNamespace(
+                    st_mode=self.prep.stat.S_IFREG | mode, st_uid=999, st_gid=988,
+                    st_nlink=1, st_size=4096)
+                with patch.object(Path, "resolve", autospec=True,
+                                  side_effect=lambda value, **kwargs: value), \
+                     patch.object(Path, "lstat", return_value=info), \
+                     patch.object(self.prep.os, "chmod") as chmod, \
+                     patch.object(self.prep.os, "chown") as chown:
+                    self.assertIs(runtime._database(path), info)
+                    chmod.assert_not_called()
+                    chown.assert_not_called()
+
+    def test_database_custody_rejects_changed_modes_groups_and_unsafe_paths(self):
+        runtime = object.__new__(self.prep.FixedPreparation)
+        runtime.rc = release
+        runtime.manifest = copy.deepcopy(self.manifest)
+        primary = self.root / "fixture-primary.db"
+        runtime.manifest["owner_route_v2"]["core"]["old_primary_webui_db_path"] = str(primary)
+        private = self.root / "fixture-private"
+        runtime.transport = types.SimpleNamespace(
+            CORE_OWNER_UID=999, CORE_PRIVATE_DATA_DIR=str(private))
+        for path, mode, wrong_modes in (
+                (primary, 0o664, (0o600, 0o660, 0o666)),
+                (private / "webui.db", 0o600, (0o640, 0o664, 0o666)),
+                (private / "agentic-governance.sqlite", 0o600, (0o640, 0o664, 0o666))):
+            baseline = dict(st_mode=self.prep.stat.S_IFREG | mode, st_uid=999,
+                            st_gid=988, st_nlink=1, st_size=4096)
+            changes = (
+                *({"st_mode": self.prep.stat.S_IFREG | wrong} for wrong in wrong_modes),
+                {"st_gid": 999}, {"st_gid": 0}, {"st_uid": 0}, {"st_nlink": 2},
+                {"st_mode": self.prep.stat.S_IFLNK | mode},
+                {"st_size": 0}, {"st_size": self.prep.MAX_DB + 1})
+            for changed in changes:
+                with self.subTest(path=path, changed=changed):
+                    info = types.SimpleNamespace(**{**baseline, **changed})
+                    with patch.object(Path, "resolve", autospec=True,
+                                      side_effect=lambda value, **kwargs: value), \
+                         patch.object(Path, "lstat", return_value=info):
+                        with self.assertRaisesRegex(release.ReleaseBlocked, "custody/size"):
+                            runtime._database(path)
+        for path, resolved in (
+                (self.root / "outside-preservation.db", self.root / "outside-preservation.db"),
+                (primary, self.root / "unexpected-symlink-target.db")):
+            with self.subTest(path=path, resolved=resolved):
+                with patch.object(Path, "resolve", return_value=resolved), \
+                     patch.object(Path, "lstat") as lstat:
+                    with self.assertRaisesRegex(release.ReleaseBlocked, "fixed preservation"):
+                        runtime._database(path)
+                    lstat.assert_not_called()
+
     def test_preparation_rejects_wrong_purpose_scope_evidence_lease_or_signature(self):
         original = copy.deepcopy(self.approval)
         for changes in (

@@ -308,3 +308,32 @@ or acknowledgement is held for reconciliation. No automatic retry or restore
 is offered. A successful result reports prepared=true, route_state=held,
 route_epoch=1, activation_performed=false and production_accepted=false.
 Enrollment and actual signed execution/acceptance are still required afterward.
+
+
+## Current Core backup before private preparation
+
+The manual `azure-core-backup.yml` pipeline runs the reviewed
+`azure_core_backup.py` entry point at an exact clean source commit on Azure
+agent 258. Run its 19 isolated regression cases through pipeline 191 before
+using the backup entry point. The backup pipeline accepts `expectedCommit`
+and does not start a release phase.
+
+The transient backup service mounts live application data and configuration
+read only. It stores exclusive root-owned mode-0600 artifacts in the existing
+root-trust directory. Its seven receipt inputs cover the primary SQLite
+snapshot, independent WAL/SHM forensic descriptors, uploads, vector data,
+configuration and the 24-file private-runtime preimage inventory. Main SQLite
+and Chroma snapshots receive separate copy/restore integrity checks. The
+vector tree and binary indexes must remain unchanged throughout capture. Raw
+WAL/SHM files must never be applied to the online SQLite snapshots.
+
+Only a fixed digest summary is published to Azure; database, configuration, key
+material, archive members and private paths remain in local private custody.
+The result supplies unsigned backup-receipt inputs. It does not sign approval,
+restart application services, enable an owner route or prove release acceptance.
+An existing intent or destination blocks repetition; partial artifacts remain
+available for reconciliation. The 45-GiB free-space guard remains mandatory.
+
+The serving primary database retains its observed UID 999/GID 988/mode 0664.
+Private runtime databases retain UID 999/GID 988/mode 0600. Preparation verifies
+these different identities without changing live ownership or permissions.

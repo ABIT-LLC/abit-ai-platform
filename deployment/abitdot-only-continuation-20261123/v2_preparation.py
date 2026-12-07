@@ -298,16 +298,21 @@ class FixedPreparation:
         return observed
 
     def _database(self, path):
+        primary = Path(self.manifest["owner_route_v2"]["core"]["old_primary_webui_db_path"])
         allowed = {
-            Path(self.manifest["owner_route_v2"]["core"]["old_primary_webui_db_path"]),
+            primary,
             Path(self.transport.CORE_PRIVATE_DATA_DIR) / "webui.db",
             Path(self.transport.CORE_PRIVATE_DATA_DIR) / "agentic-governance.sqlite",
         }
         need(self.rc, path in allowed and path.resolve(strict=True) == path,
              "database path is outside the fixed preservation set or has a symlink")
         info = path.lstat()
+        # Preserve the serving primary's existing custody; private databases
+        # retain their narrower mode. This reader never normalizes live files.
+        expected_mode = 0o664 if path == primary else 0o600
         need(self.rc, stat.S_ISREG(info.st_mode) and info.st_uid == self.transport.CORE_OWNER_UID
-             and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == 0o600
+             and info.st_gid == SERVICE_GID and info.st_nlink == 1
+             and stat.S_IMODE(info.st_mode) == expected_mode
              and 0 < info.st_size <= MAX_DB, "database custody/size differs")
         return info
 

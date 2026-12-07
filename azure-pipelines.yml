@@ -172,7 +172,7 @@ jobs:
               'test_actual_test_namespace_denies_host_files_network_and_git_mutation',
           })
           PYCODE
-        displayName: Verify all 106 backend modules with isolated static fixtures
+        displayName: Verify all 107 backend modules with isolated static fixtures
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)
         timeoutInMinutes: 60
@@ -330,6 +330,12 @@ jobs:
           assert len(counts) == 1 and int(counts[0]) >= 17, 'Azure canary boundary tests missing'
           assert re.search(r'^OK$', text, re.M), 'Azure canary boundary tests failed'
           assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
+          controller_raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/release-controller.log').read_bytes()
+          controller_text = controller_raw.decode()
+          controller_counts = re.findall(r'^Ran (\d+) tests? in ', controller_text, re.M)
+          assert len(controller_counts) == 1 and int(controller_counts[0]) >= 120, 'Release preparation/controller tests missing'
+          assert re.search(r'^OK$', controller_text, re.M), 'Release controller tests failed'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', controller_text, re.M)
           paths = [
               'azure-canary-release.yml',
               'deployment/abitdot-only-continuation-20261123/azure_canary_phase.py',
@@ -352,7 +358,8 @@ jobs:
               'source_commit': os.environ['BUILD_SOURCEVERSION'],
               'azure_build_id': int(os.environ['BUILD_BUILDID']),
               'azure_agent_id': int(os.environ['AGENT_ID']),
-              'boundary_tests': int(counts[0]), 'passed': True,
+              'boundary_tests': int(counts[0]), 'controller_tests': int(controller_counts[0]),
+              'controller_log_sha256': hashlib.sha256(controller_raw).hexdigest(), 'passed': True,
               'failed': 0, 'skipped': 0, 'log_sha256': hashlib.sha256(raw).hexdigest(),
               'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in paths},
               'runtime_canary_tests': {'module': 'test_agentic_canary_policy', 'minimum_tests': 18},
@@ -435,6 +442,44 @@ jobs:
         displayName: Verify frontend, Relay, release controller and signed ERP staging
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)
+      - bash: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 "$ABIT_PYTHON" -B -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_azure_core_backup.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/core-backup-boundary.log"
+          "$ABIT_PYTHON" - <<'CORE_BACKUP_BOUNDARY_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          log = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/core-backup-boundary.log'
+          raw = log.read_bytes()
+          text = raw.decode()
+          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
+          assert len(counts) == 1 and int(counts[0]) == 19, 'Core backup boundary test inventory differs'
+          assert re.search(r'^OK$', text, re.M), 'Core backup boundary tests did not pass'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
+          paths = [
+              'azure-core-backup.yml',
+              'deployment/abitdot-only-continuation-20261123/azure_core_backup.py',
+              'deployment/abitdot-only-continuation-20261123/test_azure_core_backup.py',
+              'deployment/abitdot-only-continuation-20261123/v2_operator_transport.py',
+          ]
+          summary = {
+              'schema': 'abit.orch21.core-backup-boundary-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_build_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'tests': int(counts[0]), 'passed': True, 'failed': 0, 'skipped': 0,
+              'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in paths},
+              'production_data_used': False, 'live_backup_performed': False,
+              'deployment_performed': False, 'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/core-backup-boundary-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          CORE_BACKUP_BOUNDARY_SUMMARY
+        displayName: Verify private Core backup boundaries with isolated fixtures
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 10
       - bash: |
           set -euo pipefail
           test "$(Agent.Id)" = 258

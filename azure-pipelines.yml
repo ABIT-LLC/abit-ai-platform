@@ -1,20 +1,24 @@
-# ABIT-ORCH-21 manually queued exact-SHA Azure CI; this pipeline never deploys.
+# ABIT-ORCH-21 exact-SHA Azure CI; this pipeline never deploys.
 # Bind the Azure pipeline to ABIT-LLC/abit-ai-platform with the approved GitHub service connection.
-trigger: none
+# Main runs automatically. Pull request candidates retain explicit exact-SHA queueing.
+trigger:
+  branches:
+    include:
+      - main
 pr: none
 parameters:
   - name: expectedCommit
     type: string
-    default: MUST_SET_AT_QUEUE
+    default: AUTO_SOURCE_VERSION
   - name: expectedErpCommit
     type: string
-    default: MUST_SET_AT_QUEUE
+    default: fac6b713a1cea8bb884dd110eef12dea5b3c9500
   - name: expectedErp22Commit
     type: string
-    default: MUST_SET_AT_QUEUE
+    default: 4abebc45dc966257de0fef1efa79520b9fd896b0
   - name: expectedErpMainCommit
     type: string
-    default: MUST_SET_AT_QUEUE
+    default: 7788b57f59d986e96aaad76b6813cfd5c4458c90
 pool:
   name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
 variables:
@@ -35,6 +39,9 @@ jobs:
           set -euo pipefail
           test "$(id -un)" = 'jimran@abitcons.com'
           expected="$EXPECTED_COMMIT"
+          if test "$expected" = AUTO_SOURCE_VERSION; then
+            expected="$(Build.SourceVersion)"
+          fi
           [[ "$expected" =~ ^[0-9a-f]{40}$ ]] || { echo "exact expectedCommit parameter required" >&2; exit 2; }
           test "$(git rev-parse HEAD)" = "$expected"
           test "$(Build.SourceVersion)" = "$expected"

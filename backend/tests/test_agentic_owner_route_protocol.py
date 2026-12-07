@@ -216,6 +216,7 @@ class RouteContract(unittest.TestCase):
             self.assertEqual(execute.await_count, 1)
 
     def test_private_worker_allows_only_project_changed_without_roster(self):
+        from open_webui.utils import agentic_canary_policy as canary
         from open_webui.utils import agentic_governance as ledger
         from open_webui.utils import agentic_owner_worker as worker
         from open_webui.utils.agentic_bridge import digest
@@ -239,7 +240,10 @@ class RouteContract(unittest.TestCase):
         self.assertEqual(worker._pending_event(self.registry.database, trust), first)
         from contextlib import nullcontext
         from open_webui.utils import agentic_erp_channel as channel
+        # Isolate original-event ownership here; signed canary admission remains
+        # covered by the real-policy tests in test_agentic_canary_policy.
         with patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}), \
+             patch.object(canary, 'is_private', return_value=False), \
              patch.object(worker, '_boundary', return_value=(self.registry.database, trust)), \
              patch.object(channel, 'native_post_operation', return_value=nullcontext()):
             with worker.native_original_scope(first['event_id'], target_id=TARGET,

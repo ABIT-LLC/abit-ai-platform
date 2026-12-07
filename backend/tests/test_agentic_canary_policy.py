@@ -45,6 +45,7 @@ class Canary(unittest.IsolatedAsyncioTestCase):
         env = types.ModuleType("open_webui.env")
         env.DATA_DIR = Path(self.temp.name)
         owner = types.ModuleType("open_webui.owner_route_only")
+        owner.PROFILE = "owner_route_only"
         owner.PRIVATE_WORKER_SCHEMA_ENABLED = True
         owner.APPROVED_LEDGER_PATH = self.path
         top.owner_route_only = owner

@@ -1,0 +1,146 @@
+# Manual, exact-artifact frontend publication. No build, restart or backend write.
+trigger: none
+pr: none
+parameters:
+  - name: action
+    type: string
+    default: plan
+    values: [plan, publish, rollback]
+  - name: operationId
+    type: string
+  - name: expectedCommit
+    type: string
+  - name: ciRunId
+    type: number
+  - name: ciArtifactId
+    type: number
+  - name: ciArtifactSha256
+    type: string
+  - name: backupRunId
+    type: number
+  - name: backupResultSha256
+    type: string
+  - name: planSha256
+    type: string
+    default: not-provided
+  - name: approvalSha256
+    type: string
+    default: not-provided
+pool:
+  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+  demands:
+    - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+jobs:
+  - job: exact_artifact_frontend_publication
+    timeoutInMinutes: 30
+    steps:
+      - checkout: self
+        clean: true
+        fetchDepth: 1
+        persistCredentials: false
+      - bash: |
+          set -euo pipefail
+          umask 077
+          test "$(id -un)" = 'jimran@abitcons.com'
+          test "$(Agent.Id)" = 258
+          [[ "$PUBLISH_EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(Build.BuildId)" =~ ^[1-9][0-9]*$ ]]
+          test "$(Build.SourceVersion)" = "$PUBLISH_EXPECTED_COMMIT"
+          test "$(git rev-parse HEAD)" = "$PUBLISH_EXPECTED_COMMIT"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          publish_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          test "$(git -C "$publish_source" rev-parse HEAD)" = "$PUBLISH_EXPECTED_COMMIT"
+          test -z "$(git -C "$publish_source" status --porcelain=v1 --untracked-files=all)"
+          cmp deployment/abitdot-only-continuation-20261123/azure_frontend_publish.py \
+            "$publish_source/deployment/abitdot-only-continuation-20261123/azure_frontend_publish.py"
+          cmp deployment/abitdot-only-continuation-20261123/azure_core_backup.py \
+            "$publish_source/deployment/abitdot-only-continuation-20261123/azure_core_backup.py"
+          test ! -e "$(Pipeline.Workspace)/frontend-ci-$(Build.BuildId)"
+          test ! -e "$(Pipeline.Workspace)/frontend-backup-$(Build.BuildId)"
+        displayName: Bind the clean exact source and exclusive artifact destinations
+        env:
+          PUBLISH_EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+      - task: DownloadPipelineArtifact@2
+        displayName: Download the explicit successful pipeline 191 artifact
+        inputs:
+          buildType: specific
+          project: Common
+          definition: '191'
+          buildVersionToDownload: specific
+          pipelineId: ${{ parameters.ciRunId }}
+          artifactName: orch21-exact-sha-test-evidence
+          targetPath: $(Pipeline.Workspace)/frontend-ci-$(Build.BuildId)
+          allowPartiallySucceededBuilds: false
+          allowFailedBuilds: false
+      - task: DownloadPipelineArtifact@2
+        displayName: Download the explicit pipeline 201 backup digest summary
+        inputs:
+          buildType: specific
+          project: Common
+          definition: '201'
+          buildVersionToDownload: specific
+          pipelineId: ${{ parameters.backupRunId }}
+          artifactName: orch21-core-backup-hashes
+          targetPath: $(Pipeline.Workspace)/frontend-backup-$(Build.BuildId)
+          allowPartiallySucceededBuilds: false
+          allowFailedBuilds: false
+      - bash: |
+          set -euo pipefail
+          umask 077
+          publish_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          publish_runtime=/srv/abit-dev-linux/abit-ai
+          publish_frontend=$publish_runtime/releases/20261031-live-0.11.4/runtime/open_webui/frontend
+          publish_writable="/etc/abit-ai/orch21-release-trust $(Build.ArtifactStagingDirectory)"
+          case "$PUBLISH_ACTION" in
+            plan) ;;
+            publish|rollback) publish_writable="$publish_writable $publish_frontend" ;;
+            *) exit 1 ;;
+          esac
+          test -n "$PUBLISH_JOB_TOKEN"
+          # The existing job token is streamed once. It is never an argument,
+          # persisted credential, printed value, or inherited root-service env.
+          printf '%s' "$PUBLISH_JOB_TOKEN" | sudo -n /usr/bin/systemd-run \
+            --quiet --wait --pipe --collect \
+            --unit="abit-orch21-frontend-$(Build.BuildId).service" \
+            --property=Type=exec --property=User=root --property=Group=root \
+            --property=UMask=0077 --property=ProtectSystem=strict \
+            --property=ProtectHome=yes --property=NoNewPrivileges=yes \
+            --property=PrivateTmp=yes --property=PrivateDevices=yes \
+            --property=ProtectKernelTunables=yes --property=ProtectKernelModules=yes \
+            --property=ProtectControlGroups=yes \
+            --property="RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6" \
+            --property="ReadWritePaths=$publish_writable" \
+            --property="ReadOnlyPaths=$publish_runtime /etc/systemd/system /run/systemd/system.control $publish_source $(Build.SourcesDirectory) $(Pipeline.Workspace)/frontend-ci-$(Build.BuildId) $(Pipeline.Workspace)/frontend-backup-$(Build.BuildId)" \
+            --property=MemoryMax=1024M --property=MemorySwapMax=0 \
+            --property=TasksMax=32 --property=CPUQuota=50% \
+            --property=IOWeight=25 --property=RuntimeMaxSec=960 \
+            /srv/abit-dev-linux/abit-ai/venv/bin/python -I -B \
+            "$publish_source/deployment/abitdot-only-continuation-20261123/azure_frontend_publish.py" \
+            --action "$PUBLISH_ACTION" --operation-id "$PUBLISH_OPERATION_ID" \
+            --expected-commit "$PUBLISH_EXPECTED_COMMIT" \
+            --ci-run-id "$PUBLISH_CI_RUN_ID" --ci-artifact-id "$PUBLISH_CI_ARTIFACT_ID" \
+            --ci-artifact-sha256 "$PUBLISH_CI_ARTIFACT_SHA256" \
+            --backup-run-id "$PUBLISH_BACKUP_RUN_ID" \
+            --backup-result-sha256 "$PUBLISH_BACKUP_RESULT_SHA256" \
+            --azure-run-id "$(Build.BuildId)" --azure-agent-id "$(Agent.Id)" \
+            --ci-source "$(Build.SourcesDirectory)" \
+            --artifact-dir "$(Build.ArtifactStagingDirectory)" \
+            --plan-sha256 "$PUBLISH_PLAN_SHA256" --approval-sha256 "$PUBLISH_APPROVAL_SHA256"
+        displayName: Run one scoped plan, publication or rollback with original evidence
+        timeoutInMinutes: 17
+        env:
+          PUBLISH_ACTION: ${{ parameters.action }}
+          PUBLISH_OPERATION_ID: ${{ parameters.operationId }}
+          PUBLISH_EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+          PUBLISH_CI_RUN_ID: ${{ parameters.ciRunId }}
+          PUBLISH_CI_ARTIFACT_ID: ${{ parameters.ciArtifactId }}
+          PUBLISH_CI_ARTIFACT_SHA256: ${{ parameters.ciArtifactSha256 }}
+          PUBLISH_BACKUP_RUN_ID: ${{ parameters.backupRunId }}
+          PUBLISH_BACKUP_RESULT_SHA256: ${{ parameters.backupResultSha256 }}
+          PUBLISH_PLAN_SHA256: ${{ parameters.planSha256 }}
+          PUBLISH_APPROVAL_SHA256: ${{ parameters.approvalSha256 }}
+          PUBLISH_JOB_TOKEN: $(System.AccessToken)
+      - publish: $(Build.ArtifactStagingDirectory)/frontend-publication-summary.json
+        artifact: orch21-frontend-publication
+        displayName: Publish only the bounded non-secret publication summary
+        condition: always()

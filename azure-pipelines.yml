@@ -125,7 +125,7 @@ jobs:
           temp = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-module-static'
           out.mkdir(parents=True, exist_ok=True)
           modules = sorted(t.stem for t in tests.glob('test_*.py'))
-          assert len(modules) == 107, f'unexpected backend module count: {len(modules)}'
+          assert len(modules) == 108, f'unexpected backend module count: {len(modules)}'
           results = []
           for module in modules:
               env = os.environ.copy()
@@ -166,13 +166,18 @@ jobs:
           artifact.mkdir(parents=True, exist_ok=True)
           (artifact / 'backend-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
           print(json.dumps({k: summary[k] for k in ('commit','modules','tests','failures','blocked_namespace_canaries')}))
-          assert not summary['failures'] and summary['tests'] >= 1448
+          assert not summary['failures'] and summary['tests'] >= 1456
+          required_module_counts = {'test_agentic_canary_policy': 18, 'test_automation_activity_readback': 8}
+          by_module = {item['module']: item for item in results}
+          assert all(name in by_module and (by_module[name]['tests'] or 0) >= minimum
+                     and by_module[name]['skipped'] == 0
+                     for name, minimum in required_module_counts.items()), 'Required backend regression module is incomplete'
           assert set(summary['blocked_namespace_canaries']).issubset({
               'test_actual_namespace_parser_text_pdf_image',
               'test_actual_test_namespace_denies_host_files_network_and_git_mutation',
           })
           PYCODE
-        displayName: Verify all 107 backend modules with isolated static fixtures
+        displayName: Verify all 108 backend modules with isolated static fixtures
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)
         timeoutInMinutes: 60
@@ -317,8 +322,124 @@ jobs:
         timeoutInMinutes: 20
       - bash: |
           set -euo pipefail
-          npm run test:frontend -- --run 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend.log"
-          node --test deployment/windows/aibit-relay/tests/*.test.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/relay.log"
+          # Limit Vitest to source suites; the four CJS fixtures use node:test.
+          npm run test:frontend -- --run src --reporter=default --reporter=json --outputFile="$(Agent.TempDirectory)/orch21-logs/frontend-results.json" 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend.log"
+          node --test --test-reporter=tap deployment/windows/aibit-relay/tests/*.test.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/relay.log"
+          node --test --test-reporter=tap deployment/erp-task-sidebar-controls-20261112/tests/task_sidebar.test.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erp-sidebar.log"
+          node --test --test-reporter=tap scripts/tests/test_agent_run_link.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/agent-run.log"
+          "$ABIT_PYTHON" - <<'FRONTEND_TEST_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY']).resolve()
+          logs = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs'
+          report_raw = (logs / 'frontend-results.json').read_bytes()
+          report = json.loads(report_raw)
+          required = {
+              'src/developer/session.test.ts': 13,
+              'src/lib/apis/telegram/index.test.ts': 3,
+              'src/lib/utils/automations/groupByFolder.test.ts': 5,
+              'src/lib/utils/automations/mapActions.test.ts': 20,
+              'src/lib/utils/automations/presentation.test.ts': 6,
+              'src/lib/utils/developer.test.ts': 24,
+              'src/lib/utils/projectConnector.test.ts': 8,
+          }
+          source_suites = sorted(
+              str(path.relative_to(root)) for path in (root / 'src').rglob('*')
+              if path.is_file() and re.search(r'\.(?:test|spec)\.[cm]?[jt]sx?$', path.name)
+          )
+          assert source_suites == sorted(required), 'Frontend source suite inventory differs'
+          assert report.get('success') is True, 'Vitest did not report success'
+          results = report.get('testResults')
+          assert isinstance(results, list) and len(results) == len(required), 'Frontend result suites missing'
+          counts = {}
+          for result in results:
+              name = pathlib.Path(result['name'])
+              assert name.is_absolute(), 'Frontend result path is not absolute'
+              relative = name.resolve().relative_to(root).as_posix()
+              assert relative in required and relative not in counts, 'Unexpected or duplicate frontend result suite'
+              assert result.get('status') == 'passed' and not result.get('message'), 'Frontend suite failed'
+              assertions = result.get('assertionResults')
+              assert isinstance(assertions, list) and len(assertions) >= required[relative], 'Frontend assertion count is below its required minimum'
+              # Vitest 1.6 counts some skipped assertions as passed in numPassedTests.
+              # Require the individual assertion states, not merely aggregate counters.
+              assert all(item.get('status') == 'passed' and not item.get('failureMessages')
+                         for item in assertions), 'Frontend assertion failed, skipped or was not executed'
+              counts[relative] = len(assertions)
+          assert set(counts) == set(required), 'Required frontend suite did not run'
+          total = sum(counts.values())
+          assert total >= sum(required.values()) == 79, 'Frontend test inventory is incomplete'
+          assert report.get('numTotalTests') == report.get('numPassedTests') == total
+          for key in ('numFailedTests', 'numPendingTests', 'numTodoTests',
+                      'numFailedTestSuites', 'numPendingTestSuites'):
+              assert report.get(key) == 0, f'Non-passing frontend result count: {key}'
+          assert report.get('numPassedTestSuites') == report.get('numTotalTestSuites')
+          assert report['numTotalTestSuites'] >= len(required)
+          native_suites = {
+              'relay': {
+                  'paths': [
+                      'deployment/windows/aibit-relay/tests/aibit_dot_feed.test.cjs',
+                      'deployment/windows/aibit-relay/tests/aibit_dot_feed_binding.test.cjs',
+                      'deployment/windows/aibit-relay/tests/chat_thread_tabs.test.cjs',
+                  ],
+                  'minimum_tests': 77,
+              },
+              'erp-sidebar': {
+                  'paths': ['deployment/erp-task-sidebar-controls-20261112/tests/task_sidebar.test.cjs'],
+                  'minimum_tests': 3,
+              },
+              'agent-run': {
+                  'paths': ['scripts/tests/test_agent_run_link.cjs'],
+                  'minimum_tests': 5,
+              },
+          }
+          assert sorted(str(path.relative_to(root)) for path in
+                        (root / 'deployment/windows/aibit-relay/tests').glob('*.test.cjs')) == native_suites['relay']['paths']
+          native_results = {}
+          for label, spec in native_suites.items():
+              raw = (logs / (label + '.log')).read_bytes()
+              text = raw.decode()
+              fields = {}
+              for field in ('tests', 'pass', 'fail', 'cancelled', 'skipped', 'todo'):
+                  values = re.findall(r'^# ' + field + r' (\d+)$', text, re.M)
+                  assert len(values) == 1, f'Native {label} {field} summary missing or ambiguous'
+                  fields[field] = int(values[0])
+              assert fields['tests'] >= spec['minimum_tests'] and fields['pass'] == fields['tests']
+              assert all(fields[field] == 0 for field in ('fail', 'cancelled', 'skipped', 'todo'))
+              native_results[label] = {**fields, 'source_paths': spec['paths'],
+                                       'log_sha256': hashlib.sha256(raw).hexdigest()}
+          implementation_paths = [
+              'src/developer/session.ts',
+              'static/agent-run.html',
+              'static/agent-run.js',
+              'src/lib/apis/developer/index.ts',
+              'src/lib/apis/telegram/index.ts',
+              'src/lib/apis/automations/index.ts',
+              'src/lib/utils/automations/groupByFolder.ts',
+              'src/lib/utils/automations/mapActions.ts',
+              'src/lib/utils/automations/presentation.ts',
+              'src/lib/utils/developer.ts',
+              'src/lib/utils/projectConnector.ts',
+          ]
+          source_paths = sorted(set(required) | set(implementation_paths) |
+                                {path for spec in native_suites.values() for path in spec['paths']})
+          summary = {
+              'schema': 'abit.orch21.frontend-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_build_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'source_suites': len(counts), 'tests': total,
+              'test_counts_by_source': counts, 'minimum_tests_by_source': required,
+              'passed': True, 'failed': 0, 'skipped': 0, 'pending': 0, 'todo': 0,
+              'vitest_json_sha256': hashlib.sha256(report_raw).hexdigest(),
+              'log_sha256': hashlib.sha256((logs / 'frontend.log').read_bytes()).hexdigest(),
+              'native_suites': native_results,
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
+                                for path in source_paths},
+              'frontend_deployed': False, 'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/frontend-test-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          FRONTEND_TEST_SUMMARY
           "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_release_controller.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/release-controller.log"
           "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_azure_canary_phase.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/azure-canary-phase.log"
           "$ABIT_PYTHON" - <<'CANARY_RELEASE_SUMMARY'
@@ -327,13 +448,13 @@ jobs:
           raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs' / 'azure-canary-phase.log').read_bytes()
           text = raw.decode()
           counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
-          assert len(counts) == 1 and int(counts[0]) >= 17, 'Azure canary boundary tests missing'
+          assert len(counts) == 1 and int(counts[0]) >= 19, 'Azure canary boundary tests missing'
           assert re.search(r'^OK$', text, re.M), 'Azure canary boundary tests failed'
           assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
           controller_raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/release-controller.log').read_bytes()
           controller_text = controller_raw.decode()
           controller_counts = re.findall(r'^Ran (\d+) tests? in ', controller_text, re.M)
-          assert len(controller_counts) == 1 and int(controller_counts[0]) >= 120, 'Release preparation/controller tests missing'
+          assert len(controller_counts) == 1 and int(controller_counts[0]) >= 122, 'Release preparation/controller tests missing'
           assert re.search(r'^OK$', controller_text, re.M), 'Release controller tests failed'
           assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', controller_text, re.M)
           paths = [
@@ -477,6 +598,134 @@ jobs:
           print(json.dumps(summary))
           CORE_BACKUP_BOUNDARY_SUMMARY
         displayName: Verify private Core backup boundaries with isolated fixtures
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 10
+      - bash: |
+          set -euo pipefail
+          fixture_root="$(mktemp -d "$(Agent.TempDirectory)/orch21-relay-edge-fixtures.XXXXXXXX")"
+          mkdir -p "$fixture_root/data" "$fixture_root/static"
+          DATA_DIR="$fixture_root/data" STATIC_DIR="$fixture_root/static" \
+            WEBUI_SECRET_KEY=ORCH21-AZURE-RELAY-EDGE-FIXTURE-ONLY \
+            PYTHONDONTWRITEBYTECODE=1 "$ABIT_PYTHON" -B -m unittest discover \
+              -s deployment/abitdot-only-continuation-20261123 \
+              -p test_v2_relay_edge_preparation.py -v \
+            2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/relay-edge-preparation.log"
+          "$ABIT_PYTHON" - <<'RELAY_EDGE_PREPARATION_SUMMARY'
+          import ast, hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/relay-edge-preparation.log').read_bytes()
+          text = raw.decode()
+          expected_count = 32
+          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
+          assert len(counts) == 1 and int(counts[0]) == expected_count, 'Relay/Edge preparation test inventory differs'
+          assert re.search(r'^OK$', text, re.M), 'Relay/Edge preparation tests did not pass'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
+          observed_tests = re.findall(
+              r'^(test_[A-Za-z0-9_]+) \(test_v2_relay_edge_preparation\.([A-Za-z0-9_]+)\.[A-Za-z0-9_]+\)',
+              text, re.M
+          )
+          assert len(observed_tests) == len(set(observed_tests)) == expected_count, 'Relay/Edge original test results are incomplete'
+          controller_path = root / 'deployment/abitdot-only-continuation-20261123/release_controller.py'
+          source_nodes = [node.value for node in ast.parse(controller_path.read_text()).body
+                          if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Name) and target.id == 'V2_SOURCE_PATHS'
+                                  for target in node.targets)]
+          assert len(source_nodes) == 1, 'V2 source inventory is ambiguous'
+          source_inventory = ast.literal_eval(source_nodes[0])
+          assert type(source_inventory) is dict and len(source_inventory) == 60, 'V2 source inventory differs'
+          for label, relative in source_inventory.items():
+              assert isinstance(label, str) and isinstance(relative, str)
+              source_path = root / relative
+              assert source_path.resolve().is_relative_to(root.resolve()) and source_path.is_file()
+          paths = [
+              'azure-pipelines.yml',
+              'azure-canary-release.yml',
+              'deployment/abitdot-only-continuation-20261123/azure_canary_phase.py',
+              'deployment/abitdot-only-continuation-20261123/release_controller.py',
+              'deployment/abitdot-only-continuation-20261123/v2_operator_transport.py',
+              'deployment/abitdot-only-continuation-20261123/v2_preparation.py',
+              'deployment/linux/abit-ai/agentic-gateway/relay-send-boundary-v2-live.patch',
+              'deployment/linux/abit-ai/agentic-gateway/gateway-v2-live.patch',
+              'deployment/abitdot-only-continuation-20261123/v2_relay_edge_preparation.py',
+              'deployment/abitdot-only-continuation-20261123/test_v2_relay_edge_preparation.py',
+          ]
+          summary = {
+              'schema': 'abit.orch21.relay-edge-preparation-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_build_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'test_module': 'test_v2_relay_edge_preparation',
+              'tests': int(counts[0]), 'passed': True, 'failed': 0, 'skipped': 0,
+              'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
+                                for path in paths},
+              'v2_source_inventory': {
+                  label: {'path': relative, 'sha256': hashlib.sha256((root / relative).read_bytes()).hexdigest()}
+                  for label, relative in sorted(source_inventory.items())
+              },
+              'production_data_used': False, 'relay_edge_prepared': False,
+              'deployment_performed': False, 'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/relay-edge-preparation-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          RELAY_EDGE_PREPARATION_SUMMARY
+        displayName: Verify Relay and Edge preparation with isolated fixtures
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 10
+      - bash: |
+          set -euo pipefail
+          fixture_root="$(mktemp -d "$(Agent.TempDirectory)/orch21-frontend-publisher-fixtures.XXXXXXXX")"
+          mkdir -p "$fixture_root/data" "$fixture_root/static"
+          DATA_DIR="$fixture_root/data" STATIC_DIR="$fixture_root/static" \
+            WEBUI_SECRET_KEY=ORCH21-AZURE-FRONTEND-PUBLISHER-FIXTURE-ONLY \
+            PYTHONDONTWRITEBYTECODE=1 "$ABIT_PYTHON" -B -m unittest discover \
+              -s deployment/abitdot-only-continuation-20261123 \
+              -p test_azure_frontend_publish.py -v \
+            2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend-publisher-boundary.log"
+          "$ABIT_PYTHON" - <<'FRONTEND_PUBLISHER_BOUNDARY_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/frontend-publisher-boundary.log').read_bytes()
+          text = raw.decode()
+          expected_count = 39
+          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
+          assert len(counts) == 1 and int(counts[0]) == expected_count, 'Frontend publisher test inventory differs'
+          assert re.search(r'^OK$', text, re.M), 'Frontend publisher boundary tests did not pass'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
+          observed_tests = re.findall(
+              r'^(test_[A-Za-z0-9_]+) \(test_azure_frontend_publish\.([A-Za-z0-9_]+)\.[A-Za-z0-9_]+\)',
+              text, re.M
+          )
+          assert len(observed_tests) == len(set(observed_tests)) == expected_count, 'Frontend publisher original test results are incomplete'
+          paths = [
+              'azure-pipelines.yml',
+              'azure-frontend-publish.yml',
+              'deployment/abitdot-only-continuation-20261123/azure_frontend_publish.py',
+              'deployment/abitdot-only-continuation-20261123/test_azure_frontend_publish.py',
+              'deployment/abitdot-only-continuation-20261123/azure_core_backup.py',
+              'deployment/abitdot-only-continuation-20261123/frontend-publish-contract.md',
+          ]
+          summary = {
+              'schema': 'abit.orch21.frontend-publisher-boundary-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'test_module': 'test_azure_frontend_publish',
+              'tests': int(counts[0]), 'passed': True, 'failed': 0, 'skipped': 0,
+              'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
+                                for path in paths},
+              'production_data_used': False, 'frontend_published': False,
+              'browser_acceptance_proven': False, 'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/frontend-publisher-boundary-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          FRONTEND_PUBLISHER_BOUNDARY_SUMMARY
+        displayName: Verify frontend publication boundaries with isolated fixtures
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)
         timeoutInMinutes: 10

@@ -13,7 +13,8 @@
 	import DestinationDropdown from '$lib/components/automations/DestinationDropdown.svelte';
 	import { getFolders } from '$lib/apis/folders';
 	import { getChannels } from '$lib/apis/channels';
-	import { channels, folders } from '$lib/stores';
+	import { channels, folders, models, user } from '$lib/stores';
+	import { automationMutationBlockReason } from '$lib/utils/automations/mapActions';
 
 	import {
 		createAutomation,
@@ -36,6 +37,16 @@
 	let name = '';
 	let prompt = '';
 	let model_id = '';
+	let fallback_model_id = '';
+	let continue_previous_chat = true;
+	let attempt_limit = 0;
+	let saveUnconfirmed = false;
+	let unconfirmedName = '';
+	$: mutationBlock =
+		automation || cloneFrom
+			? automationMutationBlockReason((automation ?? cloneFrom)!, $user?.id ?? '')
+			: null;
+	$: fallbackModels = ($models ?? []).filter((model) => !(model?.info?.meta?.hidden ?? false));
 	let folder_id = '';
 	let target_type: 'chat' | 'channel' = 'chat';
 	let channel_id = '';
@@ -49,7 +60,11 @@
 	let scheduleDropdown: ScheduleDropdown;
 
 	const submitHandler = async () => {
-		if (loading || attachmentsBlocked) return;
+		if (loading || attachmentsBlocked || saveUnconfirmed || mutationBlock) return;
+		if (!Number.isSafeInteger(attempt_limit) || attempt_limit < 0) {
+			toast.error($i18n.t('Attempt limit must be a whole number of zero or more'));
+			return;
+		}
 		if (!name.trim() || !prompt.trim() || !model_id.trim()) {
 			toast.error($i18n.t('Name, prompt, and model are required'));
 			return;
@@ -66,11 +81,17 @@
 			}
 		}
 		loading = true;
+		let submitted = false;
 		try {
 			const form: AutomationForm = {
 				name: name.trim(),
 				folder_id: target_type === 'channel' ? null : folder_id || null,
+				meta: automation?.meta ?? undefined,
+				attempt_limit,
 				data: {
+					...(automation?.data ?? cloneFrom?.data ?? {}),
+					fallback_model_id: fallback_model_id.trim() || null,
+					continue_previous_chat,
 					attachments: attachments.map(({ id }) => ({ id })),
 					prompt: prompt.trim(),
 					model_id: model_id.trim(),
@@ -80,19 +101,28 @@
 				is_active
 			};
 
-			if (automation) {
-				await updateAutomationById(localStorage.token, automation.id, form);
-				toast.success($i18n.t('Automation updated'));
-				show = false;
-				dispatch('save', { id: automation.id });
-			} else {
-				const created = await createAutomation(localStorage.token, form);
-				toast.success($i18n.t('Automation created'));
-				show = false;
-				dispatch('save', { id: created?.id });
+			// A lost response may follow a committed save. Never retry this POST
+			// automatically or report success without its original response.
+			submitted = true;
+			const saved = automation
+				? await updateAutomationById(localStorage.token, automation.id, form)
+				: await createAutomation(localStorage.token, form);
+			if (!saved?.id || (automation && saved.id !== automation.id)) {
+				throw new Error('The save response could not be confirmed');
 			}
+			toast.success($i18n.t(automation ? 'Automation updated' : 'Automation created'));
+			show = false;
+			dispatch('save', { id: saved.id });
 		} catch (e: any) {
-			toast.error(e?.detail ?? `${e}` ?? 'Failed to save');
+			if (submitted) {
+				saveUnconfirmed = true;
+				unconfirmedName = name.trim();
+				toast.error(
+					$i18n.t('Save outcome unconfirmed. Review the agent list before another save.')
+				);
+			} else {
+				toast.error(e?.detail ?? String(e));
+			}
 		} finally {
 			loading = false;
 		}
@@ -117,6 +147,10 @@
 		}
 
 		if (!show || version !== initVersion) return;
+		const source = automation ?? cloneFrom;
+		fallback_model_id = source?.data.fallback_model_id ?? '';
+		continue_previous_chat = source?.data.continue_previous_chat ?? true;
+		attempt_limit = source?.attempt_limit ?? 0;
 		if (automation) {
 			name = automation.name;
 			prompt = automation.data.prompt;
@@ -182,6 +216,30 @@
 			</button>
 		</div>
 
+		{#if mutationBlock}
+			<p
+				role="status"
+				class="mx-5 my-2 rounded-lg bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-100"
+			>
+				{mutationBlock}
+			</p>
+		{/if}
+		{#if saveUnconfirmed}
+			<div
+				role="alert"
+				class="mx-5 my-2 rounded-lg bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-100"
+			>
+				<p>
+					{$i18n.t('The save for “{{name}}” has no confirmed response. It may already be saved.', {
+						name: unconfirmedName
+					})}
+				</p>
+				<a class="underline" href="/automations" on:click={() => (show = false)}
+					>{$i18n.t('Review agents before saving again')}</a
+				>
+			</div>
+		{/if}
+
 		<!-- Prompt -->
 		<div class="px-5 pb-2">
 			<div class="mb-1 text-xs text-gray-500">{$i18n.t('Instructions')}</div>
@@ -221,6 +279,64 @@
 			/>
 		{/if}
 
+		<div class="space-y-3 px-5 pb-3 text-xs text-gray-700 dark:text-gray-300">
+			<div class="flex items-center justify-between gap-3">
+				<label for="automation-attempt-limit">{$i18n.t('Attempt limit')}</label>
+				<input
+					id="automation-attempt-limit"
+					type="number"
+					min="0"
+					max={Number.MAX_SAFE_INTEGER}
+					step="1"
+					bind:value={attempt_limit}
+					class="w-28 rounded-lg border border-gray-200 bg-transparent px-2 py-1.5 dark:border-gray-700"
+					disabled={loading || !!mutationBlock}
+				/>
+			</div>
+			<p class="text-[0.6875rem] text-gray-500">
+				{$i18n.t(
+					'Zero allows unlimited scheduled attempts. Changing the limit does not reset attempts already used.'
+				)}
+			</p>
+			{#if target_type === 'chat'}
+				<label class="flex items-center justify-between gap-3">
+					<span>{$i18n.t('Continue in the same chat')}</span>
+					<input
+						type="checkbox"
+						bind:checked={continue_previous_chat}
+						disabled={loading || !!mutationBlock}
+					/>
+				</label>
+				<p class="text-[0.6875rem] text-gray-500">
+					{continue_previous_chat
+						? $i18n.t('Later runs continue the saved conversation.')
+						: $i18n.t('Each run creates a separate conversation.')}
+				</p>
+			{/if}
+			<div class="flex items-center justify-between gap-3">
+				<label for="automation-secondary-model">{$i18n.t('Saved secondary model')}</label>
+				<select
+					id="automation-secondary-model"
+					bind:value={fallback_model_id}
+					disabled={loading || !!mutationBlock}
+					class="min-w-0 max-w-[65%] rounded-lg border border-gray-200 bg-transparent px-2 py-1.5 dark:border-gray-700"
+				>
+					<option value="">{$i18n.t('None')}</option>
+					{#if fallback_model_id && !fallbackModels.some((model) => model.id === fallback_model_id)}
+						<option value={fallback_model_id}>{fallback_model_id}</option>
+					{/if}
+					{#each fallbackModels as model (model.id)}<option value={model.id}
+							>{model.name || model.id}</option
+						>{/each}
+				</select>
+			</div>
+			<p class="text-[0.6875rem] text-gray-500">
+				{$i18n.t(
+					'This preference is saved. Automatic fallback is not enabled for the current execution path.'
+				)}
+			</p>
+		</div>
+
 		<!-- Bottom toolbar -->
 		<div
 			class="flex flex-col sm:flex-row sm:items-center sm:justify-between px-4 pb-3.5 pt-1 gap-2"
@@ -255,7 +371,7 @@
 						: ''}"
 					on:click={submitHandler}
 					type="button"
-					disabled={loading || attachmentsBlocked}
+					disabled={loading || attachmentsBlocked || saveUnconfirmed || !!mutationBlock}
 				>
 					{automation ? $i18n.t('Save') : $i18n.t('Create')}
 					{#if loading}

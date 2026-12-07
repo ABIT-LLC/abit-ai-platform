@@ -7,6 +7,12 @@ trigger:
       - main
 pr: none
 parameters:
+  - name: maintenanceAction
+    type: string
+    default: verify
+    values:
+      - verify
+      - browser_dependency_lock
   - name: expectedCommit
     type: string
     default: AUTO_SOURCE_VERSION
@@ -29,6 +35,7 @@ variables:
   XDG_CACHE_HOME: $(Agent.TempDirectory)/xdg-cache
 jobs:
   - job: exact_sha_tests
+    condition: and(succeeded(), eq('${{ parameters.maintenanceAction }}', 'verify'))
     timeoutInMinutes: 120
     steps:
       - checkout: self
@@ -245,6 +252,51 @@ jobs:
           (artifact / 'npm-advisory-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
           print(json.dumps(summary))
           NPM_ADVISORY_CAPTURE
+          node --test --test-reporter=tap scripts/tests/test_document_parser_compatibility.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/browser-document-parsers.log"
+          "$ABIT_PYTHON" - <<'BROWSER_DOCUMENT_PARSER_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/browser-document-parsers.log').read_bytes()
+          output = raw.decode('utf-8')
+          expected = 6
+          counts = {}
+          for field in ('tests', 'suites', 'pass', 'fail', 'cancelled', 'skipped', 'todo'):
+              matches = re.findall(r'^# ' + field + r' (\d+)$', output, re.M)
+              assert len(matches) == 1, 'Document parser TAP summary missing or ambiguous: ' + field
+              counts[field] = int(matches[0])
+          assert counts['tests'] == counts['pass'] == expected
+          assert all(counts[field] == 0 for field in ('suites', 'fail', 'cancelled', 'skipped', 'todo'))
+          records = re.findall(r'^ok (\d+) - (.+)$', output, re.M)
+          assert [int(number) for number, _ in records] == list(range(1, expected + 1))
+          assert len({name for _, name in records}) == expected
+          assert re.findall(r'^1\.\.(\d+)$', output, re.M) == [str(expected)]
+          lock = json.loads((root / 'package-lock.json').read_bytes())
+          versions = {'xlsx': '0.20.3', 'prosemirror-view': '1.42.3',
+                      'prosemirror-model': '1.25.8', '@xmldom/xmldom': '0.8.15',
+                      'mermaid': '11.16.1', '@mermaid-js/parser': '1.2.0',
+                      'cytoscape': '3.33.3', 'katex': '0.16.45'}
+          for name, version in versions.items():
+              node = 'node_modules/' + name
+              assert [key for key in lock['packages'] if key == node or key.endswith('/' + node)] == [node]
+              assert lock['packages'][node]['version'] == version
+              assert json.loads((root / node / 'package.json').read_bytes())['version'] == version
+          paths = ('package.json', 'package-lock.json', 'scripts/tests/test_document_parser_compatibility.cjs')
+          summary = {
+              'schema': 'abit.orch21.browser-document-parsers.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'tests': expected, 'passed': True, 'failed': 0, 'cancelled': 0, 'skipped': 0, 'todo': 0,
+              'test_names': [name for _, name in records], 'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in paths},
+              'installed_versions': versions,
+              'scope': 'Synthetic XLSX/ODS/CSV and shared DOCX parser compatibility; browser UI acceptance remains separate.',
+              'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/browser-document-parser-test-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          BROWSER_DOCUMENT_PARSER_SUMMARY
           npm run api:verify 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/api-verify.log"
           npm run api:verify:integration 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/api-integration.log"
           node --test --test-reporter=tap scripts/test_agentic_gateway_transports.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/gateway-transport.log"
@@ -1094,3 +1146,25 @@ jobs:
       - publish: $(Build.ArtifactStagingDirectory)
         artifact: orch21-exact-sha-test-evidence
         displayName: Publish exact-SHA logs and digest-bound artifact
+
+  # Manual lock preparation cannot produce a release artifact or deployment acceptance.
+  - job: browser_dependency_lock
+    displayName: Prepare the reviewed browser dependency lock (not a release)
+    condition: and(succeeded(), eq('${{ parameters.maintenanceAction }}', 'browser_dependency_lock'))
+    timeoutInMinutes: 15
+    steps:
+      - checkout: self
+        clean: true
+        fetchDepth: 0
+        persistCredentials: false
+      - bash: |
+          set -euo pipefail
+          "$ABIT_PYTHON" -B scripts/prepare_browser_dependency_lock.py --expected-commit "$EXPECTED_COMMIT"
+        displayName: Generate and validate the narrowly scoped lock in Azure
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+          EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+        timeoutInMinutes: 12
+      - publish: $(Build.ArtifactStagingDirectory)
+        artifact: orch21-browser-dependency-lock-$(Build.BuildId)
+        displayName: Publish nonrelease lock and original acquisition evidence

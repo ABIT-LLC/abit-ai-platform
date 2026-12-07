@@ -124,6 +124,12 @@ class CoreBackup(unittest.TestCase):
         source.write_bytes(b"before")
         snapshot = backup.scan_inputs({"uploads": tree}, {}, self.budget)
         source.write_bytes(b"after!")
+        # Same-size writes can share a timestamp on CI tmpfs. Select the
+        # intended pre-read metadata boundary without weakening the hash guard.
+        original_mtime = snapshot["files"]["uploads/same-size.txt"]["metadata"]["mtime_ns"]
+        os.utime(source, ns=(source.stat().st_atime_ns, original_mtime + 1_000_000_000),
+                 follow_symlinks=False)
+        self.assertNotEqual(source.stat().st_mtime_ns, original_mtime)
         target = self.private / "partial.tar"
         with self.assertRaisesRegex(backup.BackupBlocked, "SOURCE_CHANGED_BEFORE_READ"):
             backup.archive_new(target, snapshot, self.budget)

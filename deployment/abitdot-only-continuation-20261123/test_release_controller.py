@@ -6299,6 +6299,12 @@ class SignedV2PreparationTests(unittest.TestCase):
             raw = v2_source_bytes("operator_transport") if name == "transport" else SOURCE.with_name(filename).read_bytes()
             exec(compile(raw, str(SOURCE.with_name(filename)), "exec"), module.__dict__)
             setattr(self, name, module)
+        # Full transport plan/adapter semantics have their own production-free suite.
+        # Core orchestration tests isolate this boundary without opening live paths.
+        transport_module = types.SimpleNamespace(validate_plan=lambda manifest, value: value)
+        loader_patch = patch.object(self.prep, "_load_relay_edge", return_value=transport_module)
+        loader_patch.start()
+        self.addCleanup(loader_patch.stop)
         core = self.manifest["owner_route_v2"]["core"]
         files = {}
         for label, (path, uid) in self.transport.CORE_INSTALLED_FILES.items():
@@ -6327,6 +6333,7 @@ class SignedV2PreparationTests(unittest.TestCase):
                 "backup_sha256": core["private_webui_db_backup_sha256"]},
             "observed_at_unix": self.now,
             "live_difference_review_sha256": "8" * 64,
+            "relay_edge": {"observed_at_unix": self.now, "live_difference_review_sha256": "8" * 64},
         }
         self.manifest["v2_preparation"] = self.plan
         self.digest = release.sha256_bytes(release.canonical_json(self.manifest))
@@ -6568,6 +6575,8 @@ class SignedV2PreparationTests(unittest.TestCase):
             lambda plan: plan["ledger_before"].__setitem__("schema_sha256", "bad"),
             lambda plan: plan["private_db_before"].__setitem__("private_ino", 1000),
             lambda plan: plan["private_db_before"].__setitem__("owner_user_verified", False),
+            lambda plan: plan.pop("relay_edge"),
+            lambda plan: plan["relay_edge"].__setitem__("observed_at_unix", 1),
         )
         for modify in changes:
             changed = copy.deepcopy(self.manifest)
@@ -6653,6 +6662,19 @@ class SignedV2PreparationTests(unittest.TestCase):
             return {"name": name + ".sqlite", "sha256": "1" * 64}
         runtime.backup_database = backup
         runtime.backup_files = lambda: events.append(("file-backups",)) or {}
+        def transport_backup():
+            events.append(("transport-backup",))
+            if fail == "transport-backup":
+                raise TimeoutError("transport preimages were not verified")
+            return {"preimage_index_sha256": "9" * 64}
+        def transport_install(journal):
+            events.append(("transport-install",))
+            if fail == "transport-install":
+                raise TimeoutError("original transport effect acknowledgement lost")
+            return {"installed": True, "protected_processes_preserved": True,
+                    "backend_memory_preserved": True, "original_request_replayed": False,
+                    "activation_performed": False}
+        runtime.relay_edge = types.SimpleNamespace(backup=transport_backup, execute=transport_install)
         def service(action, name):
             events.append((action, name))
             states[name] = "inactive" if action == "stop" else "active"
@@ -6701,6 +6723,11 @@ class SignedV2PreparationTests(unittest.TestCase):
                         next(index for index, event in enumerate(events) if event[0] == "install"))
         self.assertLess(next(index for index, event in enumerate(events) if event[0] == "cas"),
                         next(index for index, event in enumerate(events) if event[0] == "start"))
+        self.assertLess(events.index(("transport-backup",)),
+                        next(index for index, event in enumerate(events) if event[0] == "stop"))
+        self.assertLess(max(index for index, event in enumerate(events) if event[0] == "start"),
+                        events.index(("transport-install",)))
+        self.assertTrue(result["relay_edge_preparation"]["installed"])
         self.assertEqual({event[1] for event in events if event[0] == "install"}, self.prep.DEPLOY_LABELS)
         self.assertEqual([event[1] for event in events if event[0] == "start"],
                          list(reversed(self.transport.FixedV2NewServiceStopper.STOP_ORDER)))
@@ -6718,6 +6745,23 @@ class SignedV2PreparationTests(unittest.TestCase):
         with self.assertRaisesRegex(release.ReleaseBlocked, "no automatic retry"):
             self.execute(runtime, self.authority())
         self.assertFalse(any(event[0] in ("stop", "start", "install", "cas") for event in runtime.events))
+
+    def test_transport_backup_failure_prevents_stops_and_original_cas(self):
+        runtime = self.fake_runtime("transport-backup")
+        with self.assertRaisesRegex(release.ReleaseBlocked, "no automatic retry"):
+            self.execute(runtime, self.authority())
+        self.assertFalse(any(event[0] in ("stop", "start", "install", "cas", "transport-install")
+                             for event in runtime.events))
+
+    def test_unknown_transport_install_preserves_original_journal_and_no_result(self):
+        runtime = self.fake_runtime("transport-install")
+        with self.assertRaisesRegex(release.ReleaseBlocked, "no automatic retry"):
+            self.execute(runtime, self.authority())
+        self.assertEqual(runtime.events.count(("transport-install",)), 1)
+        journal = self.receipts / (self.manifest["release_id"] + ".v2-preparation.journal.jsonl")
+        self.assertIn(b"held_for_operator_reconciliation", journal.read_bytes())
+        self.assertFalse((self.receipts / (
+            self.manifest["release_id"] + ".v2-preparation.result.json")).exists())
 
     def assert_unknown_effect_preserved(self, failure):
         verified, runtime = self.authority(), self.fake_runtime(failure)

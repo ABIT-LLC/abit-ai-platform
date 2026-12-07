@@ -4,8 +4,10 @@ This controller is intentionally fail-closed. It will not deploy until a fresh
 signed release approval, operator recovery, source review, Azure CI, Dot
 scope/MCP, namespace, native ERP dependency readback, backup, QA and ERP receipts all bind to the exact manifest
 and commit. Protocol 2 explicitly discloses the owner-delegated single operator;
-it never claims independent human QA. Relay, browser and historical ledgers are
-never restarted or rewritten by this controller.
+it never claims independent human QA. Activation preserves the primary runtime,
+browser and historical ledgers. The separately approved preparation phase has a
+fixed Relay-process drain and Edge transport transition; it never restarts the
+Relay watchdog, MCP backend or serving 8888 application.
 """
 from __future__ import annotations
 
@@ -64,6 +66,7 @@ V2_SOURCE_PATHS = {
     "core_contract_validator": "backend/open_webui/utils/agentic_contracts/validator.py",
     "canary_controller": "deployment/abitdot-only-continuation-20261123/v2_canary_release.py",
     "canary_preparation": "deployment/abitdot-only-continuation-20261123/v2_preparation.py",
+    "relay_edge_preparation": "deployment/abitdot-only-continuation-20261123/v2_relay_edge_preparation.py",
     "core_gateway": "backend/open_webui/routers/agentic_owner_gateway.py",
     "core_primary": "backend/open_webui/utils/agentic_relay_scope_v2.py",
     "core_relay_scope": "backend/open_webui/utils/agentic_relay_scope.py",
@@ -113,7 +116,11 @@ V2_SOURCE_PATHS = {
 V2_CANARY_PHASE_CONTRACT = {
     "policy_version": "owner-route-canary.v1",
     "preparation_approval_purpose": "abit.owner-route.preparation.v1",
-    "preparation_scope": "fixed_private_runtime_source_original_empty_to_held_cas",
+    "preparation_scope": "fixed_core_relay_edge_sources_original_empty_to_held_cas",
+    "preparation_primary_restart_permitted": False,
+    "preparation_relay_watchdog_restart_permitted": False,
+    "preparation_relay_process_restart": "graceful_original_pidfd_sigterm",
+    "preparation_edge_transport_restart": "bounded_interruption_preserve_backend",
     "preparation_route_state": "held",
     "preparation_creates_business_work": False,
     "enrollment_approval_purpose": "abit.owner-route.canary.enrollment-approval.v1",

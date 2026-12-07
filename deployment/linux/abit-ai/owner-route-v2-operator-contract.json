@@ -88,8 +88,12 @@
     "permit_expiry_holds_new_effects": true,
     "general_governance_enabled": false,
     "preparation_approval_purpose": "abit.owner-route.preparation.v1",
-    "preparation_scope": "fixed_private_runtime_source_original_empty_to_held_cas",
+    "preparation_scope": "fixed_core_relay_edge_sources_original_empty_to_held_cas",
     "preparation_route_state": "held",
-    "preparation_creates_business_work": false
+    "preparation_creates_business_work": false,
+    "preparation_primary_restart_permitted": false,
+    "preparation_relay_watchdog_restart_permitted": false,
+    "preparation_relay_process_restart": "graceful_original_pidfd_sigterm",
+    "preparation_edge_transport_restart": "bounded_interruption_preserve_backend"
   }
 }

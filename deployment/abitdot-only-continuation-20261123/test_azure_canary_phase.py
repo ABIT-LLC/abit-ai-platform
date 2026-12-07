@@ -62,6 +62,39 @@ class AzureCanaryPhaseTests(unittest.TestCase):
     def summary(self):
         return json.loads((self.artifacts / "canary-phase-summary.json").read_text())
 
+    def preparation_result(self):
+        labels = ("watchdog", "backend", "primary", "chrome", "egress", "xvfb", "tunnel", "relay", "edge")
+        processes = {label: {"pid": i + 100, "start_ticks": i + 1000, "identity": label}
+                     for i, label in enumerate(labels)}
+        plan = {"installed_sha256": {"fixture": "1" * 64}, "known_job_references": [],
+                "processes_before": processes,
+                "oauth_before": {"auth_source_sha256": "2" * 64,
+                                 "auth_source_dev": 10, "auth_source_ino": 20}}
+        self.manifest.write_text(json.dumps({"v2_preparation": {"relay_edge": plan}}))
+        item = {
+            "schema": "abit.orch21.relay-edge-preparation.v1.result", "installed": True,
+            "installed_sha256": plan["installed_sha256"], "preimage_index_sha256": "3" * 64,
+            "protected_processes_preserved": True, "backend_memory_preserved": True,
+            "original_request_replayed": False, "native_mutations_performed": False,
+            "activation_performed": False, "automatic_restore_permitted": False,
+            "legacy_fallback_permitted": False, "job_registry_enumerated": False,
+            "known_job_references": [], "job_reference_scope": "caller_known_ids_only_backend_memory_preserved",
+            "protected_processes": {k: processes[k] for k in labels if k not in ("relay", "edge")},
+            "oauth_source_custody": {
+                "sha256": "2" * 64, "uid": 0, "gid": 0, "mode_before": 0o666, "mode_after": 0o644,
+                "dev": 10, "ino": 20, "bytes_unchanged": True, "inode_unchanged": True},
+        }
+        for label in ("relay", "edge"):
+            old = processes[label]
+            item[label] = {"original": old, "replacement": {
+                **old, "pid": old["pid"] + 1000, "start_ticks": old["start_ticks"] + 1000}}
+        item["relay"].update(signal_count=1, graceful_original_drain=True, watchdog_restarted=False)
+        item["edge"].update(restart_count=1, transport_interruption="bounded_interruption_preserve_backend",
+                            graceful_drain_claimed=False, backend_preserved=True)
+        return {**self.result, "prepared": True, "route_state": "held", "route_epoch": 1,
+                "activation_performed": False, "production_accepted": False,
+                "relay_edge_preparation": item, "readback": {"relay_edge_preparation": item}}
+
     def test_preparation_may_not_enable_route_or_claim_acceptance(self):
         self.args.action = "prepare"
         value = {**self.result, "prepared": True, "route_state": "enabled",
@@ -75,13 +108,37 @@ class AzureCanaryPhaseTests(unittest.TestCase):
 
     def test_preparation_success_remains_held(self):
         self.args.action = "prepare"
-        value = {**self.result, "prepared": True, "route_state": "held",
-                 "route_epoch": 1, "activation_performed": False,
-                 "production_accepted": False}
+        value = self.preparation_result()
         with mock.patch.object(entry.subprocess, "run", side_effect=self.process(value)) as run:
             self.assertEqual(entry.run_phase(self.args), 0)
         self.assertEqual(run.call_count, 1)
         self.assertFalse(self.summary()["production_acceptance_proven"])
+
+    def test_preparation_missing_actual_transport_result_is_held(self):
+        self.args.action = "prepare"
+        value = self.preparation_result()
+        value.pop("relay_edge_preparation")
+        with mock.patch.object(entry.subprocess, "run", side_effect=self.process(value)) as run:
+            self.assertEqual(entry.run_phase(self.args), 2)
+        self.assertEqual(run.call_count, 1)
+        self.assertTrue(self.summary()["mutation_outcome_requires_reconciliation"])
+
+    def test_transport_readback_rejects_drift_replay_or_false_graceful_claim(self):
+        import copy
+        original = self.preparation_result()
+        changes = (
+            lambda v: v["relay_edge_preparation"].__setitem__("installed_sha256", {}),
+            lambda v: v["relay_edge_preparation"].__setitem__("protected_processes", {}),
+            lambda v: v["relay_edge_preparation"].__setitem__("original_request_replayed", True),
+            lambda v: v["relay_edge_preparation"]["edge"].__setitem__("graceful_drain_claimed", True),
+            lambda v: v["relay_edge_preparation"]["relay"].__setitem__("watchdog_restarted", True),
+            lambda v: v["relay_edge_preparation"]["oauth_source_custody"].__setitem__("inode_unchanged", False),
+        )
+        for mutate in changes:
+            value = copy.deepcopy(original)
+            mutate(value)
+            with self.subTest(change=repr(mutate)), self.assertRaises(ValueError):
+                entry.verify_transport_preparation(value, self.manifest)
 
     def test_successful_preflight_does_not_claim_acceptance(self):
         with mock.patch.object(entry.subprocess, "run", side_effect=self.process()) as run:

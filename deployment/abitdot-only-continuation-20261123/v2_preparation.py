@@ -1,8 +1,9 @@
 """One signed preparation of the existing private owner-route runtime.
 
-Only the fixed enforcement files and worker launcher may change. Existing
-units, guest/Relay files, the serving 8888 application, policy keys and business
-records are not installation targets. Preparation creates one genuinely new
+Only the fixed enforcement files/worker launcher and the separately enumerated
+Relay/Edge preparation targets may change. The serving 8888 application,
+MCP backend, Relay watchdog, existing five private units, policy keys and
+business records remain protected. Preparation creates one genuinely new
 held route; it never enables it or retries an ambiguous effect.
 """
 from __future__ import annotations
@@ -67,11 +68,24 @@ def _load_transport(rc, manifest):
     return module
 
 
+
+def _load_relay_edge(rc, manifest):
+    path = Path(rc.__file__).with_name("v2_relay_edge_preparation.py")
+    raw = rc._read_regular(path, 131072)
+    expected = manifest["owner_route_v2"]["source_sha256"]["relay_edge_preparation"]
+    need(rc, rc.sha256_bytes(raw) == expected, "Relay/Edge preparation source changed")
+    spec = importlib.util.spec_from_file_location("orch21_transport_preparation", path)
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(raw, str(path), "exec"), module.__dict__)
+    need(rc, rc.sha256_file(path) == expected, "Relay/Edge preparation changed during load")
+    return module
+
+
 def validate_plan(rc, manifest, transport):
     value = manifest.get("v2_preparation")
     need(rc, type(value) is dict and set(value) == {
         "schema", "files", "services_before", "ledger_before", "private_db_before",
-        "observed_at_unix", "live_difference_review_sha256",
+        "observed_at_unix", "live_difference_review_sha256", "relay_edge",
     } and value["schema"] == SCHEMA, "exact signed preparation snapshot is missing")
     need(rc, type(value["files"]) is dict
          and set(value["files"]) == set(transport.CORE_INSTALLED_FILES)
@@ -126,6 +140,13 @@ def validate_plan(rc, manifest, transport):
     need(rc, type(value["observed_at_unix"]) is int and value["observed_at_unix"] > 0
          and rc._v2_hash(value["live_difference_review_sha256"]),
          "preparation observation/review identity is invalid")
+    try:
+        relay_edge = _load_relay_edge(rc, manifest).validate_plan(manifest, value["relay_edge"])
+    except (ValueError, KeyError, TypeError) as error:
+        raise rc.ReleaseBlocked("v2 preparation: Relay/Edge signed plan is invalid") from error
+    need(rc, relay_edge["observed_at_unix"] == value["observed_at_unix"]
+         and relay_edge["live_difference_review_sha256"] == value["live_difference_review_sha256"],
+         "Core and transport preparation observations/reviews differ")
     return value
 
 
@@ -247,6 +268,7 @@ class FixedPreparation:
             data = rc._read_regular(path, MAX_FILE)
             need(rc, rc.sha256_bytes(data) == source[label], "reviewed source changed: " + label)
             self.sources[label] = data
+        self.relay_edge = _load_relay_edge(rc, manifest).FixedRelayEdgePreparation(self)
 
     def fresh(self):
         need(self.rc, time.time() < self.verified["approval"]["expires_at_unix"]
@@ -415,6 +437,7 @@ class FixedPreparation:
              and self.route.read_new_v2_services() == self.plan["services_before"],
              "prestate changed during native readback")
         self.unused_intents()
+        self.relay_edge.before()
 
     def effect_prestate(self, *, prepared=False, stopped=False):
         """Recheck ordinary writers too; flock alone cannot fence SQLite/CAS users."""
@@ -627,6 +650,9 @@ def execute(rc, runtime, verified, manifest, digest, commit, directory, trust):
         journal.record("runtime_preimage_backup_intent")
         backups["files"] = runtime.backup_files()
         journal.record("runtime_preimages_preserved", artifacts=backups["files"])
+        journal.record("transport_preimages_backup_intent")
+        backups["relay_edge"] = runtime.relay_edge.backup()
+        journal.record("transport_preimages_preserved", artifacts=backups["relay_edge"])
         for name in runtime.transport.FixedV2NewServiceStopper.STOP_ORDER:
             if verified["plan"]["services_before"][name] == "active":
                 journal.record("private_service_stop_intent", service=name)
@@ -664,7 +690,10 @@ def execute(rc, runtime, verified, manifest, digest, commit, directory, trust):
             journal.record("private_service_start_intent", service=name)
             runtime.service("start", name)
             journal.record("private_service_start_acknowledged", service=name)
+        runtime.prepared()
+        transport_readback = runtime.relay_edge.execute(journal)
         readback = runtime.prepared()
+        readback["relay_edge_preparation"] = transport_readback
         journal.record("preparation_readback_verified",
                        readback_sha256=rc.sha256_bytes(rc.canonical_json(readback)))
         journal.record("prepared_held_without_activation")
@@ -677,6 +706,7 @@ def execute(rc, runtime, verified, manifest, digest, commit, directory, trust):
             "route_epoch": core["held_route_epoch"], "activation_performed": False,
             "production_accepted": False, "original_request_replayed": False,
             "journal": str(journal.path), "readback": readback, "backups": backups,
+            "relay_edge_preparation": transport_readback,
         }
         runtime._write(directory / (manifest["release_id"] + ".v2-preparation.result.json"),
                        rc.canonical_json(result) + b"\n")

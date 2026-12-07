@@ -143,6 +143,61 @@ def verify_inputs(args):
     return manifest
 
 
+
+def verify_transport_preparation(value, manifest_path):
+    """Require concrete installer readback, including the honest first Edge interruption."""
+    manifest = json.loads(regular(manifest_path, 2097152))
+    plan = manifest["v2_preparation"]["relay_edge"]
+    item = value.get("relay_edge_preparation")
+    need(type(item) is dict
+         and item.get("schema") == "abit.orch21.relay-edge-preparation.v1.result"
+         and item.get("installed") is True
+         and item.get("installed_sha256") == plan["installed_sha256"]
+         and type(item.get("preimage_index_sha256")) is str
+         and re.fullmatch(r"[0-9a-f]{64}", item["preimage_index_sha256"]) is not None
+         and item.get("protected_processes_preserved") is True
+         and item.get("backend_memory_preserved") is True
+         and item.get("original_request_replayed") is False
+         and item.get("native_mutations_performed") is False
+         and item.get("activation_performed") is False
+         and item.get("automatic_restore_permitted") is False
+         and item.get("legacy_fallback_permitted") is False
+         and item.get("job_registry_enumerated") is False
+         and item.get("known_job_references") == plan["known_job_references"]
+         and item.get("job_reference_scope") == "caller_known_ids_only_backend_memory_preserved",
+         "actual Relay/Edge preparation readback is incomplete")
+    protected = ("watchdog", "backend", "primary", "chrome", "egress", "xvfb", "tunnel")
+    need(item.get("protected_processes") == {k: plan["processes_before"][k] for k in protected},
+         "protected transport processes were not preserved")
+    relay, edge = item.get("relay", {}), item.get("edge", {})
+    need(relay.get("original") == plan["processes_before"]["relay"]
+         and relay.get("signal_count") == 1 and type(relay.get("signal_count")) is int
+         and relay.get("graceful_original_drain") is True
+         and relay.get("watchdog_restarted") is False
+         and edge.get("original") == plan["processes_before"]["edge"]
+         and edge.get("restart_count") == 1 and type(edge.get("restart_count")) is int
+         and edge.get("transport_interruption") == "bounded_interruption_preserve_backend"
+         and edge.get("graceful_drain_claimed") is False and edge.get("backend_preserved") is True,
+         "original Relay drain or Edge-only interruption was not verified")
+    for process in (relay, edge):
+        old, new = process["original"], process.get("replacement", {})
+        need(type(new) is dict and set(new) == set(old)
+             and type(new.get("pid")) is int and new["pid"] != old["pid"]
+             and type(new.get("start_ticks")) is int and new["start_ticks"] > old["start_ticks"]
+             and {k: v for k, v in new.items() if k not in ("pid", "start_ticks")} ==
+                 {k: v for k, v in old.items() if k not in ("pid", "start_ticks")},
+             "replacement transport process identity differs")
+    oauth, before = item.get("oauth_source_custody", {}), plan["oauth_before"]
+    need(oauth.get("sha256") == before["auth_source_sha256"]
+         and oauth.get("uid") == oauth.get("gid") == 0
+         and oauth.get("mode_before") == 0o666 and oauth.get("mode_after") == 0o644
+         and oauth.get("dev") == before["auth_source_dev"]
+         and oauth.get("ino") == before["auth_source_ino"]
+         and oauth.get("bytes_unchanged") is True and oauth.get("inode_unchanged") is True
+         and value.get("readback", {}).get("relay_edge_preparation") == item,
+         "explicit OAuth custody narrowing or nested readback differs")
+
+
 def run_phase(args):
     manifest = verify_inputs(args)
     prefix = args.release_id + ".azure-canary-" + args.action + "-" + str(args.azure_run_id)
@@ -215,6 +270,7 @@ def run_phase(args):
                      and value.get("activation_performed") is False
                      and value.get("production_accepted") is False,
                      "preparation must keep the original route held")
+                verify_transport_preparation(value, manifest)
             elif args.action == "accept":
                 need(value.get("accepted") is True and value.get("bounded_canary") is True
                      and value.get("general_autonomous_governance_enabled") is False

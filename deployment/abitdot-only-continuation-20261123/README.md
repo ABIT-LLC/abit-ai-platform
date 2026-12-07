@@ -337,3 +337,76 @@ available for reconciliation. The 45-GiB free-space guard remains mandatory.
 The serving primary database retains its observed UID 999/GID 988/mode 0664.
 Private runtime databases retain UID 999/GID 988/mode 0600. Preparation verifies
 these different identities without changing live ownership or permissions.
+
+
+### Signed Relay/Edge preparation in the original Linux runtime
+
+The final v2 preparation operation includes the exact transport installer in
+`v2_relay_edge_preparation.py`. A reviewed source build alone does not install
+these files. The nested `v2_preparation.relay_edge` snapshot is required by the
+same separate, purpose-bound preparation approval and must use the same fresh
+observation time and live-difference review as the Core snapshot. Its initial
+observation is valid for five minutes; every later effect checks the actual
+live state again within the original approval deadline. An old observation is
+never restamped.
+
+The transport inventory contains **18 fixed targets**: the eleven existing/new
+Relay and Edge runtime modules, the existing Relay launcher, the existing Edge
+auth unit, the two v2 pin files, a distinct `edge-token-v2` copy of the existing
+Core secret, a root-owned readiness marker in the existing Relay state
+directory, and the existing OAuth provider's explicitly reviewed permission
+narrowing. No new source checkout, configuration directory, trust role or key
+is created. The original legacy Edge token remains untouched.
+
+The existing `auth.js` bytes are pinned, backed up, and kept on their original
+root-owned inode. The signed plan explicitly authorizes only its mode change
+from `0666` to `0644`; neither its content nor its owner/group changes. The
+Edge service already uses `ProtectSystem=strict` and permits writes only to its
+OAuth data directory. Before transport effects, the operation also makes a
+private online backup of the fixed OAuth SQLite database, including committed
+WAL contents, and verifies a separate standalone restore copy. Existing
+authorizations/tokens remain in that same live database.
+
+All existing transport file preimages and absent-target records are saved
+privately in the existing release-trust directory. Replacements preserve the
+specified UID, GID and mode, with exclusive creation for new files. The
+installer first places readiness fences in the existing Relay launcher and
+Edge unit, then replaces only the reviewed files and pins. It creates the
+root-owned readiness marker only after their exact hashes and custody have
+been verified with Core still held at epoch one.
+
+The already-running Relay watchdog is **never restarted**. One PIDFD-bound
+SIGTERM drains the original Relay process through its existing handler/turn
+counters; the same watchdog starts its replacement. The Edge auth service then
+has one explicitly acknowledged short transport interruption. The old Edge
+process does not have a graceful-drain interface, and the result must not
+claim one. Exact backend, watchdog, primary8888, browser, egress, Xvfb and
+tunnel process identities must remain unchanged.
+
+MCP jobs are held by the backend process's in-memory registry; the installed
+server has no supported complete registry-list API. The installer preserves
+that backend process and rejects additional active backend OS processes before
+the Edge interruption. Signed caller-known job IDs/readbacks are retained
+with their precise limited scope; this is not a claim that every pending HTTP
+request or logical job was enumerated. No native request is replayed. Avoid
+starting diagnostic MCP shell jobs at the transport interruption boundary.
+
+The original preparation journal records each write, permission change,
+daemon reload and process transition before dispatch. Any unknown outcome
+holds for reconciliation without a second original command or automatic file
+restore. Backups identify the exact original transport state; automatic
+legacy-v1 fallback is forbidden. The existing route-only rollback continues
+to hold/stop the private v2 route while retaining the verified ERP stage and
+uncertain original journals.
+
+Azure's preparation wrapper accepts success only when actual transport
+readbacks bind the signed candidate hashes, unchanged protected identities,
+same-inode OAuth permission narrowing, the one Relay drain and the one
+Edge-only restart. The route must remain held and production acceptance
+remains false. The final native event, admitted Dot job and corresponding MCP
+action receipts are still required by the later acceptance phase.
+
+A fresh completed-ERP baseline remains a prerequisite to any real preparation.
+Missing retained original ERP containers or rollback images are preservation
+drift and block that baseline; a new transport installer or historical signed
+receipt does not waive those checks.

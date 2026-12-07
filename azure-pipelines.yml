@@ -107,7 +107,7 @@ jobs:
           "$ABIT_PYTHON" scripts/run_agentic_governance_tests.py \
             --output-dir "$(Agent.TempDirectory)/orch21-logs/governance-modules" \
             --expected-commit "$(Build.SourceVersion)" \
-            --expected-modules 68 --expected-tests 1084 \
+            --expected-modules 69 --expected-tests 1102 \
             2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/governance.log"
           cp "$(Agent.TempDirectory)/orch21-logs/governance-modules/summary.json" \
             "$(Build.ArtifactStagingDirectory)/orch21/governance-summary.json"
@@ -125,7 +125,7 @@ jobs:
           temp = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-module-static'
           out.mkdir(parents=True, exist_ok=True)
           modules = sorted(t.stem for t in tests.glob('test_*.py'))
-          assert len(modules) == 106, f'unexpected backend module count: {len(modules)}'
+          assert len(modules) == 107, f'unexpected backend module count: {len(modules)}'
           results = []
           for module in modules:
               env = os.environ.copy()
@@ -166,7 +166,7 @@ jobs:
           artifact.mkdir(parents=True, exist_ok=True)
           (artifact / 'backend-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
           print(json.dumps({k: summary[k] for k in ('commit','modules','tests','failures','blocked_namespace_canaries')}))
-          assert not summary['failures'] and summary['tests'] >= 1313
+          assert not summary['failures'] and summary['tests'] >= 1448
           assert set(summary['blocked_namespace_canaries']).issubset({
               'test_actual_namespace_parser_text_pdf_image',
               'test_actual_test_namespace_denies_host_files_network_and_git_mutation',
@@ -320,6 +320,44 @@ jobs:
           npm run test:frontend -- --run 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend.log"
           node --test deployment/windows/aibit-relay/tests/*.test.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/relay.log"
           "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_release_controller.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/release-controller.log"
+          "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_azure_canary_phase.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/azure-canary-phase.log"
+          "$ABIT_PYTHON" - <<'CANARY_RELEASE_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs' / 'azure-canary-phase.log').read_bytes()
+          text = raw.decode()
+          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
+          assert len(counts) == 1 and int(counts[0]) >= 15, 'Azure canary boundary tests missing'
+          assert re.search(r'^OK$', text, re.M), 'Azure canary boundary tests failed'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
+          paths = [
+              'azure-canary-release.yml',
+              'deployment/abitdot-only-continuation-20261123/azure_canary_phase.py',
+              'deployment/abitdot-only-continuation-20261123/test_azure_canary_phase.py',
+              'deployment/abitdot-only-continuation-20261123/completed_erp_baseline.py',
+              'deployment/abitdot-only-continuation-20261123/v2_canary_release.py',
+              'deployment/abitdot-only-continuation-20261123/release_controller.py',
+              'deployment/abitdot-only-continuation-20261123/test_release_controller.py',
+              'deployment/abitdot-only-continuation-20261123/v2_operator_transport.py',
+              'backend/open_webui/utils/agentic_canary_policy.py',
+              'backend/tests/test_agentic_canary_policy.py',
+              'deployment/linux/abit-ai/run-owner-worker-v2.py',
+          ]
+          summary = {
+              'schema': 'abit.orch21.canary-release-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_build_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'boundary_tests': int(counts[0]), 'passed': True,
+              'failed': 0, 'skipped': 0, 'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in paths},
+              'runtime_canary_tests': {'module': 'test_agentic_canary_policy', 'minimum_tests': 18},
+              'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21' / 'canary-release-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          CANARY_RELEASE_SUMMARY
           "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p 'test_erp_*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erp-stage.log"
           "$ABIT_PYTHON" - <<'ERP_STAGE_SUMMARY'
           import hashlib, json, os, pathlib, re

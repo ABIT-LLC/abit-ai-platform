@@ -468,6 +468,14 @@ class DotAdapter:
                 automation.user_id,
                 None,
             )
+        from open_webui.utils import agentic_canary_policy as canary
+        if canary.is_private():
+            canary.check_gateway(row, packet)
+            prompt = (
+                canary.guidance() + '\n' + scope_context + '\n'
+                + 'Original invocation_id: ' + row['invocation_id']
+                + '\nOriginal work_packet_digest: ' + packet_digest(packet)
+            )
         record = await dispatch_task_dot(
             bridge.erp,
             task,
@@ -576,6 +584,9 @@ async def execute(invocation_id, *, project_gate, config, adapter, db_path=None,
     row = ledger.find(invocation_id, db_path, include_private=True)
     if not row or row['state'] != 'queued':
         return None
+    if dedicated_owner_route:
+        from open_webui.utils import agentic_canary_policy as canary
+        canary.check_gateway(row, json.loads(row['work_packet']))
     from open_webui.utils.agentic_preclaim_recovery import begin_attempt, finish_attempt, settle_exception
 
     # Preserve the independently proof-guarded legacy unsubmitted path. Only a
@@ -804,6 +815,8 @@ async def complete_original(
         # The original provider bytes, AutomationRun and both ownership fences stay held.
         hold_contract_rejection(row, packet, record, automation, error, db_path)
         return None
+    from open_webui.utils import agentic_canary_policy as canary
+    canary.check_result(row, packet, result)
     if failure:
         from open_webui.utils.agentic_blocker_review import record_failure
         record_failure(row,failure,db_path)

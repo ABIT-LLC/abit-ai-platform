@@ -204,7 +204,7 @@ def v2_source_bytes(label):
         assert staged.count("CORE_OWNER_UID = 999") == 1
         staged = staged.replace("CORE_OWNER_UID = 999",
                                 "CORE_OWNER_UID = 1000", 1)
-        assert staged.count(", 999)") == 11
+        assert staged.count(", 999)") == 22
         return staged.replace(", 999)", ", 1000)").encode()
     if label == "core_operator":
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]
@@ -282,6 +282,107 @@ async def require_relay_scope(row, packet, owner_id):
         return real.read_bytes()
     return ("v2 source " + label + "\n").encode()
 
+
+
+
+# Public historical request fields and public guard source only; no key or token.
+HISTORICAL_COMPLETION_REQUEST_15 = json.loads(r'''{"completion_command_id":"ORCH21-ERP-COMPLETE-20261205-05","frontend_container_id":"3661059ffdcea78d0d82f92a047c516db0dcfd5ae9b86bb9e21a79e9d0c89a1b","original_stage_command_id":"ORCH21-ERP-STAGE-20261205-03","prior_recovery_approval_sha256":"2fc305f457ece06a6bc14021b2ebe7d6ccdbba0e688fba3186d4b4e70633874f","prior_recovery_command_id":"ORCH21-ERP-RECOVER-20261205-04","prior_recovery_held_receipt_sha256":"1230d2a7c4da8ccdea0e751a13a22e87fa01033f8bdea5301615f1b763547042","prior_recovery_host_journal_sha256":"24e9cfbc321a4eaa1c6bad2fd413a4a0de908fc5d3de58e4bea86fe9ab60322d","prior_recovery_intent_sha256":"856eb352c9cfff370093750c14a6ec194b395bda3ca8f23d33c61ee03c6b1089","prior_recovery_manifest_sha256":"a0686f4a53cbfa32ae30f00681f293b9d56f79a13b8254bab14052a31466af09","prior_recovery_request":{"authorization_expires_at_unix":1796483914,"authorization_sha256":"2fc305f457ece06a6bc14021b2ebe7d6ccdbba0e688fba3186d4b4e70633874f","guard_candidate_base64":"IiIiR3VhcmQgdGhlIHYxIEVSUCBjaGFubmVsIGFmdGVyIHRoZSBPUkNILTIxIGVpZ2h0LWNvbnRhaW5lciBpbWFnZSBzd2l0Y2guCgpUaGlzIGlzIGEgaGVsZCBjYW5kaWRhdGUuIEl0IHJlcGxhY2VzIG9ubHkgdGhlIG9sZCB1bml0J3MgRXhlY1N0YXJ0UHJlIGFmdGVyCnRoZSBvbmUtc2hvdCBndWVzdCBvcGVyYXRvciBjb25maXJtcyB0aGUgZXhhY3QgcmV0YWluZWQgb3JpZ2luYWxzIGFuZCBuZXcKaW1hZ2VzLiBJdCBwcmVzZXJ2ZXMgdGhlIG5hdGl2ZSBwcml2YXRlIHJ1bnRpbWUncyBmdWxsIDIwNi1maWxlIHByb29mLgoiIiIKZnJvbSBfX2Z1dHVyZV9fIGltcG9ydCBhbm5vdGF0aW9ucwoKaW1wb3J0IGhhc2hsaWIKaW1wb3J0IGpzb24KaW1wb3J0IG9zCmZyb20gcGF0aGxpYiBpbXBvcnQgUGF0aAppbXBvcnQgcmUKaW1wb3J0IHNvY2tldAppbXBvcnQgc3RhdAppbXBvcnQgc3VicHJvY2VzcwoKUkVMRUFTRV9JRCA9ICJBQklULU9SQ0gtMjEtMjAyNjEyMDUtdjItcjMiCkJBQ0tFTkRfTkFNRSA9ICJlcnBuZXh0LWFiaXQtYmFja2VuZC0xIgpTSVRFUyA9IFBhdGgoIi92YXIvbGliL2RvY2tlci92b2x1bWVzL2VycG5leHQtYWJpdF9zaXRlcy9fZGF0YSIpCkVSUF9TT1VSQ0VfQ09NTUlUID0gIjc3ODhiNTdmNTlkOTg2ZTk2YWFhZDc2YjY4MTNjZmQ1YzQ0NThjOTAiCkVSUF9TT1VSQ0VfVFJFRSA9ICI3NWFiYmViM2Y5NzNmZWJlMzY1YmJhY2M1MDk3OWNkZTY4ZDg2Zjk0IgpDQU5ESURBVEVfQkFDS0VORF9JTUFHRV9TSEEyNTYgPSAiZDhjOGM0ZjBhMGJlNjhjZWIzYjUzOGRiYzk3YzUzMzgyZjgzM2E2MDIwZDhjNzFiNWZlOGUzMzNhYWEzZjdkNSIKT0xEX0JBQ0tFTkRfSU1BR0VfU0hBMjU2ID0gIjY0ODVjZTA3YTg4ZGYyZDVmN2ZlZmUzNmZkM2IwYjYzMmM1MWY0ZDI5ZThlYjA0NDNlYWZkZDFiODAwMmNlYjQiClJVTlRJTUUgPSBTSVRFUyAvICJlcnAuYWJpdC5haS9wcml2YXRlL2FnZW50aWMtZ292ZXJuYW5jZS9jaGFubmVsLXJ1bnRpbWUvcG0tcGlja3VwLTE0MTdkYzQzLTIwMjYxMTE3LXYxIgpDT05UQUlORVJfUlVOVElNRSA9ICIvaG9tZS9mcmFwcGUvZnJhcHBlLWJlbmNoL3NpdGVzL2VycC5hYml0LmFpL3ByaXZhdGUvYWdlbnRpYy1nb3Zlcm5hbmNlL2NoYW5uZWwtcnVudGltZS9wbS1waWNrdXAtMTQxN2RjNDMtMjAyNjExMTctdjEiClVOSVQgPSBQYXRoKCIvZXRjL3N5c3RlbWQvc3lzdGVtL2FiaXQtZXJwLWFnZW50aWMtY2hhbm5lbC5zZXJ2aWNlIikKQ0xJRU5UX1NIQTI1NiA9ICIyODA5ZTEzMzQ4NGE0MGJmNDRjMjdjNTczZTUzNGNkMjMyMThlZDAxZWRmYjQxNzI1M2QxNTc1NjAxMDhkYzU1IgpMQVVOQ0hFUl9TSEEyNTYgPSAiNzg2M2I4ZmQzMGIyMDMyMmFhZTUzYjBiNzc1YmQ2MWVlYzQ3MDhmN2E0YmQ0MjJjNDAwODM2YmI5NWY3NDJlOSIKU1RPUF9TSEEyNTYgPSAiMmVkMGJjYTRiNTA2NDg2NmY3Yjg2MWE1MTdhZjg4OWFiODlmNmQwZWM4ZTJlOWVkNThmYWEzNDBlYTIxOTM3ZCIKTkFUSVZFX0dVQVJEX1NIQTI1NiA9ICJmMzJhNGNkOWI5YWNmMGJkMTYwZGI2YjgyNjA3NmJkMGNmNDEyNDUzN2Q5MDkzZWY1OGU4YjRhNWMyODk3MWYyIgpSVU5USU1FX01BTklGRVNUX1NIQTI1NiA9ICJjNWQ2Y2ZmODRiZmYyNDU3YzdmN2I3ZGM2MDE2NDlhNWQ0MWYzMjRmMWNhNzRlNjlkMTFiYjM0YTIxZmVhYjA2IgpPTERfQkFDS0VORF9JRCA9ICI0M2RlMTJkMzljYTJjODRmNDE1NTM2MDU3NTJiNzFhZmJmYzY4NjBhYmUwMGE2NjY3OTc4ZDA4ZDgzNDQ3YTA2IgpFWFBFQ1RFRF9QWVRIT04gPSAiL2hvbWUvZnJhcHBlL2ZyYXBwZS1iZW5jaC9lbnYvYmluL3B5dGhvbiIKRVhQRUNURURfR1VBUkRfUEFUSCA9ICIvdXNyL2xvY2FsL2xpYmV4ZWMvYWJpdC1lcnAtYWdlbnRpYy1jaGFubmVsL29yY2gyMV92MV9jYW5kaWRhdGVfZ3VhcmQucHkiCgoKZGVmIG5lZWQob2s6IGJvb2wsIGRldGFpbDogc3RyKSAtPiBOb25lOgogICAgaWYgbm90IG9rOgogICAgICAgIHJhaXNlIFJ1bnRpbWVFcnJvcihkZXRhaWwpCgoKZGVmIHNoYShwYXRoOiBQYXRoLCAqLCB1aWQ6IGludCwgbW9kZTogaW50LCBsaW1pdDogaW50KSAtPiBzdHI6CiAgICBpbmZvID0gcGF0aC5sc3RhdCgpCiAgICBuZWVkKHN0YXQuU19JU1JFRyhpbmZvLnN0X21vZGUpIGFuZCBpbmZvLnN0X3VpZCA9PSB1aWQKICAgICAgICAgYW5kIHN0YXQuU19JTU9ERShpbmZvLnN0X21vZGUpID09IG1vZGUgYW5kIGluZm8uc3RfbmxpbmsgPT0gMQogICAgICAgICBhbmQgMCA8IGluZm8uc3Rfc2l6ZSA8PSBsaW1pdCwgIkdVQVJEX0ZJTEVfSURFTlRJVFlfQ0hBTkdFRCIpCiAgICBmZCA9IG9zLm9wZW4ocGF0aCwgb3MuT19SRE9OTFkgfCBvcy5PX05PRk9MTE9XKQogICAgdHJ5OgogICAgICAgIGJlZm9yZSA9IG9zLmZzdGF0KGZkKQogICAgICAgIGggPSBoYXNobGliLnNoYTI1NigpCiAgICAgICAgd2hpbGUgVHJ1ZToKICAgICAgICAgICAgYmxvY2sgPSBvcy5yZWFkKGZkLCA2NTUzNikKICAgICAgICAgICAgaWYgbm90IGJsb2NrOgogICAgICAgICAgICAgICAgYnJlYWsKICAgICAgICAgICAgaC51cGRhdGUoYmxvY2spCiAgICAgICAgYWZ0ZXIgPSBvcy5mc3RhdChmZCkKICAgICAgICBuZWVkKGFsbChnZXRhdHRyKGJlZm9yZSwga2V5KSA9PSBnZXRhdHRyKGFmdGVyLCBrZXkpCiAgICAgICAgICAgICAgICAgZm9yIGtleSBpbiAoInN0X2RldiIsICJzdF9pbm8iLCAic3Rfc2l6ZSIsICJzdF9tdGltZV9ucyIpKSwKICAgICAgICAgICAgICJHVUFSRF9GSUxFX0NIQU5HRURfRFVSSU5HX1JFQUQiKQogICAgICAgIHJldHVybiBoLmhleGRpZ2VzdCgpCiAgICBmaW5hbGx5OgogICAgICAgIG9zLmNsb3NlKGZkKQoKCmRlZiBpbnNwZWN0X2NvbnRhaW5lcihpZGVudGl0eTogc3RyKSAtPiBkaWN0OgogICAgcmVzdWx0ID0gc3VicHJvY2Vzcy5ydW4oWyIvdXNyL2Jpbi9kb2NrZXIiLCAiaW5zcGVjdCIsIGlkZW50aXR5XSwKICAgICAgICAgICAgICAgICAgICAgICAgICAgIGNhcHR1cmVfb3V0cHV0PVRydWUsIHRleHQ9VHJ1ZSwgdGltZW91dD0xNSwgY2hlY2s9RmFsc2UpCiAgICBuZWVkKHJlc3VsdC5yZXR1cm5jb2RlID09IDAgYW5kIG5vdCByZXN1bHQuc3RkZXJyCiAgICAgICAgIGFuZCAwIDwgbGVuKHJlc3VsdC5zdGRvdXQpIDw9IDI2MjE0NCwgIkdVRVNUX0RPQ0tFUl9SRUFEQkFDS19VTkFWQUlMQUJMRSIpCiAgICB2YWx1ZXMgPSBqc29uLmxvYWRzKHJlc3VsdC5zdGRvdXQpCiAgICBuZWVkKHR5cGUodmFsdWVzKSBpcyBsaXN0IGFuZCBsZW4odmFsdWVzKSA9PSAxIGFuZCB0eXBlKHZhbHVlc1swXSkgaXMgZGljdCwKICAgICAgICAgIkdVRVNUX0RPQ0tFUl9SRUFEQkFDS19DSEFOR0VEIikKICAgIHJldHVybiB2YWx1ZXNbMF0KCgpkZWYgcmVhZF9iYWNrZW5kKCkgLT4gZGljdDoKICAgIG5lZWQoc29ja2V0LmdldGhvc3RuYW1lKCkgPT0gIlVCVU5UVS1DT0RFWCIsICJHVUVTVF9IT1NUX0lERU5USVRZX0NIQU5HRUQiKQogICAgY3VycmVudCA9IGluc3BlY3RfY29udGFpbmVyKEJBQ0tFTkRfTkFNRSkKICAgIG9yaWdpbmFsID0gaW5zcGVjdF9jb250YWluZXIoT0xEX0JBQ0tFTkRfSUQpCiAgICBsYWJlbHMgPSBjdXJyZW50LmdldCgiQ29uZmlnIiwge30pLmdldCgiTGFiZWxzIikgb3Ige30KICAgIGNhbmRpZGF0ZV9pZCA9IGN1cnJlbnQuZ2V0KCJJZCIpCiAgICBuZWVkKHR5cGUoY2FuZGlkYXRlX2lkKSBpcyBzdHIKICAgICAgICAgYW5kIHJlLmZ1bGxtYXRjaChyIlswLTlhLWZdezY0fSIsIGNhbmRpZGF0ZV9pZCkgaXMgbm90IE5vbmUKICAgICAgICAgYW5kIGNhbmRpZGF0ZV9pZCAhPSBPTERfQkFDS0VORF9JRAogICAgICAgICBhbmQgY3VycmVudC5nZXQoIk5hbWUiKSA9PSAiLyIgKyBCQUNLRU5EX05BTUUKICAgICAgICAgYW5kIGN1cnJlbnQuZ2V0KCJJbWFnZSIpID09ICJzaGEyNTY6IiArIENBTkRJREFURV9CQUNLRU5EX0lNQUdFX1NIQTI1NgogICAgICAgICBhbmQgY3VycmVudC5nZXQoIlN0YXRlIiwge30pLmdldCgiUnVubmluZyIpIGlzIFRydWUKICAgICAgICAgYW5kIGxhYmVscy5nZXQoIm9yZy5hYml0Lm9yY2gyMS5lcnAucmVsZWFzZV9pZCIpID09IFJFTEVBU0VfSUQKICAgICAgICAgYW5kIGxhYmVscy5nZXQoIm9yZy5hYml0Lm9yY2gyMS5lcnAuc291cmNlX2NvbW1pdCIpID09IEVSUF9TT1VSQ0VfQ09NTUlUCiAgICAgICAgIGFuZCBsYWJlbHMuZ2V0KCJvcmcuYWJpdC5vcmNoMjEuZXJwLnNvdXJjZV90cmVlIikgPT0gRVJQX1NPVVJDRV9UUkVFCiAgICAgICAgIGFuZCBsYWJlbHMuZ2V0KCJvcmcuYWJpdC5vcmNoMjEuZXJwLnJvbGUiKSA9PSAiYmFja2VuZC13b3JrZXIiLAogICAgICAgICAiR1VFU1RfQkFDS0VORF9JREVOVElUWV9DSEFOR0VEIikKICAgIG5lZWQob3JpZ2luYWwuZ2V0KCJJZCIpID09IE9MRF9CQUNLRU5EX0lECiAgICAgICAgIGFuZCBvcmlnaW5hbC5nZXQoIk5hbWUiKSAhPSAiLyIgKyBCQUNLRU5EX05BTUUKICAgICAgICAgYW5kIG9yaWdpbmFsLmdldCgiSW1hZ2UiKSA9PSAic2hhMjU2OiIgKyBPTERfQkFDS0VORF9JTUFHRV9TSEEyNTYKICAgICAgICAgYW5kIG9yaWdpbmFsLmdldCgiU3RhdGUiLCB7fSkuZ2V0KCJSdW5uaW5nIikgaXMgRmFsc2UsCiAgICAgICAgICJQUkVTRVJWRURfQkFDS0VORF9JREVOVElUWV9DSEFOR0VEIikKICAgIHJldHVybiB7ImlkIjogY2FuZGlkYXRlX2lkLCAiaW1hZ2UiOiBjdXJyZW50WyJJbWFnZSJdfQoKCmRlZiB2ZXJpZnlfdW5pdChiYWNrZW5kX2lkOiBzdHIpIC0+IE5vbmU6CiAgICBpbmZvID0gVU5JVC5sc3RhdCgpCiAgICBuZWVkKHN0YXQuU19JU1JFRyhpbmZvLnN0X21vZGUpIGFuZCBpbmZvLnN0X3VpZCA9PSAwCiAgICAgICAgIGFuZCBzdGF0LlNfSU1PREUoaW5mby5zdF9tb2RlKSA9PSAwbzY0NCwgIlYxX1VOSVRfQ0hBTkdFRCIpCiAgICB0ZXh0ID0gVU5JVC5yZWFkX3RleHQoKQogICAgbmVlZChPTERfQkFDS0VORF9JRCBub3QgaW4gdGV4dCBhbmQgdGV4dC5jb3VudChiYWNrZW5kX2lkKSA9PSAyLAogICAgICAgICAiVjFfVU5JVF9CQUNLRU5EX0NIQU5HRUQiKQogICAgbGluZXMgPSB0ZXh0LnNwbGl0bGluZXMoKQogICAgZXhwZWN0ZWQgPSB7CiAgICAgICAgIkV4ZWNTdGFydFByZT0vdXNyL2Jpbi9weXRob24zIC1CICIgKyBFWFBFQ1RFRF9HVUFSRF9QQVRILAogICAgICAgICJFeGVjU3RhcnQ9L3Vzci9iaW4vZG9ja2VyIGV4ZWMgLS11c2VyIGZyYXBwZSAtLXdvcmtkaXIgL2hvbWUvZnJhcHBlL2ZyYXBwZS1iZW5jaCAiCiAgICAgICAgKyBiYWNrZW5kX2lkICsgIiAiICsgRVhQRUNURURfUFlUSE9OICsgIiAtSSAtUyAtQiAiCiAgICAgICAgKyBDT05UQUlORVJfUlVOVElNRSArICIvcnVuX2NsaWVudC5weSIsCiAgICAgICAgIkV4ZWNTdG9wPS91c3IvYmluL2RvY2tlciBleGVjIC0tdXNlciBmcmFwcGUgLS13b3JrZGlyIC9ob21lL2ZyYXBwZS9mcmFwcGUtYmVuY2ggIgogICAgICAgICsgYmFja2VuZF9pZCArICIgIiArIEVYUEVDVEVEX1BZVEhPTiArICIgLUkgLVMgLUIgIgogICAgICAgICsgQ09OVEFJTkVSX1JVTlRJTUUgKyAiL3N0b3BfY2xpZW50LnB5IiwKICAgICAgICAiTm9OZXdQcml2aWxlZ2VzPXRydWUiLCAiUHJvdGVjdFN5c3RlbT1zdHJpY3QiLCAiUHJvdGVjdEhvbWU9dHJ1ZSIsICJQcml2YXRlVG1wPXRydWUiLAogICAgICAgICJLaWxsTW9kZT1jb250cm9sLWdyb3VwIiwgIlVNYXNrPTAwNzciLAogICAgfQogICAgbmVlZChleHBlY3RlZCA8PSBzZXQobGluZXMpCiAgICAgICAgIGFuZCBzdW0oeC5zdGFydHN3aXRoKCJFeGVjU3RhcnQ9IikgZm9yIHggaW4gbGluZXMpID09IDEKICAgICAgICAgYW5kIHN1bSh4LnN0YXJ0c3dpdGgoIkV4ZWNTdGFydFByZT0iKSBmb3IgeCBpbiBsaW5lcykgPT0gMQogICAgICAgICBhbmQgc3VtKHguc3RhcnRzd2l0aCgiRXhlY1N0b3A9IikgZm9yIHggaW4gbGluZXMpID09IDEsCiAgICAgICAgICJWMV9VTklUX1BPTElDWV9DSEFOR0VEIikKICAgIHJlc3VsdCA9IHN1YnByb2Nlc3MucnVuKAogICAgICAgIFsiL3Vzci9iaW4vc3lzdGVtY3RsIiwgInNob3ciLCAiLXAiLCAiRnJhZ21lbnRQYXRoIiwKICAgICAgICAgIi1wIiwgIkRyb3BJblBhdGhzIiwgIi0tbm8tcGFnZXIiLCAiYWJpdC1lcnAtYWdlbnRpYy1jaGFubmVsLnNlcnZpY2UiXSwKICAgICAgICBjYXB0dXJlX291dHB1dD1UcnVlLCB0ZXh0PVRydWUsIHRpbWVvdXQ9NSwgY2hlY2s9RmFsc2UpCiAgICBmaWVsZHMgPSBkaWN0KGxpbmUuc3BsaXQoIj0iLCAxKSBmb3IgbGluZSBpbiByZXN1bHQuc3Rkb3V0LnNwbGl0bGluZXMoKQogICAgICAgICAgICAgICAgICBpZiBsaW5lLmNvdW50KCI9IikgPT0gMSkKICAgIG5lZWQocmVzdWx0LnJldHVybmNvZGUgPT0gMCBhbmQgbm90IHJlc3VsdC5zdGRlcnIKICAgICAgICAgYW5kIGZpZWxkcyA9PSB7IkZyYWdtZW50UGF0aCI6IHN0cihVTklUKSwgIkRyb3BJblBhdGhzIjogIiJ9LAogICAgICAgICAiVjFfRUZGRUNUSVZFX1VOSVRfQ0hBTkdFRCIpCgoKZGVmIHZlcmlmeV9uYXRpdmVfcnVudGltZShiYWNrZW5kX2lkOiBzdHIpIC0+IGRpY3Q6CiAgICBwaW5zID0gewogICAgICAgICJlcnBfY2hhbm5lbF9jbGllbnQucHkiOiBDTElFTlRfU0hBMjU2LAogICAgICAgICJydW5fY2xpZW50LnB5IjogTEFVTkNIRVJfU0hBMjU2LAogICAgICAgICJzdG9wX2NsaWVudC5weSI6IFNUT1BfU0hBMjU2LAogICAgICAgICJuYXRpdmVfZ3VhcmQucHkiOiBOQVRJVkVfR1VBUkRfU0hBMjU2LAogICAgICAgICJydW50aW1lLWZpbGUtbWFuaWZlc3QuanNvbiI6IFJVTlRJTUVfTUFOSUZFU1RfU0hBMjU2LAogICAgfQogICAgZm9yIG5hbWUsIGRpZ2VzdCBpbiBwaW5zLml0ZW1zKCk6CiAgICAgICAgbmVlZChzaGEoUlVOVElNRSAvIG5hbWUsIHVpZD0xMDAwLCBtb2RlPTBvNjAwLCBsaW1pdD0xMDBfMDAwKQogICAgICAgICAgICAgPT0gZGlnZXN0LCAiVjFfTkFUSVZFX1JVTlRJTUVfQ0hBTkdFRCIpCiAgICBjbWQgPSBbIi91c3IvYmluL2RvY2tlciIsICJleGVjIiwgIi0tdXNlciIsICJmcmFwcGUiLAogICAgICAgICAgICItLXdvcmtkaXIiLCAiL2hvbWUvZnJhcHBlL2ZyYXBwZS1iZW5jaCIsIGJhY2tlbmRfaWQsCiAgICAgICAgICAgRVhQRUNURURfUFlUSE9OLCAiLUkiLCAiLVMiLCAiLUIiLAogICAgICAgICAgIENPTlRBSU5FUl9SVU5USU1FICsgIi9uYXRpdmVfZ3VhcmQucHkiLCBSVU5USU1FX01BTklGRVNUX1NIQTI1Nl0KICAgIHJlc3VsdCA9IHN1YnByb2Nlc3MucnVuKGNtZCwgY2FwdHVyZV9vdXRwdXQ9VHJ1ZSwgdGltZW91dD00NSwgY2hlY2s9RmFsc2UpCiAgICBuZWVkKHJlc3VsdC5yZXR1cm5jb2RlID09IDAgYW5kIG5vdCByZXN1bHQuc3RkZXJyCiAgICAgICAgIGFuZCAwIDwgbGVuKHJlc3VsdC5zdGRvdXQpIDw9IDQwOTYsICJWMV9OQVRJVkVfUFJPT0ZfVU5BVkFJTEFCTEUiKQogICAgcHJvb2YgPSBqc29uLmxvYWRzKHJlc3VsdC5zdGRvdXQpCiAgICBuZWVkKHByb29mLmdldCgibmF0aXZlX3J1bnRpbWVfdmVyaWZpZWQiKSBpcyBUcnVlCiAgICAgICAgIGFuZCBwcm9vZi5nZXQoInJ1bnRpbWVfdHJlZV9tYW5pZmVzdF9zaGEyNTYiKSA9PSBSVU5USU1FX01BTklGRVNUX1NIQTI1NgogICAgICAgICBhbmQgcHJvb2YuZ2V0KCJmaXhlZF9jbGllbnRfc2hhMjU2IikgPT0gQ0xJRU5UX1NIQTI1NgogICAgICAgICBhbmQgcHJvb2YuZ2V0KCJwcml2YXRlX2ZpbGVzX3ZlcmlmaWVkIikgPT0gMjA2LAogICAgICAgICAiVjFfTkFUSVZFX1BST09GX0NIQU5HRUQiKQogICAgcmV0dXJuIHByb29mCgoKZGVmIG1haW4oKSAtPiBOb25lOgogICAgbmVlZChvcy5nZXRldWlkKCkgPT0gMCwgIlYxX0dVQVJEX1JPT1RfUkVRVUlSRUQiKQogICAgYmFja2VuZCA9IHJlYWRfYmFja2VuZCgpCiAgICB2ZXJpZnlfdW5pdChiYWNrZW5kWyJpZCJdKQogICAgcHJvb2YgPSB2ZXJpZnlfbmF0aXZlX3J1bnRpbWUoYmFja2VuZFsiaWQiXSkKICAgIHByaW50KGpzb24uZHVtcHMoeyJob3N0X3ZlcmlmaWVkIjogVHJ1ZSwgInJlbGVhc2VfaWQiOiBSRUxFQVNFX0lELAogICAgICAgICAgICAgICAgICAgICAgImJhY2tlbmRfaWQiOiBiYWNrZW5kWyJpZCJdLAogICAgICAgICAgICAgICAgICAgICAgImJhY2tlbmRfaW1hZ2UiOiBiYWNrZW5kWyJpbWFnZSJdLAogICAgICAgICAgICAgICAgICAgICAgIm5hdGl2ZV9ydW50aW1lX3ZlcmlmaWVkIjogVHJ1ZSwKICAgICAgICAgICAgICAgICAgICAgICJwcml2YXRlX2ZpbGVzX3ZlcmlmaWVkIjogcHJvb2ZbInByaXZhdGVfZmlsZXNfdmVyaWZpZWQiXX0sCiAgICAgICAgICAgICAgICAgICAgIHNvcnRfa2V5cz1UcnVlKSkKCgppZiBfX25hbWVfXyA9PSAiX19tYWluX18iOgogICAgdHJ5OgogICAgICAgIG1haW4oKQogICAgZXhjZXB0IEV4Y2VwdGlvbiBhcyBlcnJvcjoKICAgICAgICBwcmludChqc29uLmR1bXBzKHsiY2hhbm5lbF9zZXJ2aWNlX2d1YXJkIjogImhlbGQiLAogICAgICAgICAgICAgICAgICAgICAgICAgICJlcnJvcl90eXBlIjogdHlwZShlcnJvcikuX19uYW1lX199LCBzb3J0X2tleXM9VHJ1ZSkpCiAgICAgICAgcmFpc2UgU3lzdGVtRXhpdCg3OCkK","guard_candidate_sha256":"cdf4476c15cdfa62473b696f815e456e646c70a3870a9c16f8f78d807558fb0e","guard_preimage_sha256":"a22bd9e2852623b43d63ce52d2df1e3c5b3814fd32042999dbdfd73c676459dd","original_command_id":"ORCH21-ERP-STAGE-20261205-03","original_guest_manifest_sha256":"27807c6d2021f140b3cb8625bf08b40c35be4756e4c75ee517dd5e6ee3fd1ce0","original_install_intent_sha256":"f6d536c2eb82c2b57840387063e82b3aadf899716aaeab5c9a7d8c30f3a58ae0","original_operator_sha256":"9c3459c1f923224cc766c28d2ddb8fec0248b5d7156aaecf57f3dbd9ab3cc1b6","original_stage_intent_sha256":"f0bfc57eab404cb86e5409f6a1123d4fd60a4894af5184c5674a45758df7af79","recovery_command_id":"ORCH21-ERP-RECOVER-20261205-04","release_id":"ABIT-ORCH-21-20261205-v2-r3","schema":"abit.orch21.erp-postmigration-recovery-request.v1","terminal_evidence_sha256":"977e5ad47983f1b9b6bdd22f9767aedbbd8abc7a87ae9f25b6e320da56a6da83"},"prior_recovery_request_sha256":"d95e043aefa9c14f2876ac48786c34f593b5c925df0f2fd3dc7057409168457e","recovery_operator_sha256":"01af29acaa34c99b3f1bc1caf3344e4b60479da55f15d6fdec4fe9b1a2f07e5c","release_id":"ABIT-ORCH-21-20261205-v2-r3","schema":"abit.orch21.erp-postmigration-completion.request.v1","terminal_evidence_sha256":"7ef673584b29fa4852a74b6a21ad702b3ba9671d557f9e8ae974396596d80e18"}''')
+
+
+def completed_request_fixture(stage_release_id=None):
+    request = copy.deepcopy(HISTORICAL_COMPLETION_REQUEST_15)
+    request.update(
+        authorization_sha256="6adddb3a4e3ce570a1f89c1a0d7ae4864647bb15f781465d965a469bb142f871",
+        authorization_expires_at_unix=1796490464)
+    if stage_release_id is not None:
+        request["release_id"] = stage_release_id
+        request["prior_recovery_request"]["release_id"] = stage_release_id
+        request["prior_recovery_request_sha256"] = release.sha256_bytes(
+            release.canonical_json(request["prior_recovery_request"]))
+    return request
+
+
+def completed_liveness_fixture(authority):
+    return {
+        "authenticated_identity": {
+            "ready": True, "status_code": 200, "site": authority["site_id"],
+            "service_user": "ai-developer@abitcons.com", "native_uid": 1000,
+            "response_sha256": "a" * 64,
+        },
+        "native_governance": {
+            "site_id": authority["site_id"], "deployed_app_commit": authority["deployed_app_commit"],
+            "queue_name": "agentic-governance", "queue_timeout_seconds": 600,
+            "request_queue_registered": True, "worker_count": 1,
+            "worker_subscription_verified": True, "worker_heartbeat_verified": True,
+            "worker_observed_at_unix": int(time.time()),
+            "queue_config_sha256": "b" * 64, "worker_readback_sha256": "c" * 64,
+        },
+    }
+
+
+def completed_erp_baseline_fixture(value):
+    """Synthetic isolated evidence; never an operational attestation."""
+    plan = value["owner_route_v2"]
+    h = lambda item: hashlib.sha256(item.encode()).hexdigest()
+    roles = {
+        role: {"id": h("completed-" + role), "running": True,
+               "image": "sha256:" + item["candidate_image_sha256"],
+               "config_sha256": h("config-" + role), "host_sha256": h("host-" + role),
+               "mounts": [], "network": "erpnext-abit_default"}
+        for role, item in plan["containers"].items()
+    }
+    baseline = {
+        "container_roles": roles,
+        "image_roles": {role: {"tag": "fixture-" + role,
+            "guest_image_id": "sha256:" + item["candidate_sha256"],
+            "config_sha256": h("image-config-" + role), "rootfs_sha256": h("root-" + role)}
+            for role, item in plan["images"].items()},
+        "retained_original_app_containers": {
+            role: {**roles[role], "id": plan["containers"][role]["preimage_id"], "running": False}
+            for role in ("backend", "agentic_governance_worker", "scheduler", "frontend")},
+        "metadata_preservation": {
+            "status": "verified", "protected_row_count": 79,
+            **{key: True for key in ("export_files_verified", "temporary_exports_removed",
+                "runtime_source_inventory_verified", "sidebar_classification_retained",
+                "orphan_scope_verified")}},
+        "source_inventory": {
+            "source_file_count": 269, "cache_policy": "forbid",
+            "role_readbacks": {role: {} for role in
+                ("backend", "agentic_governance_worker", "scheduler", "frontend")}},
+        "native_runtime": {"native_runtime_verified": True},
+        "site_config_sha256": {site: h(site) for site in ("erp.abit.ai", "megabuild.abit.ai")},
+        "legacy_unit_files_sha256": {unit: h(unit) for unit in (
+            "abit-erp-agentic-channel.service", "erp-abit-queue-default.service",
+            "erp-abit-queue-short-long.service", "erp-abit-queue-webhook-a.service",
+            "erp-abit-queue-webhook-b.service")},
+        "guard_backup": {"fixture": True},
+        "lineage_sha256": {
+            "operator": plan["guest"]["operator_sha256"],
+            "guest_manifest": plan["guest"]["operator_manifest_sha256"],
+            **{name: h(name) for name in
+               ("stage_intent", "install_intent", "recovery_intent", "completion_intent")}},
+    }
+    request = completed_request_fixture(plan["guest"]["erp_stage_release_id"])
+    return {
+        "schema": "abit.orch21.completed-erp-baseline.v1",
+        "rollback_policy": "retain_verified_completed_erp",
+        "release_id": value["release_id"], "erp_stage_release_id": plan["guest"]["erp_stage_release_id"],
+        "site_id": value["native_erp_site_id"],
+        "deployed_app_commit": value["native_erp_deployment"]["app_commit"],
+        "guest_manifest_sha256": plan["guest"]["operator_manifest_sha256"],
+        "guest_operator_sha256": plan["guest"]["operator_sha256"],
+        "probe_source_sha256": plan["source_sha256"]["erp_completed_baseline"],
+        "completion_operator_sha256": plan["source_sha256"]["erp_completion_operator"],
+        "recovery_operator_sha256": plan["source_sha256"]["erp_recovery_operator"],
+        "completion_request": request,
+        "completion_request_sha256": release.sha256_bytes(release.canonical_json(request)),
+        "history": {name: {"name": name + ".fixture.json", "sha256": h(name)} for name in (
+            "stage_manifest", "stage_host_journal", "recovery_host_journal",
+            "completion_host_journal", "reconciliation_result", "normalization_certificate")},
+        "baseline": baseline,
+        "baseline_sha256": release.sha256_bytes(release.canonical_json(baseline)),
+        "observed_at_unix": int(time.time()),
+    }
 
 def v2_manifest():
     value = manifest()
@@ -385,6 +486,7 @@ def v2_manifest():
             "operator_path": "/root/erp_eight_service_operator.py",
             "operator_sha256": source_hashes["erp_eight_operator"],
             "operator_manifest_path": "/root/orch21-erp-" + value["release_id"] + ".json",
+            "erp_stage_release_id": value["release_id"],
             "operator_manifest_sha256": hashlib.sha256(b"fixed guest operator manifest").hexdigest(),
             "service_uid": 1001, "service_gid": 1001,
             "journal_state_dir": "/var/lib/abit-erp-agentic-channel-v2",
@@ -408,7 +510,7 @@ def v2_manifest():
             "config_sha256": hashlib.sha256(b"config").hexdigest(),
             "control_token_sha256": hashlib.sha256(b"token").hexdigest(),
             "proxy_sha256": source_hashes["proxy"],
-            "rollback_action": "remove_new_v2_only",
+            "rollback_action": "retain_verified_completed_erp",
             "rollback_plan_sha256": source_hashes["erp_rollback_plan"],
             "body_limit": 3_000_000, "frame_limit": 4 * 1024 * 1024,
             "concurrency_limit": 8,
@@ -460,6 +562,7 @@ def v2_manifest():
         "relay_uid": 999, "edge_uid": 997,
         "protocol_env": "2",
     }
+    value["owner_route_v2"]["guest"]["completed_erp_baseline_sha256"] = completed_erp_baseline_fixture(value)["baseline_sha256"]
     return value
 
 
@@ -708,7 +811,8 @@ class ReleaseControllerTests(unittest.TestCase):
                 "route_epoch": core["route_epoch"],
                 "binding_test_sha256": hashlib.sha256(b"binding-test").hexdigest(),
                 "uncertain_actions": 0}},
-            "erp_dependencies": {"owner_route_v2_readback": {
+            "erp_dependencies": {"completed_erp_baseline": completed_erp_baseline_fixture(value),
+                                 "owner_route_v2_readback": {
                 "host_id": guest["host_id"], "site_id": guest["site_id"],
                 "images": plan["images"], "containers": plan["containers"],
                 "site": plan["site"], "three_image_artifacts_verified": True,
@@ -1046,11 +1150,10 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(held_proxy.count("return 503;"), 2)
         self.assertNotIn("proxy_pass", held_proxy)
         rollback = json.loads(path("erp_rollback_plan").read_text())
-        self.assertEqual(rollback["action"], "remove_new_v2_only")
-        self.assertEqual(set(rollback["restore_erp_image_roles"]),
-                         release.V2_ERP_IMAGE_ROLES)
+        self.assertEqual(rollback["action"], "retain_verified_completed_erp")
+        self.assertEqual(rollback["restore_erp_image_roles"], [])
         self.assertEqual(set(rollback["preserve_erp_container_roles"]),
-                         {"db", "redis_cache", "redis_queue", "websocket"})
+                         release.V2_ERP_CONTAINER_ROLES)
         self.assertIn(release.CORE_SERVICE, rollback["preserve_services"])
         self.assertIn("abit-erp-agentic-channel.service", rollback["preserve_services"])
         self.assertFalse(rollback["automatic_replay"])
@@ -1929,6 +2032,9 @@ class ReleaseControllerTests(unittest.TestCase):
                     "abit-erp-owner-route-v2-forwarder.service": "active",
                 }
 
+            def read_completed_erp_baseline(self, *, v2_state):
+                return receipts["erp_dependencies"]["completed_erp_baseline"]["baseline_sha256"]
+
             def read_new_v2_services(self):
                 return self.services.copy()
 
@@ -2244,6 +2350,12 @@ class ReleaseControllerTests(unittest.TestCase):
                 "manifest_sha256": digest, "commit": value["worktree"]["head"],
             }
             sign("operator_recovery", operator, "operator_recovery.json")
+            sign("erp_dependencies", {
+                "schema": "abit.dot-only.release-receipt.v1",
+                "kind": "erp_dependencies", "status": "verified",
+                "manifest_sha256": digest, "commit": value["worktree"]["head"],
+                **receipts["erp_dependencies"],
+            }, "erp_dependencies.json")
             with self.assertRaisesRegex(
                     release.ReleaseBlocked, "signed rollback evidence is incomplete"):
                 release.rollback_v2_release(
@@ -2263,6 +2375,9 @@ class ReleaseControllerTests(unittest.TestCase):
                 "delegation_source_sha256": value["release_authorization"]["signoff_policy"]["delegation_source_sha256"],
                 "independent_human_review_claimed": False,
                 "attestation_type": "v2_manual_rollback",
+                "rollback_policy": "retain_verified_completed_erp",
+                "completed_erp_baseline_sha256": receipts["erp_dependencies"]["completed_erp_baseline"]["baseline_sha256"],
+                "erp_stage_rollback_permitted": False,
                 "activation_journal_sha256": activation_sha,
                 "owner_id": core["owner_id"], "target_id": core["target_id"],
                 "expected_epoch": core["route_epoch"],
@@ -3271,18 +3386,18 @@ class ReleaseControllerTests(unittest.TestCase):
         journal.route = route
         deployed = object.__new__(transport.FixedV2DeploymentReadback)
         deployed.route = route
-        installed = object.__new__(transport.FixedV2GuestContainerReadback)
+        installed = object.__new__(transport.FixedV2CompletedERPReadback)
         installed.route = route
         installed.release_id = "ABIT-ORCH-21-fixture-12345678"
         installed.manifest_sha256 = "a" * 64
         installed.operator_sha256 = "b" * 64
         installed.preimage_sha256 = "c" * 64
         installed.release_images = {
-            "backend_worker": {"rollback_sha256": "d" * 64}}
+            "backend_worker": {"candidate_sha256": "d" * 64}}
         installed.release_containers = {
-            "backend": {"rollback_image_sha256": "e" * 64}}
+            "backend": {"candidate_image_sha256": "e" * 64}}
         deployed.guest_containers = installed
-        rollback = object.__new__(transport.FixedV2GuestImageRollback)
+        rollback = object.__new__(transport.FixedV2CompletedERPRetention)
         rollback.route = route
         rollback.installed = installed
         stopper = object.__new__(transport.FixedV2NewServiceStopper)
@@ -3325,11 +3440,11 @@ class ReleaseControllerTests(unittest.TestCase):
              patch.object(journal, "read_guest_post_journal_rows",
                           return_value={"rows_sha256": "f" * 64,
                                         "row_counts": snapshot["row_counts"]}), \
-             patch.object(rollback, "read_restored", return_value={
-                 "preimage_sha256": "c" * 64}) as restored, \
-             patch.object(rollback, "restore_erp_images",
+             patch.object(rollback, "read_retained", return_value={
+                 "baseline_sha256": "c" * 64}) as restored, \
+             patch.object(rollback, "verify_retained_erp_baseline",
                           return_value=True) as restore:
-            self.assertTrue(actions.restore_erp_images(
+            self.assertTrue(actions.verify_retained_erp_baseline(
                 installed.release_images))
             restore.assert_called_once_with(installed.release_images)
             observed = actions.read_v2_rollback_state()
@@ -4198,6 +4313,7 @@ class ReleaseControllerTests(unittest.TestCase):
                 "delegation_source_sha256": policy["delegation_source_sha256"],
                 "independent_human_review_claimed": False,
             }
+            fields_by_kind["erp_dependencies"]["completed_erp_baseline"] = completed_erp_baseline_fixture(value)
             fields_by_kind["independent_review"] = {
                 "reviewer_id": policy["operator_id"],
                 "implementer_id": policy["operator_id"],
@@ -5245,6 +5361,409 @@ class ReleaseControllerTests(unittest.TestCase):
         self.assertEqual(len(applier.applied), 1)
 
 
+
+class CompletedERPBaselineTests(unittest.TestCase):
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location(
+            "completed_erp_baseline_test", SOURCE.with_name("completed_erp_baseline.py"))
+        self.helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.helper)
+        self.manifest = v2_manifest()
+        self.authority = completed_erp_baseline_fixture(self.manifest)
+
+    def validate(self, value, **kwargs):
+        plan = self.manifest["owner_route_v2"]
+        return self.helper.validate(
+            value, release_id=self.manifest["release_id"],
+            erp_stage_release_id=plan["guest"]["erp_stage_release_id"],
+            site_id=self.manifest["native_erp_site_id"],
+            deployed_app_commit=self.manifest["native_erp_deployment"]["app_commit"],
+            guest_manifest_sha256=plan["guest"]["operator_manifest_sha256"],
+            guest_operator_sha256=plan["guest"]["operator_sha256"],
+            source_sha256=plan["source_sha256"], **kwargs)
+
+    def test_signed_contract_rejects_missing_lineage_drift_and_false_completion(self):
+        authority = self.authority
+        self.assertEqual(self.validate(authority), authority)
+        for mutate in (
+            lambda v: v.pop("history"),
+            lambda v: v["history"].pop("completion_host_journal"),
+            lambda v: v["history"]["stage_manifest"].update(name="../outside"),
+            lambda v: v.update(rollback_policy="restore_images"),
+            lambda v: v.update(completion_request_sha256="0" * 64),
+            lambda v: v["baseline"]["lineage_sha256"].update(install_intent="not-a-hash"),
+            lambda v: v["baseline"]["container_roles"]["db"].update(running=False),
+            lambda v: v["baseline"]["metadata_preservation"].update(protected_row_count=78),
+            lambda v: v["baseline"]["native_runtime"].update(native_runtime_verified=False),
+        ):
+            with self.subTest(mutate=mutate):
+                changed = copy.deepcopy(authority)
+                mutate(changed)
+                # A valid digest must not make an invalid claim acceptable.
+                if "baseline" in changed:
+                    changed["baseline_sha256"] = self.helper.digest(changed["baseline"])
+                with self.assertRaises(self.helper.BaselineDenied):
+                    self.validate(changed)
+
+    def test_preparation_requires_fresh_signed_observation_acceptance_keeps_history(self):
+        authority = self.authority
+        captured = authority["observed_at_unix"]
+        self.validate(authority, now=captured, require_fresh=True)
+        for now in (captured + 301, captured - 31):
+            with self.assertRaisesRegex(self.helper.BaselineDenied, "stale or future"):
+                self.validate(authority, now=now, require_fresh=True)
+        self.validate(authority, now=captured + 100000, require_fresh=False)
+
+    def test_live_observation_requires_challenge_exact_baseline_phase_and_no_mutation(self):
+        authority = self.authority
+        observation = {
+            "schema": self.helper.OBSERVATION_SCHEMA,
+            "release_id": authority["release_id"], "challenge": "a" * 64,
+            "observed_at_unix": authority["observed_at_unix"],
+            "baseline": copy.deepcopy(authority["baseline"]),
+            "baseline_sha256": authority["baseline_sha256"],
+            "v2_state": "active", "read_only": True, "journals_unchanged": True,
+            "mutation_performed": False, "erp_stage_retained": True,
+            "liveness": completed_liveness_fixture(authority),
+        }
+        self.helper.validate_observation(observation, authority, challenge="a" * 64, v2_state="active")
+        for key, changed in (
+            ("challenge", "b" * 64), ("v2_state", "inactive"),
+            ("journals_unchanged", False), ("mutation_performed", True),
+            ("observed_at_unix", authority["observed_at_unix"] - 301),
+            ("baseline", {**authority["baseline"], "guard_backup": {}}),
+        ):
+            with self.subTest(key=key):
+                with self.assertRaises(self.helper.BaselineDenied):
+                    self.helper.validate_observation(
+                        {**observation, key: changed}, authority,
+                        challenge="a" * 64, v2_state="active")
+
+    def history_fixture(self):
+        authority = copy.deepcopy(self.authority)
+        h = self.helper.digest
+        stage_id = authority["erp_stage_release_id"]
+        stage_command, recovery_command, completion_command = "stage-fixture", "recovery-fixture", "completion-fixture"
+        lineage = authority["baseline"]["lineage_sha256"]
+        original = {
+            **authority["completion_request"]["prior_recovery_request"],
+            "recovery_command_id": recovery_command,
+            "release_id": stage_id, "original_command_id": stage_command,
+            "original_guest_manifest_sha256": authority["guest_manifest_sha256"],
+            "original_operator_sha256": authority["guest_operator_sha256"],
+            "original_stage_intent_sha256": lineage["stage_intent"],
+            "original_install_intent_sha256": lineage["install_intent"],
+        }
+        stage = {
+            "schema": "abit.orch21.erp-stage.v1", "release_id": stage_id,
+            "command_id": stage_command, "native_erp_site_id": authority["site_id"],
+            "guest_manifest_sha256": authority["guest_manifest_sha256"],
+            "native_erp_deployment": {"app_commit": authority["deployed_app_commit"]},
+            "source_sha256": {"erp_eight_operator": authority["guest_operator_sha256"]},
+            "worktree": {"head": "1"*40},
+        }
+        files = {"stage_manifest": self.helper.canonical(stage)}
+        def journal(manifest_sha, commit, prefix, key, command):
+            rows = [{"phase": "opened", "manifest_sha256": manifest_sha,
+                     "commit": commit, "release_id": stage_id, "at_ns": 1}]
+            rows.extend({"phase": prefix + suffix, key: command, "at_ns": i}
+                        for i, suffix in enumerate(("authorized", "intent"), 2))
+            return b"".join(self.helper.canonical(row) + b"\n" for row in rows)
+        files["stage_host_journal"] = journal(
+            hashlib.sha256(files["stage_manifest"]).hexdigest(), "1"*40,
+            "erp_stage_", "command_id", stage_command)
+        files["recovery_host_journal"] = journal(
+            "2"*64, "2"*40, "recovery_", "recovery_command_id", recovery_command)
+        files["completion_host_journal"] = journal(
+            "3"*64, "3"*40, "completion_", "completion_command_id", completion_command)
+        request = {
+            **authority["completion_request"],
+            "release_id": stage_id, "original_stage_command_id": stage_command,
+            "prior_recovery_command_id": recovery_command,
+            "completion_command_id": completion_command,
+            "prior_recovery_manifest_sha256": "2"*64,
+            "prior_recovery_intent_sha256": lineage["recovery_intent"],
+            "prior_recovery_host_journal_sha256": hashlib.sha256(files["recovery_host_journal"]).hexdigest(),
+            "prior_recovery_request": original, "prior_recovery_request_sha256": h(original),
+        }
+        authority["completion_request"] = request
+        authority["completion_request_sha256"] = h(request)
+        certificate = {
+            "schema": "abit.orch21.erp-frontend-hostconfig-normalization.v1",
+            "completion_request_sha256": h(request),
+            "completion_intent_sha256": lineage["completion_intent"],
+            "completion_journal_sha256": hashlib.sha256(files["completion_host_journal"]).hexdigest(),
+            "completion_manifest_sha256": "3"*64,
+            "current_host_sha256": authority["baseline"]["container_roles"]["frontend"]["host_sha256"],
+            "field": "HostConfig.OomKillDisable", "observed_value": None, "comparison_value": False,
+        }
+        files["normalization_certificate"] = self.helper.canonical(certificate)
+        raw_guest = {
+            "completion_confirmed": True,
+            "request_sha256": h(request),
+            "completion_intent_sha256": lineage["completion_intent"],
+            "detail": copy.deepcopy(authority["baseline"]),
+        }
+        result = {
+            "schema": "abit.orch21.erp-completion-readonly-reconciliation.result.v1",
+            "purpose": "reconcile_erp_frontend_readonly", "read_only": True,
+            "status": "verified", "release_id": stage_id,
+            "guest_completion_confirmed": True, "reconciliation_verified": True,
+            "postdeployment_verified": True,
+            **{key: False for key in (
+                "original_stage_confirmed", "prior_recovery_confirmed",
+                "original_completion_acknowledged", "mutation_performed",
+                "original_journals_modified", "v2_activation_performed",
+                "production_acceptance_proven", "automatic_retry_permitted",
+                "mutation_dispatched", "mutation_outcome_unknown", "prefix_replayed", "migration_replayed")},
+            "historical_journal_sha256": certificate["completion_journal_sha256"],
+            "historical_request_sha256": h(request),
+            "historical_manifest_sha256": "3"*64, "historical_commit": "3"*40,
+            "normalization_certificate_sha256": hashlib.sha256(files["normalization_certificate"]).hexdigest(),
+            "guest_receipt": raw_guest, "guest_receipt_sha256": h(raw_guest),
+        }
+        files["reconciliation_result"] = self.helper.canonical(result)
+        authority["history"] = {name: {
+            "name": name + ".fixture.json", "sha256": hashlib.sha256(raw).hexdigest()}
+            for name, raw in files.items()}
+        by_name = {authority["history"][name]["name"]: raw for name, raw in files.items()}
+        return authority, by_name, result
+
+    def test_historical_reconciliation_cannot_be_relabelled_or_normalized_in_place(self):
+        authority, files, result = self.history_fixture()
+        before = copy.deepcopy(files)
+        self.assertEqual(self.helper.verify_history(authority, files.__getitem__),
+                         authority["baseline_sha256"])
+        self.assertEqual(files, before)
+        changed = copy.deepcopy(authority)
+        changed["history"]["stage_host_journal"]["sha256"] = "0" * 64
+        with self.assertRaisesRegex(self.helper.BaselineDenied, "artifact changed"):
+            self.helper.verify_history(changed, files.__getitem__)
+        # Even newly bound bytes cannot claim that the uncertain original was confirmed.
+        result["original_stage_confirmed"] = True
+        raw = self.helper.canonical(result)
+        files[authority["history"]["reconciliation_result"]["name"]] = raw
+        authority["history"]["reconciliation_result"]["sha256"] = hashlib.sha256(raw).hexdigest()
+        with self.assertRaisesRegex(self.helper.BaselineDenied, "preserved reconciliation"):
+            self.helper.verify_history(authority, files.__getitem__)
+
+
+
+    def test_live_observation_rejects_identity_queue_and_freshness_drift(self):
+        authority = self.authority
+        observed = int(time.time())
+        fixture = {
+            "schema": self.helper.OBSERVATION_SCHEMA,
+            "release_id": authority["release_id"], "challenge": "a" * 64,
+            "observed_at_unix": observed,
+            "baseline": copy.deepcopy(authority["baseline"]),
+            "baseline_sha256": authority["baseline_sha256"], "v2_state": "active",
+            "read_only": True, "journals_unchanged": True, "mutation_performed": False,
+            "erp_stage_retained": True, "liveness": completed_liveness_fixture(authority),
+        }
+        for section, key, value in (
+                ("authenticated_identity", "ready", False),
+                ("authenticated_identity", "status_code", True),
+                ("authenticated_identity", "site", "wrong.example"),
+                ("authenticated_identity", "service_user", "Administrator"),
+                ("authenticated_identity", "native_uid", 0),
+                ("authenticated_identity", "response_sha256", "bad"),
+                ("native_governance", "site_id", "wrong.example"),
+                ("native_governance", "deployed_app_commit", "0" * 40),
+                ("native_governance", "queue_name", "default"),
+                ("native_governance", "worker_count", 0),
+                ("native_governance", "worker_count", True),
+                ("native_governance", "queue_timeout_seconds", 599),
+                ("native_governance", "request_queue_registered", False),
+                ("native_governance", "worker_subscription_verified", False),
+                ("native_governance", "worker_heartbeat_verified", False),
+                ("native_governance", "queue_config_sha256", "invalid"),
+                ("native_governance", "worker_readback_sha256", "invalid"),
+                ("native_governance", "worker_observed_at_unix", observed - 301),
+                ("native_governance", "worker_observed_at_unix", observed + 31)):
+            changed = copy.deepcopy(fixture)
+            changed["liveness"][section][key] = value
+            with self.subTest(section=section, key=key, value=value):
+                with self.assertRaises(self.helper.BaselineDenied):
+                    self.helper.validate_observation(
+                        changed, authority, challenge="a" * 64, v2_state="active", now=observed)
+        for timestamp in (observed - 301, observed + 31):
+            with self.assertRaises(self.helper.BaselineDenied):
+                self.helper.validate_observation(
+                    {**fixture, "observed_at_unix": timestamp}, authority,
+                    challenge="a" * 64, v2_state="active", now=observed)
+
+    def test_original_seventeen_field_request_keeps_expired_authorization(self):
+        request = completed_request_fixture()
+        self.assertEqual(len(request), 17)
+        self.assertEqual(self.helper.digest(request),
+                         "0b692d671463566a07649bf40ce2ee8c58e49bee46af7fc384ae2fbdb6dda073")
+        path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_completion_operator"]
+        spec = importlib.util.spec_from_file_location("historical_completion_shape_test", path)
+        operator = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(operator)
+        # Shape/identity validation is read-only; it never renews the original mutation lease.
+        operator.validate_request(request)
+        self.assertEqual(request["authorization_expires_at_unix"], 1796490464)
+        authority = copy.deepcopy(self.authority)
+        authority["erp_stage_release_id"] = request["release_id"]
+        authority["completion_request"] = request
+        authority["completion_request_sha256"] = self.helper.digest(request)
+        self.helper.validate(
+            authority, release_id=authority["release_id"],
+            erp_stage_release_id=request["release_id"], site_id=authority["site_id"],
+            deployed_app_commit=authority["deployed_app_commit"],
+            guest_manifest_sha256=authority["guest_manifest_sha256"],
+            guest_operator_sha256=authority["guest_operator_sha256"],
+            source_sha256=self.manifest["owner_route_v2"]["source_sha256"],
+            now=1796590464, require_fresh=False)
+        for key in ("authorization_sha256", "authorization_expires_at_unix"):
+            changed = copy.deepcopy(request)
+            del changed[key]
+            with self.assertRaisesRegex(operator.CheckFailure, "REQUEST_SHAPE"):
+                operator.validate_request(changed)
+        renewed = {**request, "authorization_expires_at_unix": 1796590464}
+        self.assertNotEqual(self.helper.digest(renewed), authority["completion_request_sha256"])
+
+    def test_guest_observer_uses_only_read_methods_and_preserves_all_intents(self):
+        from contextlib import nullcontext
+
+        helper = self.helper
+        authority = copy.deepcopy(self.authority)
+        baseline = authority["baseline"]
+        units = tuple(baseline["legacy_unit_files_sha256"])
+        evidence = {key: ("original-" + key).encode() for key in helper.LINEAGE_KEYS}
+        lineage = {key: hashlib.sha256(raw).hexdigest() for key, raw in evidence.items()}
+        baseline["lineage_sha256"] = lineage
+        unit_raw = b"fixed legacy unit fixture"
+        unit_sha = hashlib.sha256(unit_raw).hexdigest()
+        baseline["legacy_unit_files_sha256"] = {name: unit_sha for name in units}
+        authority["baseline_sha256"] = helper.digest(baseline)
+        reads = []
+        mutation = lambda *a, **k: (_ for _ in ()).throw(AssertionError("mutation forbidden"))
+
+        def regular(path, **kwargs):
+            name = str(path)
+            if name in evidence:
+                reads.append(name)
+                return evidence[name], types.SimpleNamespace(st_gid=0)
+            return unit_raw, types.SimpleNamespace(st_gid=0)
+
+        prior = types.SimpleNamespace(
+            OPERATOR_PATH="operator", MANIFEST_PATH="guest_manifest",
+            STAGE_PATH="stage_intent", INSTALL_PATH="install_intent",
+            RECOVERY_PATH="recovery_intent", UNITS=units, V2="v2.service",
+            PREFIX="/fixture/", MANIFEST_SHA="a"*64, OPERATOR_SHA="b"*64,
+            GUARD_BACKUP=baseline["guard_backup"], regular=regular)
+        op = types.SimpleNamespace(
+            STAGE_UNIT_DIR=Path("/fixture/units"),
+            _stage_render_unit=lambda *args: unit_raw,
+            _stage_supervisor_readback=lambda files: reads.append("supervisor"),
+            runtime_read=lambda *args: reads.append("runtime"),
+            rollback=mutation, stage_rollback=mutation, atomic_intent=mutation)
+        basis = types.SimpleNamespace(
+            op=op, plan={"legacy_channel": {"unit_preimages": {u: unit_sha for u in units}}},
+            stage_intent={"unit_sha256": {u: unit_sha for u in units}},
+            manifest={"containers": {"backend": {"id": "old-backend"}}},
+            images=baseline["image_roles"],
+            no_original_process=lambda: reads.append("no-original-process"),
+            containers=lambda **kwargs: (baseline["container_roles"],
+                                         baseline["retained_original_app_containers"]),
+            unit_state=lambda name: {
+                "ActiveState": "active", "SubState": "running", "MainPID": "1"},
+            guard_and_files=lambda **kwargs: reads.append("corrected-guard"),
+            configs=lambda **kwargs: baseline["site_config_sha256"],
+            guard_proof=lambda: baseline["native_runtime"],
+            metadata_and_source=lambda **kwargs:
+                (baseline["metadata_preservation"], baseline["source_inventory"]),
+            http_and_governance=lambda: tuple(completed_liveness_fixture(authority).values()),
+            effect=mutation, target_write=mutation, finish=mutation)
+        runtime = types.SimpleNamespace(
+            basis=basis, prior=prior, lock=lambda: nullcontext(),
+            bind_predecessor=lambda: reads.append("bound-historical"),
+            completed=lambda: reads.append("confirmed-completion"),
+            effect=mutation, proof=mutation, start_frontend=mutation, write_intent=mutation)
+        module = types.ModuleType("read_only_fixture")
+        module.Runtime = lambda request, recovery_source: runtime
+        module.validate_request = lambda request: None
+        module.INTENT_PATH = "completion_intent"
+        module.NEW_IDS = {"backend": "completed-backend"}
+        completion_source = b"# isolated read-only runtime is supplied by fixture\n"
+        recovery_source = b"isolated predecessor fixture"
+        authority["completion_operator_sha256"] = hashlib.sha256(completion_source).hexdigest()
+        authority["recovery_operator_sha256"] = hashlib.sha256(recovery_source).hexdigest()
+        before = copy.deepcopy(evidence)
+        with patch.object(helper.types, "ModuleType", return_value=module):
+            observed = helper.observe(
+                authority, challenge="a"*64, v2_state="active",
+                completion_source=completion_source, recovery_source=recovery_source)
+            self.assertEqual(observed["baseline"], baseline)
+            self.assertTrue(observed["journals_unchanged"])
+            self.assertFalse(observed["mutation_performed"])
+            self.assertEqual(reads.count("stage_intent"), 2)
+            self.assertEqual(reads.count("install_intent"), 2)
+            with self.assertRaisesRegex(helper.BaselineDenied, "release phase"):
+                helper.observe(
+                    authority, challenge="a"*64, v2_state="inactive",
+                    completion_source=completion_source, recovery_source=recovery_source)
+        self.assertEqual(evidence, before)
+
+    def test_final_baseline_is_pinned_in_manifest_not_replaceable_by_new_receipt(self):
+        value = self.manifest
+        authority = self.authority
+        self.assertEqual(release._v2_completed_erp_baseline(
+            {"completed_erp_baseline": authority}, value), authority)
+        changed = copy.deepcopy(authority)
+        changed["baseline"]["guard_backup"] = {"different": True}
+        changed["baseline_sha256"] = self.helper.digest(changed["baseline"])
+        with self.assertRaisesRegex(release.ReleaseBlocked, "signed release plan"):
+            release._v2_completed_erp_baseline({"completed_erp_baseline": changed}, value)
+
+
+    def test_final_release_identity_is_distinct_from_historical_erp_stage(self):
+        historical = self.authority["erp_stage_release_id"]
+        self.manifest["release_id"] = "ABIT-ORCH-21-final-fixture-20261207"
+        self.authority["release_id"] = self.manifest["release_id"]
+        self.assertEqual(self.validate(self.authority)["erp_stage_release_id"], historical)
+        changed = copy.deepcopy(self.authority)
+        changed["completion_request"]["release_id"] = self.manifest["release_id"]
+        changed["completion_request_sha256"] = self.helper.digest(changed["completion_request"])
+        with self.assertRaisesRegex(self.helper.BaselineDenied, "historical completion request"):
+            self.validate(changed)
+
+    def test_unrelated_rehashed_historical_manifest_cannot_replace_the_stage(self):
+        authority, files, result = self.history_fixture()
+        name = authority["history"]["stage_manifest"]["name"]
+        stage = json.loads(files[name])
+        stage["command_id"] = "unrelated-stage"
+        files[name] = self.helper.canonical(stage)
+        authority["history"]["stage_manifest"]["sha256"] = hashlib.sha256(files[name]).hexdigest()
+        with self.assertRaisesRegex(self.helper.BaselineDenied, "stage/request lineage"):
+            self.helper.verify_history(authority, files.__getitem__)
+
+    def test_retention_adapter_rejects_raw_image_rollback_and_has_no_restore_effect(self):
+        spec = importlib.util.spec_from_file_location(
+            "completed_retention_test", SOURCE.with_name("v2_operator_transport.py"))
+        transport = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(transport)
+        route = object.__new__(transport.FixedV2OperatorCommandRoute)
+        raw = object.__new__(transport.FixedV2GuestContainerReadback)
+        raw.route = route
+        with self.assertRaisesRegex(transport.OperatorRouteDenied, "fixed baseline reader"):
+            transport.FixedV2CompletedERPRetention(route=route, installed=raw)
+        installed = object.__new__(transport.FixedV2CompletedERPReadback)
+        installed.route = route
+        installed.release_images = {"candidate": "fixture"}
+        retention = transport.FixedV2CompletedERPRetention(route=route, installed=installed)
+        with patch.object(installed, "read_retained", return_value={"baseline_sha256": "a"*64}) as read, \
+             patch.object(route, "guest_operator", side_effect=AssertionError("raw operator forbidden")):
+            self.assertTrue(retention.verify_retained_erp_baseline(installed.release_images))
+            read.assert_called_once_with()
+            with self.assertRaisesRegex(transport.OperatorRouteDenied, "image plan"):
+                retention.verify_retained_erp_baseline({"different": "image"})
+            self.assertFalse(hasattr(retention, "restore_erp_images"))
+
+
 class GuestChannelTLSTests(unittest.TestCase):
     def test_private_wss_requires_exact_ca_client_and_key_custody(self):
         client_path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["erp_client"]
@@ -5354,6 +5873,412 @@ class GuestBridgeForwarderTests(unittest.TestCase):
                 await backend.wait_closed()
 
         asyncio.run(exercise())
+
+
+
+class SignedCanaryPhasesTests(unittest.TestCase):
+    """Synthetic isolated permits; never operational evidence or a real provider call."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.manifest = v2_manifest()
+        self.commit = self.manifest["worktree"]["head"]
+        self.digest = "b" * 64
+        self.now = int(time.time())
+        self.key = Ed25519PrivateKey.generate()
+        self.public = self.key.public_key().public_bytes(
+            Encoding.PEM, PublicFormat.SubjectPublicKeyInfo)
+        self.public_path = self.root / "release-approval.pem"
+        self.public_path.write_bytes(self.public)
+        for name, filename in (
+                ("phases", "v2_canary_release.py"),
+                ("transport", "v2_operator_transport.py")):
+            spec = importlib.util.spec_from_file_location("canary_" + name + "_fixture", SOURCE.with_name(filename))
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            setattr(self, name, module)
+        name = "isolated_signed_canary_policy_fixture"
+        path = SOURCE.parents[2] / release.V2_SOURCE_PATHS["core_canary_policy"]
+        spec = importlib.util.spec_from_file_location(name, path)
+        self.policy = importlib.util.module_from_spec(spec)
+        previous = sys.modules.get(name)
+        sys.modules[name] = self.policy
+        self.addCleanup(lambda: sys.modules.__setitem__(name, previous)
+                        if previous is not None else sys.modules.pop(name, None))
+        spec.loader.exec_module(self.policy)
+        self.policy.PUBLIC_KEY_SHA256 = hashlib.sha256(self.public).hexdigest()
+        self.runtime_files = {
+            relative: hashlib.sha256(relative.encode()).hexdigest()
+            for relative in self.policy.RUNTIME_FILES}
+        self.enrollment, self.enrollment_raw = self.make_permit("enrollment")
+        self.execution, self.execution_raw = self.make_permit("execution")
+
+    def make_permit(self, phase):
+        module = self.policy
+        task = {
+            "task_id": "TASK-fixture-1", "task_revision": "c" * 64,
+            "source_modified": "2026-12-07 02:00:00.000001",
+            "agent_id": "pm-fixture", "erp_user": "ai-projects@abitcons.com",
+            "adoption_id": "adoption-fixture", "work_packet_sha256": "d" * 64,
+            "content_sha256": "e" * 64,
+        }
+        task["invocation_id"] = "agov-adoption-" + module.digest([
+            module.APPROVED_PROJECT_ID, task["task_id"], task["task_revision"], task["adoption_id"]
+        ])[:48]
+        transition = {
+            "actor": module.APPROVED_ACTOR,
+            "project_revision": "2026-12-07 01:59:00.000001",
+            "srs_sha256": "f" * 64,
+        }
+        if phase == "enrollment":
+            transition["inert_task"] = {
+                key: task[key] for key in ("task_id", "task_revision", "source_modified")}
+        else:
+            transition.update(command_id="actual-supported-idempotency-key", control_sequence=1)
+        value = {
+            "schema_version": 1, "policy_version": module.POLICY_VERSION,
+            "purpose": module.ENROLLMENT_PURPOSE if phase == "enrollment" else module.EXECUTION_PURPOSE,
+            "release_id": self.manifest["release_id"], "source_commit": self.commit,
+            "manifest_sha256": self.digest, "runtime_files": self.runtime_files,
+            "enforcement_sha256": module.digest(self.runtime_files),
+            "owner_id": module.APPROVED_OWNER_ID, "project_id": module.APPROVED_PROJECT_ID,
+            "target_id": module.APPROVED_TARGET_ID, "route_epoch": module.APPROVED_ROUTE_EPOCH,
+            "issued_at": self.now - 10, "expires_at": self.now + 500,
+            "event": None, "transition": transition,
+            "task": None if phase == "enrollment" else task,
+            "allowed_operations": [] if phase == "enrollment" else ["context.confirm", "context.read"],
+            "max_original_invocations": 0 if phase == "enrollment" else 1,
+            "allow_successors": False,
+        }
+        raw = module.canonical({
+            "permit": value,
+            "signature": base64.b64encode(self.key.sign(module.canonical(value))).decode(),
+        })
+        verified = module.verify_permit_bytes(
+            raw, self.public, runtime_files=self.runtime_files, now=self.now,
+            expected_release_id=self.manifest["release_id"],
+            expected_source_commit=self.commit, expected_manifest_sha256=self.digest)
+        return verified, raw
+
+    def context(self, phase="enrollment"):
+        permit, raw = ((self.enrollment, self.enrollment_raw)
+                       if phase == "enrollment" else (self.execution, self.execution_raw))
+        return {
+            "manifest": self.manifest, "digest": self.digest, "commit": self.commit,
+            "receipts_dir": self.root, "trust_dir": self.root, "phase": phase,
+            "policy": self.policy, "runtime_files": self.runtime_files,
+            "permit": permit, "permit_raw": raw,
+            "enrollment": self.enrollment, "enrollment_raw": self.enrollment_raw,
+            "approval_sha256": "1" * 64,
+            "approval": {"approved_at_unix": self.now - 5, "expires_at_unix": self.now + 500},
+            "previous_permit_sha256": None if phase == "enrollment" else self.enrollment.envelope_sha256,
+            "activation_journal_sha256": None if phase == "enrollment" else "2" * 64,
+            "execution_time": self.now,
+        }
+
+    def approval(self):
+        policy = self.manifest["release_authorization"]["signoff_policy"]
+        return {
+            "schema": "abit.dot-only.release-receipt.v1", "kind": "release_approval",
+            "status": "approved", "manifest_sha256": self.digest, "commit": self.commit,
+            "release_id": self.manifest["release_id"],
+            "attestation_type": "v2_canary_enrollment_approval",
+            "purpose": "abit.owner-route.canary.enrollment-approval.v1",
+            "approved_by": policy["operator_id"], "approved_at_unix": self.now - 5,
+            "expires_at_unix": self.now + 500, "signoff_mode": policy["mode"],
+            "delegation_source_sha256": policy["delegation_source_sha256"],
+            "independent_human_review_claimed": False,
+            "evidence_envelope_sha256": {kind: "7" * 64 for kind in self.phases.STATIC_ROLES},
+            "permit_sha256": self.enrollment.envelope_sha256,
+            "previous_approval_sha256": None, "activation_journal_sha256": None,
+            "phase_journal_sha256": {}, "original_request_replayed": False,
+        }
+
+    def write_approval(self, value, *, signature=None):
+        path = self.phases._path(self.root, self.manifest, "enrollment", "-approval.json")
+        signature = signature or self.key.sign(release.canonical_json(value))
+        path.write_bytes(release.canonical_json({
+            "receipt": value, "signature": base64.b64encode(signature).decode()}))
+        return path
+
+    def verify_approval(self):
+        with patch.object(release, "_trusted_key", return_value=self.public_path):
+            return self.phases._approval(
+                release, self.root, self.root, self.manifest, self.digest, self.commit,
+                "enrollment", evidence={kind: "7" * 64 for kind in self.phases.STATIC_ROLES},
+                permit_sha256=self.enrollment.envelope_sha256,
+                previous_approval_sha256=None, activation_journal_sha256=None,
+                phase_journals={}, at=self.now)
+
+    def test_phase_approval_is_signed_purpose_bound_fresh_and_immutable(self):
+        original = self.approval()
+        path = self.write_approval(original)
+        original_bytes = path.read_bytes()
+        self.assertEqual(self.verify_approval()[0], original)
+        for changes in (
+                {"purpose": "abit.owner-route.canary.acceptance-approval.v1"},
+                {"permit_sha256": "0" * 64}, {"previous_approval_sha256": "1" * 64},
+                {"expires_at_unix": self.now}, {"approved_at_unix": self.now + 1},
+                {"expires_at_unix": self.now + 4000},
+                {"original_request_replayed": True},
+                {"evidence_envelope_sha256": {}},
+                {"independent_human_review_claimed": True},
+                {"extra_authority": "unbounded"}):
+            with self.subTest(changes=changes):
+                self.write_approval({**original, **changes})
+                with self.assertRaises((ValueError, release.ReleaseBlocked)):
+                    self.verify_approval()
+        # Modifying a previously signed claim does not preserve the signature.
+        self.write_approval({**original, "permit_sha256": "0" * 64},
+                            signature=self.key.sign(release.canonical_json(original)))
+        with self.assertRaises(ValueError):
+            self.verify_approval()
+        path.write_bytes(original_bytes)
+        self.assertEqual(self.verify_approval()[0], original)
+
+    def test_controller_rejects_wrong_release_or_swapped_signed_permit(self):
+        path = self.phases._path(self.root, self.manifest, "enrollment", "-permit.json")
+        path.write_bytes(self.enrollment_raw)
+        with patch.object(release, "_trusted_key", return_value=self.public_path):
+            actual, raw, public = self.phases._permit(
+                release, self.root, self.root, self.manifest, self.digest, self.commit,
+                self.policy, self.runtime_files, "enrollment", self.now)
+            self.assertEqual(actual.envelope_sha256, self.enrollment.envelope_sha256)
+            with self.assertRaises(release.ReleaseBlocked):
+                self.phases._permit(
+                    release, self.root, self.root, self.manifest, "0" * 64, self.commit,
+                    self.policy, self.runtime_files, "enrollment", self.now)
+            path.write_bytes(self.execution_raw)
+            with self.assertRaisesRegex(release.ReleaseBlocked, "purpose differs"):
+                self.phases._permit(
+                    release, self.root, self.root, self.manifest, self.digest, self.commit,
+                    self.policy, self.runtime_files, "enrollment", self.now)
+
+    def test_missing_actual_job_receipts_can_never_satisfy_final_acceptance(self):
+        harness = ReleaseControllerTests()
+        harness.setUp()
+        self.addCleanup(harness.doCleanups)
+        trust, private, pins = harness.pinned_trust()
+        receipts = harness.root / "receipts"
+        receipts.mkdir()
+        harness.signed_pre_release_receipts(self.manifest, self.digest, receipts, private)
+        for name in ("dot_scope", "mcp_action", "release_approval"):
+            (receipts / (name + ".json")).unlink()
+        with patch.object(release, "APPROVED_TRUST_DIR", trust), \
+             patch.object(release, "APPROVED_TRUST_OWNER_UID", os.getuid()), \
+             patch.dict(release.APPROVED_RECEIPT_KEY_SHA256, pins, clear=True), \
+             patch.object(self.phases, "policy", return_value=(self.policy, self.runtime_files)):
+            # Separate phase authority is still mandatory: static evidence alone cannot enroll.
+            with self.assertRaises((OSError, release.ReleaseBlocked)):
+                self.phases.evidence(
+                    release, self.manifest, self.digest, receipts, trust, self.root,
+                    self.commit, phase="enrollment")
+            with self.assertRaises(release.ReleaseBlocked):
+                self.phases.evidence(
+                    release, self.manifest, self.digest, receipts, trust, self.root,
+                    self.commit, phase="acceptance")
+            strict, blockers = release._verify_required_receipts(
+                self.manifest, self.digest, receipts, trust, self.commit)
+            self.assertTrue(blockers)
+            self.assertNotIn("dot_scope", strict)
+            self.assertNotIn("mcp_action", strict)
+
+    def test_unknown_install_is_preserved_and_never_repeated(self):
+        context = self.context()
+        core = self.manifest["owner_route_v2"]["core"]
+        count = []
+        def lose_ack(raw, **kwargs):
+            count.append(raw)
+            raise TimeoutError("original effect may have committed")
+        actions = types.SimpleNamespace(
+            read_owner_route=lambda: {
+                "owner": core["owner_id"], "connection_hash": core["connection_hash"],
+                "target_id": core["target_id"], "key_sha256": core["trust"]["signing_public_sha256"],
+                "epoch": core["held_route_epoch"], "state": "held"},
+            install_canary_policy=lose_ack)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "no retry"):
+            self.phases.install_phase(release, context, actions)
+        path = self.phases._path(self.root, self.manifest, "enrollment", ".journal.jsonl")
+        saved = path.read_bytes()
+        self.assertIn(b"held_for_operator_reconciliation", saved)
+        with self.assertRaises((FileExistsError, release.ReleaseBlocked)):
+            self.phases.install_phase(release, context, actions)
+        self.assertEqual(len(count), 1)
+        self.assertEqual(path.read_bytes(), saved)
+        with self.assertRaisesRegex(release.ReleaseBlocked, "incomplete or uncertain"):
+            self.phases._journal_entries(
+                release, self.root, self.manifest, self.digest, self.commit, "enrollment")
+
+    def test_successful_policy_install_keeps_original_intent_and_exact_journal(self):
+        context = self.context()
+        core = self.manifest["owner_route_v2"]["core"]
+        state = self.phases._policy_state(release, context, self.enrollment)
+        intent = self.phases._install_intent(release, context, self.enrollment, None)
+        raw_intent = release.canonical_json(intent) + b"\n"
+        def install(raw, **kwargs):
+            self.assertEqual(raw, self.enrollment_raw)
+            path = self.phases._path(self.root, self.manifest, "enrollment", ".install-intent.json")
+            path.write_bytes(raw_intent)
+            path.chmod(0o600)
+            return {**state, "install_intent_sha256": release.sha256_bytes(raw_intent)}
+        actions = types.SimpleNamespace(
+            read_owner_route=lambda: {
+                "owner": core["owner_id"], "connection_hash": core["connection_hash"],
+                "target_id": core["target_id"], "key_sha256": core["trust"]["signing_public_sha256"],
+                "epoch": core["held_route_epoch"], "state": "held"},
+            install_canary_policy=install, read_canary_policy=lambda **kwargs: state)
+        result = self.phases.install_phase(release, context, actions)
+        self.assertTrue(result["acceptance_pending"])
+        rows, digest = self.phases._journal_entries(
+            release, self.root, self.manifest, self.digest, self.commit, "enrollment")
+        self.phases._verify_phase_journal(
+            release, context, rows, self.enrollment, context["approval"],
+            context["approval_sha256"], None, None)
+        wrong = copy.deepcopy(rows)
+        wrong[3]["install_intent_sha256"] = "0" * 64
+        with self.assertRaises(release.ReleaseBlocked):
+            self.phases._verify_phase_journal(
+                release, context, wrong, self.enrollment, context["approval"],
+                context["approval_sha256"], None, None)
+
+    def acceptance_fixture(self):
+        context = self.context("acceptance")
+        task = self.execution.data["task"]
+        enrollment_event = {"event_id": "erp-" + "1" * 64, "sha256": "2" * 64}
+        execution_event = {"event_id": "erp-" + "3" * 64, "sha256": "4" * 64}
+        context["enrollment_readback"] = {
+            "enrollment_event": enrollment_event, "enrollment_pin_readback_sha256": "5" * 64}
+        shared = {
+            "canary_permit_sha256": self.execution.envelope_sha256,
+            "canary_enforcement_sha256": self.execution.enforcement_sha256,
+            "task_id": task["task_id"], "task_revision": task["task_revision"],
+            "work_packet_sha256": task["work_packet_sha256"],
+            "invocation_id": task["invocation_id"], "job_id": "actual-fixture-job",
+        }
+        context["required"] = {
+            "dot_scope": {**shared, "admitted_at_unix": self.now},
+            "mcp_action": {**shared, "completed_at_unix": self.now, "operation": "context.read"},
+        }
+        context["erp_readback"] = {
+            **shared, "completed_at_unix": self.now, "operation": "context.read",
+            "outcome": "continue", "external_write_count": 0, "successor_count": 0,
+            "original_invocation_count": 1, "enrollment_event": enrollment_event,
+            "execution_event": execution_event, "execution_pin_readback_sha256": "6" * 64,
+        }
+        context["successor"] = {
+            "status": "idle_verified", "idle_reason": "bounded_canary_no_successor",
+            "canary_permit_sha256": self.execution.envelope_sha256,
+            "invocation_id": task["invocation_id"]}
+        def event(raw, **kwargs):
+            enrollment = raw == self.enrollment_raw
+            permit = self.enrollment if enrollment else self.execution
+            return {
+                "phase": permit.phase, "permit_sha256": permit.envelope_sha256,
+                **(enrollment_event if enrollment else execution_event),
+                "readback_sha256": ("5" if enrollment else "6") * 64,
+                "srs_sha256": self.enrollment.data["transition"]["srs_sha256"],
+                "task_id": task["task_id"],
+            }
+        actions = types.SimpleNamespace(
+            read_canary_event=event,
+            read_canary_policy=lambda **kwargs: self.phases._policy_state(
+                release, context, self.execution))
+        return context, actions
+
+    def test_acceptance_requires_real_events_scope_and_one_read_only_original(self):
+        context, actions = self.acceptance_fixture()
+        # SRS and full packet digests are deliberately different.
+        self.assertNotEqual(self.execution.data["task"]["content_sha256"],
+                            self.enrollment.data["transition"]["srs_sha256"])
+        self.phases.verify_actual_acceptance(release, context, actions)
+        for area, key, wrong in (
+                ("erp_readback", "execution_event", None),
+                ("erp_readback", "operation", "pm_review.write"),
+                ("erp_readback", "external_write_count", 1),
+                ("erp_readback", "external_write_count", False),
+                ("erp_readback", "original_invocation_count", 2),
+                ("erp_readback", "successor_count", 1),
+                ("erp_readback", "completed_at_unix", self.now + 1000),
+                ("erp_readback", "outcome", "ready_for_review"),
+                ("successor", "status", "dispatched")):
+            changed = {**context, area: copy.deepcopy(context[area])}
+            changed[area][key] = wrong
+            with self.subTest(area=area, key=key), self.assertRaises(release.ReleaseBlocked):
+                self.phases.verify_actual_acceptance(release, changed, actions)
+        wrong = {**context, "required": copy.deepcopy(context["required"])}
+        wrong["required"]["mcp_action"]["invocation_id"] = "another-original"
+        with self.assertRaises(release.ReleaseBlocked):
+            self.phases.verify_actual_acceptance(release, wrong, actions)
+        actions.read_canary_event = lambda *args, **kwargs: {}
+        with self.assertRaisesRegex(release.ReleaseBlocked, "live original"):
+            self.phases.verify_actual_acceptance(release, context, actions)
+
+    def test_store_durable_create_is_exclusive_and_never_overwrites(self):
+        path = self.root / "immutable-intent.json"
+        self.transport.FixedV2CanaryPermitStore._write_new(path, b'{"original":true}\n', 0o444)
+        with self.assertRaises(FileExistsError):
+            self.transport.FixedV2CanaryPermitStore._write_new(path, b"replaced", 0o444)
+        self.assertEqual(path.read_bytes(), b'{"original":true}\n')
+        self.assertEqual(path.stat().st_mode & 0o777, 0o444)
+
+    def test_store_rejects_enforcement_drift_before_any_effect(self):
+        store = object.__new__(self.transport.FixedV2CanaryPermitStore)
+        store._attempted = False
+        store._parent = lambda: types.SimpleNamespace(st_dev=1, st_ino=2)
+        store._runtime = lambda: (_ for _ in ()).throw(
+            self.transport.OperatorRouteDenied("installed canary enforcement source differs"))
+        with patch.object(self.transport.os, "geteuid", return_value=0), \
+             patch.object(store, "_write_new") as no_write:
+            with self.assertRaisesRegex(self.transport.OperatorRouteDenied, "source differs"):
+                store.install(self.enrollment_raw, expected_previous_sha256=None)
+            no_write.assert_not_called()
+
+    def test_store_reopen_after_unknown_write_keeps_original_intent(self):
+        files, writes = {}, []
+        directory = self.root
+        original_lstat = Path.lstat
+        def lstat(path, *args, **kwargs):
+            if path == directory:
+                return types.SimpleNamespace(st_mode=0o40700, st_uid=0)
+            return original_lstat(path, *args, **kwargs)
+        def new_store():
+            store = object.__new__(self.transport.FixedV2CanaryPermitStore)
+            store._attempted = False
+            store._parent = lambda: types.SimpleNamespace(st_dev=1, st_ino=2)
+            store._runtime = lambda: None
+            store._verify = lambda raw, **kwargs: self.enrollment
+            store.release_id = self.manifest["release_id"]
+            store.manifest_sha256, store.commit = self.digest, self.commit
+            store.intent_dir, store.identity_raw = directory, b"fixture-identity"
+            store.public_key_bytes = self.public
+            def read(path):
+                if path not in files:
+                    raise FileNotFoundError(path)
+                return files[path]
+            store._bytes = read
+            def write(path, raw, mode):
+                if path in files:
+                    raise FileExistsError(path)
+                files[path] = raw
+                writes.append(path)
+                if path == store.PUBLIC_KEY:
+                    raise TimeoutError("write completed, acknowledgement unknown")
+            store._write_new = write
+            return store
+        with patch.object(self.transport.os, "geteuid", return_value=0), \
+             patch.object(Path, "lstat", lstat):
+            first = new_store()
+            with self.assertRaises(TimeoutError):
+                first.install(self.enrollment_raw, expected_previous_sha256=None)
+            snapshot = dict(files)
+            reopened = new_store()
+            with self.assertRaises(FileExistsError):
+                reopened.install(self.enrollment_raw, expected_previous_sha256=None)
+        self.assertEqual(files, snapshot)
+        self.assertEqual(writes.count(first.PUBLIC_KEY), 1)
+        self.assertTrue(any(str(path).endswith(".install-intent.json") for path in files))
 
 
 if __name__ == "__main__":

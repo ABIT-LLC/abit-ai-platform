@@ -201,6 +201,20 @@ async def context(args, *, row, packet, config, **kwargs):
         'attachment.present': {'file_id': '<declared private File ID>', 'page': 1, 'text_offset': 0},
     }
     available = registry(row['target_role'])
+    from open_webui.utils import agentic_canary_policy as canary
+    permit = canary.check_gateway(row, packet, registry=available)
+    if permit is not None:
+        return {
+            **model_contracts(row['target_role'], packet=packet),
+            'result_contract_guidance': canary.guidance(),
+            'invocation_id': row['invocation_id'], 'run_id': row['automation_run_id'],
+            'work_packet': packet, 'work_packet_digest': packet_digest(packet),
+            'work_packet_sha256': digest(packet), 'handoff_context': row['context'],
+            'handoff_context_digest': digest(row['context']),
+            'operations': {name: {'arguments': examples[name], 'read_only': True}
+                           for name in canary.READ_OPERATIONS},
+            'pm_phase_guidance': canary.guidance(), 'workflow': canary.guidance(),
+        }
     catalog = {
         name: {'arguments': examples.get(name, examples['artifact.write']), 'read_only': operation.read_only}
         for name, operation in available.items()

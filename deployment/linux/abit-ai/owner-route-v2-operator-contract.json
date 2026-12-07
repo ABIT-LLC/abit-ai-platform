@@ -22,8 +22,8 @@
     "hold_v2_owner_route_with_new_epoch_cas",
     "stop_only_new_v2_guest_worker_and_route_units",
     "preserve_latest_guest_post_journal_and_unknown_rows",
-    "restore_three_erp_application_images_from_pinned_artifacts",
-    "verify_eight_container_roles_and_preserved_site_records",
+    "retain_verified_completed_erp_without_image_or_database_rollback",
+    "verify_signed_completed_erp_baseline_and_immutable_history",
     "verify_old_primary_and_legacy_erp_channel_still_running"
   ],
   "unknown_acknowledgement": "hold_and_read_original_command_only",
@@ -74,5 +74,18 @@
     "delegation_source_sha256": "0c424389c564dedda60e8ab360f7b4f2907cf84a259c9142e0c2f0220f2ae7bb",
     "independent_human_review_claimed": false,
     "runtime_guard_waiver_allowed": false
+  },
+  "bounded_canary_phases": {
+    "policy_version": "owner-route-canary.v1",
+    "enrollment_approval_purpose": "abit.owner-route.canary.enrollment-approval.v1",
+    "execution_approval_purpose": "abit.owner-route.canary.execution-approval.v1",
+    "acceptance_approval_purpose": "abit.owner-route.canary.acceptance-approval.v1",
+    "enrollment_scope": "one_native_project_transition_zero_tasks_zero_invocations",
+    "execution_scope": "one_adopted_task_original_context_read_confirm_no_successor",
+    "native_event_binding": "atomic_first_genuine_hmac_event_with_exact_signed_transition",
+    "actual_job_receipts_required_at": "final_signed_acceptance",
+    "phase_authorizations_immutable": true,
+    "permit_expiry_holds_new_effects": true,
+    "general_governance_enabled": false
   }
 }

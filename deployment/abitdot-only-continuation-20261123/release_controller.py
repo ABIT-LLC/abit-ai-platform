@@ -23,6 +23,7 @@ import stat
 import subprocess
 import tempfile
 import time
+from types import SimpleNamespace
 
 REQUIRED_RECEIPTS = {
     "operator_recovery": {"accepted"},
@@ -50,6 +51,18 @@ CHANNEL_CLIENT_SOURCE = "deployment/linux/abit-ai/agentic-gateway/erp_channel_cl
 # still required. Presence of an artifact never authorizes activation.
 V2_SOURCE_PATHS = {
     "core_app": "backend/open_webui/owner_route_only.py",
+    "core_canary_policy": "backend/open_webui/utils/agentic_canary_policy.py",
+    "core_governance": "backend/open_webui/utils/agentic_governance.py",
+    "core_events": "backend/open_webui/utils/agentic_events.py",
+    "core_executor": "backend/open_webui/utils/agentic_executor.py",
+    "core_gateway_sessions": "backend/open_webui/utils/agentic_gateway_sessions.py",
+    "core_gateway_operations": "backend/open_webui/utils/agentic_gateway_operations.py",
+    "core_erp_channel": "backend/open_webui/utils/agentic_erp_channel.py",
+    "core_bridge": "backend/open_webui/utils/agentic_bridge.py",
+    "core_control_intents": "backend/open_webui/utils/agentic_control_intents.py",
+    "core_onboarding": "backend/open_webui/utils/agentic_onboarding.py",
+    "core_contract_validator": "backend/open_webui/utils/agentic_contracts/validator.py",
+    "canary_controller": "deployment/abitdot-only-continuation-20261123/v2_canary_release.py",
     "core_gateway": "backend/open_webui/routers/agentic_owner_gateway.py",
     "core_primary": "backend/open_webui/utils/agentic_relay_scope_v2.py",
     "core_relay_scope": "backend/open_webui/utils/agentic_relay_scope.py",
@@ -89,9 +102,25 @@ V2_SOURCE_PATHS = {
     "proxy": "deployment/linux/abit-ai/owner-route-v2-proxy-active.conf",
     "private_proxy_listener": "deployment/linux/abit-ai/owner-route-v2-private-nginx.conf",
     "proxy_held": "deployment/linux/abit-ai/owner-route-v2-proxy.conf",
+    "erp_completed_baseline": "deployment/abitdot-only-continuation-20261123/completed_erp_baseline.py",
+    "erp_completion_operator": "deployment/linux/abit-ai/erp_postmigration_completion_operator.py",
+    "erp_recovery_operator": "deployment/linux/abit-ai/erp_postmigration_recovery_operator.py",
     "erp_rollback_plan": "deployment/linux/abit-ai/owner-route-v2-erp-rollback.json",
     "activation_contract": "deployment/linux/abit-ai/owner-route-v2-operator-contract.json",
     "signoff_delegation": "deployment/abitdot-only-continuation-20261123/owner-delegated-single-operator.json",
+}
+V2_CANARY_PHASE_CONTRACT = {
+    "policy_version": "owner-route-canary.v1",
+    "enrollment_approval_purpose": "abit.owner-route.canary.enrollment-approval.v1",
+    "execution_approval_purpose": "abit.owner-route.canary.execution-approval.v1",
+    "acceptance_approval_purpose": "abit.owner-route.canary.acceptance-approval.v1",
+    "enrollment_scope": "one_native_project_transition_zero_tasks_zero_invocations",
+    "execution_scope": "one_adopted_task_original_context_read_confirm_no_successor",
+    "native_event_binding": "atomic_first_genuine_hmac_event_with_exact_signed_transition",
+    "actual_job_receipts_required_at": "final_signed_acceptance",
+    "phase_authorizations_immutable": True,
+    "permit_expiry_holds_new_effects": True,
+    "general_governance_enabled": False,
 }
 V2_ACTIVATION_SEQUENCE = (
     "verify_exact_source_and_signed_role_receipts",
@@ -114,8 +143,8 @@ V2_ROLLBACK_SEQUENCE = (
     "hold_v2_owner_route_with_new_epoch_cas",
     "stop_only_new_v2_guest_worker_and_route_units",
     "preserve_latest_guest_post_journal_and_unknown_rows",
-    "restore_three_erp_application_images_from_pinned_artifacts",
-    "verify_eight_container_roles_and_preserved_site_records",
+    "retain_verified_completed_erp_without_image_or_database_rollback",
+    "verify_signed_completed_erp_baseline_and_immutable_history",
     "verify_old_primary_and_legacy_erp_channel_still_running",
 )
 V2_EVENT_HTTP_PROXY_CONTRACT = {
@@ -785,7 +814,7 @@ def verify_v2_release_plan(manifest: dict) -> dict:
                   "launcher_path", "stop_path", "unit_path", "config_path",
                   "control_token_path", "post_journal_path",
                   "operator_path", "operator_sha256",
-                  "operator_manifest_path", "operator_manifest_sha256",
+                  "operator_manifest_path", "operator_manifest_sha256", "erp_stage_release_id",
                   "service_uid", "service_gid", "journal_state_dir",
                   "post_journal_backup_sha256",
                   "event_tls_client_ca_sha256", "event_tls_client_certificate_sha256",
@@ -796,7 +825,7 @@ def verify_v2_release_plan(manifest: dict) -> dict:
                   "proxy_path", "proxy_http_denied",
                   "module_sha256", "launcher_sha256", "stop_sha256", "unit_sha256",
                   "config_sha256", "control_token_sha256", "proxy_sha256",
-                  "rollback_action", "rollback_plan_sha256",
+                  "rollback_action", "rollback_plan_sha256", "completed_erp_baseline_sha256",
                   "body_limit", "frame_limit", "concurrency_limit")
     if (not _v2_exact(guest, guest_keys)
             or not _v2_name(guest["host_id"])
@@ -812,8 +841,10 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or guest["post_journal_path"] != guest["journal_state_dir"] + "/post.sqlite"
             or guest["operator_path"] != "/root/erp_eight_service_operator.py"
             or guest["operator_sha256"] != source_hashes["erp_eight_operator"]
+            or type(guest["erp_stage_release_id"]) is not str
+            or re.fullmatch(r"ABIT-ORCH-21-[A-Za-z0-9-]{8,80}", guest["erp_stage_release_id"]) is None
             or guest["operator_manifest_path"] !=
-               "/root/orch21-erp-" + manifest["release_id"] + ".json"
+               "/root/orch21-erp-" + guest["erp_stage_release_id"] + ".json"
             or not _v2_hash(guest["operator_manifest_sha256"])
             or guest["endpoint"] != "/api/v1/agentic/erp-channel/v2"
             or guest["proxy_http_denied"] is not True
@@ -827,7 +858,8 @@ def verify_v2_release_plan(manifest: dict) -> dict:
             or guest["event_tls_client_key_container_path"] != V2_EVENT_CLIENT_KEY_CONTAINER_PATH
             or not _v2_hash(guest["ssh_config_sha256"])
             or not _v2_hash(guest["ssh_known_hosts_sha256"])
-            or guest["rollback_action"] != "remove_new_v2_only"
+            or guest["rollback_action"] != "retain_verified_completed_erp"
+            or not _v2_hash(guest["completed_erp_baseline_sha256"])
             or any(type(guest[key]) is not int for key in (
                 "body_limit", "frame_limit", "concurrency_limit"))
             or (guest["body_limit"], guest["frame_limit"], guest["concurrency_limit"])
@@ -1143,7 +1175,7 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
                plan["source_sha256"]["erp_v1_native_guard"]
             or _v2_source_literal(host_path, "RUNTIME_MANIFEST_SHA256") !=
                plan["source_sha256"]["erp_v1_runtime_manifest"]
-            or _v2_source_literal(host_path, "RELEASE_ID") != manifest["release_id"]
+            or _v2_source_literal(host_path, "RELEASE_ID") != plan["guest"]["erp_stage_release_id"]
             or _v2_source_literal(host_path, "CANDIDATE_BACKEND_IMAGE_SHA256") !=
                plan["images"]["backend_worker"]["candidate_sha256"]
             or _v2_source_literal(host_path, "OLD_BACKEND_IMAGE_SHA256") !=
@@ -1184,6 +1216,17 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
                plan["core"]["owner_uid"]):
         raise ReleaseBlocked("owner route v2 Core operator transport points outside staged runtime")
     core_installed_files = {
+        "core_canary_policy": (v2_runtime + "/open_webui/utils/agentic_canary_policy.py", plan["core"]["owner_uid"]),
+        "core_governance": (v2_runtime + "/open_webui/utils/agentic_governance.py", plan["core"]["owner_uid"]),
+        "core_events": (v2_runtime + "/open_webui/utils/agentic_events.py", plan["core"]["owner_uid"]),
+        "core_executor": (v2_runtime + "/open_webui/utils/agentic_executor.py", plan["core"]["owner_uid"]),
+        "core_gateway_sessions": (v2_runtime + "/open_webui/utils/agentic_gateway_sessions.py", plan["core"]["owner_uid"]),
+        "core_gateway_operations": (v2_runtime + "/open_webui/utils/agentic_gateway_operations.py", plan["core"]["owner_uid"]),
+        "core_erp_channel": (v2_runtime + "/open_webui/utils/agentic_erp_channel.py", plan["core"]["owner_uid"]),
+        "core_bridge": (v2_runtime + "/open_webui/utils/agentic_bridge.py", plan["core"]["owner_uid"]),
+        "core_control_intents": (v2_runtime + "/open_webui/utils/agentic_control_intents.py", plan["core"]["owner_uid"]),
+        "core_onboarding": (v2_runtime + "/open_webui/utils/agentic_onboarding.py", plan["core"]["owner_uid"]),
+        "core_contract_validator": (v2_runtime + "/open_webui/utils/agentic_contracts/validator.py", plan["core"]["owner_uid"]),
         "core_app": (v2_runtime + "/open_webui/owner_route_only.py",
                      plan["core"]["owner_uid"]),
         "core_gateway": (v2_runtime + "/open_webui/routers/agentic_owner_gateway.py",
@@ -1587,7 +1630,16 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
             object_pairs_hook=_unique_object)
     except (OSError, ValueError, TypeError) as error:
         raise ReleaseBlocked("owner route v2 ERP rollback plan is unavailable") from error
-    if (rollback_plan.get("preserve_latest_guest_post_journal") is not True
+    if (rollback_plan.get("schema") != "abit.orch21.owner-route-v2.erp-rollback.v2"
+            or rollback_plan.get("action") != "retain_verified_completed_erp"
+            or rollback_plan.get("restore_erp_image_roles") != []
+            or rollback_plan.get("restore_erp_container_roles") != []
+            or set(rollback_plan.get("preserve_erp_container_roles", [])) != V2_ERP_CONTAINER_ROLES
+            or rollback_plan.get("require_signed_completed_erp_baseline") is not True
+            or rollback_plan.get("erp_stage_rollback_permitted") is not False
+            or rollback_plan.get("database_rollback_permitted") is not False
+            or rollback_plan.get("preserve_original_stage_journals") is not True
+            or rollback_plan.get("preserve_latest_guest_post_journal") is not True
             or rollback_plan.get("restore_older_guest_post_journal_on_uncertain") is not False
             or rollback_plan.get("post_journal_table") != "guest_post_v2"
             or rollback_plan.get("post_journal_phases") !=
@@ -1604,12 +1656,13 @@ def verify_v2_release_sources(manifest: dict, source_root: Path) -> None:
         "unknown_acknowledgement", "old_primary_stop_allowed",
         "legacy_fallback_allowed", "automatic_replay_allowed",
         "self_signed_qa_or_release_allowed", "signoff_policy", "event_http_proxy",
-        "durable_native_request_replay_gate",
+        "durable_native_request_replay_gate", "bounded_canary_phases",
     )
     if (not _v2_exact(operator_contract, contract_keys)
             or operator_contract["schema"] != "abit.orch21.owner-route-v2.operator-contract.v1"
             or operator_contract["status"] !=
                "held_until_signed_pins_full_operator_adapter_and_receipts"
+            or operator_contract["bounded_canary_phases"] != V2_CANARY_PHASE_CONTRACT
             or operator_contract["activation_sequence"] != list(V2_ACTIVATION_SEQUENCE)
             or operator_contract["event_http_proxy"] != V2_EVENT_HTTP_PROXY_CONTRACT
             or operator_contract["durable_native_request_replay_gate"] !=
@@ -1704,8 +1757,12 @@ def _v2_guest_runtime_readback(value: dict, plan: dict) -> bool:
     return True
 
 
-def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
-    """Bind independent pre-release receipts to the full v2 topology."""
+def verify_v2_release_readbacks(receipts: dict, manifest: dict, *,
+                                observed_at_unix: int | None = None) -> None:
+    """Bind pre-release topology; a phase journal may supply its historical check time."""
+    current = int(time.time()) if observed_at_unix is None else observed_at_unix
+    if type(current) is not int or current <= 0 or current > int(time.time()) + 30:
+        raise ReleaseBlocked("owner route v2 readback check time differs")
     plan = verify_v2_release_plan(manifest)
     core = receipts.get("operator_recovery", {}).get("owner_route_v2_readback")
     guest = receipts.get("erp_channel_client", {}).get("owner_route_v2_readback")
@@ -1862,7 +1919,7 @@ def verify_v2_release_readbacks(receipts: dict, manifest: dict) -> None:
             or core["old_primary_cmdline_sha256"] !=
                plan["core"]["old_primary_identity"]["cmdline_sha256"]
             or type(core["old_primary_observed_at_unix"]) is not int
-            or not -30 <= int(time.time()) - core["old_primary_observed_at_unix"] <= 300
+            or not -30 <= current - core["old_primary_observed_at_unix"] <= 300
             or core["old_primary_data_dir"] != str(PurePosixPath(
                 plan["core"]["old_ledger_path"]).parent)
             or core["old_primary_launcher_path"] !=
@@ -2268,6 +2325,40 @@ def verify_erp_dependency_readback(receipt: dict, manifest: dict) -> None:
     verify_erp_governance_queue_readback(receipt, manifest)
 
 
+def _v2_completed_erp_baseline(receipt: dict, manifest: dict, *,
+                               require_fresh: bool = False, now_unix: int | None = None) -> dict:
+    """Consume only the baseline carried by the verified ERP dependency role.
+
+    Signature verification precedes this function in every production caller.
+    This does not manufacture a baseline or promote any historical intent.
+    """
+    plan = verify_v2_release_plan(manifest)
+    path = Path(__file__).with_name("completed_erp_baseline.py")
+    raw = _read_regular(path, 131072)
+    if sha256_bytes(raw) != plan["source_sha256"]["erp_completed_baseline"]:
+        raise ReleaseBlocked("completed ERP baseline verifier source differs")
+    spec = importlib.util.spec_from_file_location("orch21_completed_erp_baseline", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if sha256_file(path) != plan["source_sha256"]["erp_completed_baseline"]:
+        raise ReleaseBlocked("completed ERP baseline verifier changed during load")
+    try:
+        baseline = module.validate(
+            receipt.get("completed_erp_baseline"), release_id=manifest["release_id"],
+            erp_stage_release_id=plan["guest"]["erp_stage_release_id"],
+            site_id=manifest["native_erp_site_id"],
+            deployed_app_commit=manifest["native_erp_deployment"]["app_commit"],
+            guest_manifest_sha256=plan["guest"]["operator_manifest_sha256"],
+            guest_operator_sha256=plan["guest"]["operator_sha256"],
+            source_sha256=plan["source_sha256"], require_fresh=require_fresh, now=now_unix)
+        if baseline["baseline_sha256"] != plan["guest"]["completed_erp_baseline_sha256"]:
+            raise ReleaseBlocked("completed ERP baseline differs from signed release plan")
+        return baseline
+    except (ValueError, TypeError, KeyError, RuntimeError) as error:
+        raise ReleaseBlocked("signed completed ERP baseline is incomplete or changed: "
+                             + str(error)) from error
+
+
 def verify_source_identity(manifest: dict, source_root: Path) -> str:
     source = source_root.resolve(strict=True)
     def git(*args):
@@ -2317,6 +2408,13 @@ def verify_v2_signoff_receipt(kind: str, receipt: dict, policy: dict) -> None:
 
 def _verify_required_receipts(manifest: dict, digest: str, receipts_dir: Path,
                               trust_dir: Path, commit: str) -> tuple[dict, list[str]]:
+    """The original path always requires every pre-release role, including actual jobs."""
+    return _verify_receipt_set(manifest, digest, receipts_dir, trust_dir, commit,
+                               kinds=tuple(REQUIRED_RECEIPTS))
+
+
+def _verify_receipt_set(manifest: dict, digest: str, receipts_dir: Path,
+                        trust_dir: Path, commit: str, *, kinds: tuple) -> tuple[dict, list[str]]:
     """Recheck the exact signed approval set without revisiting live preimages."""
     blockers = []
     receipts = {}
@@ -2325,7 +2423,9 @@ def _verify_required_receipts(manifest: dict, digest: str, receipts_dir: Path,
     if (manifest.get("execution_architecture") or {}).get("owner_route_protocol") == 2:
         delegated_policy = _v2_signoff_policy(
             manifest, manifest["owner_route_v2"]["source_sha256"])
-    for kind in REQUIRED_RECEIPTS:
+    if not kinds or len(set(kinds)) != len(kinds) or any(kind not in REQUIRED_RECEIPTS for kind in kinds):
+        raise ReleaseBlocked("release receipt selection is invalid")
+    for kind in kinds:
         path = receipts_dir / (kind + ".json")
         try:
             receipt, envelope_sha256 = verify_signed_receipt(
@@ -2362,6 +2462,8 @@ def _verify_required_receipts(manifest: dict, digest: str, receipts_dir: Path,
                     raise ValueError("both approved delegated namespace isolation canaries must pass")
             elif kind == "erp_dependencies":
                 verify_erp_dependency_readback(receipt, manifest)
+                if delegated_policy is not None:
+                    _v2_completed_erp_baseline(receipt, manifest)
             elif kind == "erp_channel_client":
                 verify_erp_channel_client_readback(receipt, manifest)
             elif kind == "qa":
@@ -2374,7 +2476,7 @@ def _verify_required_receipts(manifest: dict, digest: str, receipts_dir: Path,
                     raise ValueError("release approval must identify the approver and timestamp")
                 if delegated_policy is not None:
                     verify_v2_signoff_receipt(kind, receipt, delegated_policy)
-                expected_evidence = set(REQUIRED_RECEIPTS) - {"release_approval"}
+                expected_evidence = set(kinds) - {"release_approval"}
                 if (set(verified_envelope_sha256) != expected_evidence
                         or receipt.get("evidence_envelope_sha256") != verified_envelope_sha256):
                     raise ValueError("release approval must bind every prior signed evidence envelope")
@@ -2399,8 +2501,58 @@ def _verify_required_receipts(manifest: dict, digest: str, receipts_dir: Path,
     return receipts, blockers
 
 
+
+def _v2_canary_controller(manifest):
+    """Load the explicit phased path only from its reviewed source digest."""
+    plan = verify_v2_release_plan(manifest)
+    path = Path(__file__).with_name("v2_canary_release.py")
+    raw = _read_regular(path, 131072)
+    if sha256_bytes(raw) != plan["source_sha256"]["canary_controller"]:
+        raise ReleaseBlocked("signed canary controller source differs")
+    spec = importlib.util.spec_from_file_location("orch21_canary_release", path)
+    if spec is None or spec.loader is None:
+        raise ReleaseBlocked("signed canary controller is unavailable")
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(raw, str(path), "exec"), module.__dict__)
+    if sha256_file(path) != plan["source_sha256"]["canary_controller"]:
+        raise ReleaseBlocked("signed canary controller changed during load")
+    return module
+
+
+def _v2_canary_evidence(manifest, digest, receipts_dir, trust_dir, source_root,
+                        commit, *, phase):
+    return _v2_canary_controller(manifest).evidence(
+        SimpleNamespace(**globals()), manifest, digest, receipts_dir, trust_dir,
+        source_root, commit, phase=phase)
+
+
+def prepare_v2_canary_execution(manifest_path, expected_sha256, receipts_dir,
+                                trust_dir, source_root, *, actions):
+    """Install one signed real-Task execution permit; never create or Start a Task."""
+    if APPROVED_V2_ACTIVATION is None or actions is not APPROVED_V2_ACTIVATION:
+        raise ReleaseBlocked("approved separate owner-route v2 adapter is unavailable")
+    manifest, digest = load_manifest(manifest_path, expected_sha256)
+    commit = verify_source_identity(manifest, source_root)
+    verify_v2_release_sources(manifest, source_root)
+    context = _v2_canary_evidence(
+        manifest, digest, receipts_dir, trust_dir, source_root, commit, phase="execution")
+    expected = _v2_deployed_identity(manifest, digest, commit)
+    if (not _v2_equal(actions.read_deployed_v2_identity(), expected)
+            or not _v2_equal(actions.read_old_primary_identity(), expected["old_primary_identity"])):
+        raise ReleaseBlocked("signed canary execution runtime identity differs")
+    # Recheck short-lived signatures after the complete live ERP readback.
+    context = _v2_canary_evidence(
+        manifest, digest, receipts_dir, trust_dir, source_root, commit, phase="execution")
+    result = _v2_canary_controller(manifest).install_phase(
+        SimpleNamespace(**globals()), context, actions)
+    return {**result, "release_id": manifest["release_id"], "commit": commit,
+            "manifest_sha256": digest, "task_id": context["permit"].data["task"]["task_id"],
+            "original_invocation_started": False, "production_accepted": False}
+
+
 def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, public_key_path: Path,
-              source_root: Path, *, check_services: bool = True) -> dict:
+              source_root: Path, *, check_services: bool = True,
+              canary_phase: str | None = None) -> dict:
     blockers = []
     try:
         manifest, digest = load_manifest(manifest_path, expected_sha256)
@@ -2412,8 +2564,19 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
             ManifestFileApplier(manifest, source_root, manifest_path.parent).validate_plan()
     except Exception as error:
         return {"ready": False, "manifest_sha256": None, "blockers": [str(error)]}
-    receipts, receipt_blockers = _verify_required_receipts(
-        manifest, digest, receipts_dir, public_key_path, commit)
+    if canary_phase is not None:
+        try:
+            if canary_phase != "enrollment":
+                raise ReleaseBlocked("canary preflight supports enrollment only")
+            context = _v2_canary_evidence(
+                manifest, digest, receipts_dir, public_key_path, source_root, commit,
+                phase=canary_phase)
+            receipts, receipt_blockers = context["required"], []
+        except Exception as error:
+            receipts, receipt_blockers = {}, [str(error)]
+    else:
+        receipts, receipt_blockers = _verify_required_receipts(
+            manifest, digest, receipts_dir, public_key_path, commit)
     blockers.extend(receipt_blockers)
     if (manifest.get("execution_architecture") or {}).get("owner_route_protocol") == 2:
         try:
@@ -2427,6 +2590,9 @@ def preflight(manifest_path: Path, expected_sha256: str, receipts_dir: Path, pub
     if "erp_dependencies" in receipts:
         try:
             verify_erp_governance_worker_freshness(receipts["erp_dependencies"])
+            if (manifest.get("execution_architecture") or {}).get("owner_route_protocol") == 2:
+                _v2_completed_erp_baseline(
+                    receipts["erp_dependencies"], manifest, require_fresh=True)
         except Exception as error:
             blockers.append(str(error))
     protocol_v2 = (manifest.get("execution_architecture") or {}).get(
@@ -3172,7 +3338,7 @@ def _v2_verify_prepare_ack(receipts_dir: Path, trust_dir: Path,
 
 def apply_v2_release(manifest_path: Path, expected_sha256: str, receipts_dir: Path,
                      trust_dir: Path, source_root: Path, *, actions,
-                     check_services: bool = True) -> dict:
+                     check_services: bool = True, bounded_canary: bool = False) -> dict:
     """Enable only the already staged private owner route under one exact CAS.
 
     The approved action transport must make one Core operator_cas call using
@@ -3183,7 +3349,8 @@ def apply_v2_release(manifest_path: Path, expected_sha256: str, receipts_dir: Pa
     if APPROVED_V2_ACTIVATION is None or actions is not APPROVED_V2_ACTIVATION:
         raise ReleaseBlocked("approved separate owner-route v2 activation/rollback adapter is unavailable")
     result = preflight(manifest_path, expected_sha256, receipts_dir, trust_dir,
-                       source_root, check_services=check_services)
+                       source_root, check_services=check_services,
+                       canary_phase="enrollment" if bounded_canary else None)
     if not result["ready"]:
         raise ReleaseBlocked("release preflight blocked: " + "; ".join(result["blockers"]))
     manifest, digest = load_manifest(manifest_path, expected_sha256)
@@ -3192,8 +3359,14 @@ def apply_v2_release(manifest_path: Path, expected_sha256: str, receipts_dir: Pa
     if commit != result["commit"]:
         raise ReleaseBlocked("owner route v2 source changed after preflight")
     verify_v2_release_sources(manifest, source_root)
-    required, blockers = _verify_required_receipts(
-        manifest, digest, receipts_dir, trust_dir, commit)
+    canary_context = None
+    if bounded_canary:
+        canary_context = _v2_canary_evidence(
+            manifest, digest, receipts_dir, trust_dir, source_root, commit, phase="enrollment")
+        required, blockers = canary_context["required"], []
+    else:
+        required, blockers = _verify_required_receipts(
+            manifest, digest, receipts_dir, trust_dir, commit)
     if blockers:
         raise ReleaseBlocked("owner route v2 signed evidence changed: " + "; ".join(blockers))
     verify_v2_release_readbacks(required, manifest)
@@ -3222,6 +3395,25 @@ def apply_v2_release(manifest_path: Path, expected_sha256: str, receipts_dir: Pa
     }
     if not _v2_equal(actions.read_new_v2_services(), ready_services):
         raise ReleaseBlocked("owner route v2 services are not all active before CAS")
+    completed_baseline = _v2_completed_erp_baseline(
+        required["erp_dependencies"], manifest, require_fresh=True)
+    if actions.read_completed_erp_baseline(v2_state="active") != completed_baseline["baseline_sha256"]:
+        raise ReleaseBlocked("completed ERP live baseline changed before route CAS")
+    _v2_completed_erp_baseline(required["erp_dependencies"], manifest, require_fresh=True)
+    if (not _v2_equal(actions.read_old_primary_identity(), core["old_primary_identity"])
+            or not _v2_route_row(actions.read_owner_route(), core, "held", core["held_route_epoch"])
+            or not _v2_equal(actions.read_new_v2_services(), ready_services)):
+        raise ReleaseBlocked("owner route v2 identity changed during completed ERP readback")
+    if bounded_canary:
+        # No job receipt is waived: this separate approval authorizes only
+        # enrollment with zero possible invocations. Actual jobs gate acceptance.
+        canary_context = _v2_canary_evidence(
+            manifest, digest, receipts_dir, trust_dir, source_root, commit, phase="enrollment")
+        canary = _v2_canary_controller(manifest)
+        canary.install_phase(SimpleNamespace(**globals()), canary_context, actions)
+        canary_context = _v2_canary_evidence(
+            manifest, digest, receipts_dir, trust_dir, source_root, commit, phase="enrollment")
+        canary.verify_live_policy(SimpleNamespace(**globals()), canary_context, actions)
     command = _v2_enable_command(manifest, digest, commit, operator_id, maintenance_epoch)
     command_id = command["route"]["command_id"]
     journal = ReleaseJournal(
@@ -3260,7 +3452,8 @@ def apply_v2_release(manifest_path: Path, expected_sha256: str, receipts_dir: Pa
         journal.record("v2_deployed_pending_canary", command_id=command_id)
         return {"release_id": manifest["release_id"], "commit": commit,
                 "manifest_sha256": digest, "route_epoch": core["route_epoch"],
-                "journal": str(journal.path), "acceptance_pending": True}
+                "journal": str(journal.path), "acceptance_pending": True,
+                "bounded_canary": bounded_canary, "production_accepted": False}
     except Exception as error:
         journal.record("held_for_operator_reconciliation", reason=type(error).__name__)
         raise ReleaseBlocked(
@@ -3326,7 +3519,7 @@ def verify_v2_activation_journal(path: Path, receipts_dir: Path, trust_dir: Path
 
 def verify_v2_acceptance(manifest_path: Path, expected_sha256: str,
                          receipts_dir: Path, trust_dir: Path,
-                         source_root: Path, *, actions) -> dict:
+                         source_root: Path, *, actions, bounded_canary: bool = False) -> dict:
     """Read exact deployed v2 state and signed original-result evidence.
 
     This is read-only. The activation journal must describe one fully
@@ -3338,12 +3531,19 @@ def verify_v2_acceptance(manifest_path: Path, expected_sha256: str,
     plan = verify_v2_release_plan(manifest)
     commit = verify_source_identity(manifest, source_root)
     verify_v2_release_sources(manifest, source_root)
-    required, blockers = _verify_required_receipts(
-        manifest, digest, receipts_dir, trust_dir, commit)
+    canary_context = None
+    if bounded_canary:
+        canary_context = _v2_canary_evidence(
+            manifest, digest, receipts_dir, trust_dir, source_root, commit, phase="acceptance")
+        required, blockers = canary_context["required"], []
+    else:
+        required, blockers = _verify_required_receipts(
+            manifest, digest, receipts_dir, trust_dir, commit)
     if blockers:
         raise ReleaseBlocked("owner route v2 signed release evidence is incomplete: "
                              + "; ".join(blockers))
-    verify_v2_release_readbacks(required, manifest)
+    if not bounded_canary:
+        verify_v2_release_readbacks(required, manifest)
     operator = required["operator_recovery"]
     _v2_verify_prepare_ack(
         receipts_dir, trust_dir, manifest, digest, commit, operator)
@@ -3400,6 +3600,13 @@ def verify_v2_acceptance(manifest_path: Path, expected_sha256: str,
                 or receipt.get("original_request_replayed") is not False):
             raise ReleaseBlocked("owner route v2 " + kind + " deployment binding differs")
     verify_v2_canary(erp, manifest, required)
+    if bounded_canary:
+        if (erp != canary_context["erp_readback"]
+                or successor != canary_context["successor"]
+                or deployment != canary_context["operator_deployment"]):
+            raise ReleaseBlocked("canary signed evidence changed after final approval")
+        _v2_canary_controller(manifest).verify_actual_acceptance(
+            SimpleNamespace(**globals()), canary_context, actions)
     if successor["status"] == "idle_verified" and not successor.get("idle_reason"):
         raise ReleaseBlocked("owner route v2 idle successor lacks eligibility reason")
     journal_rows = actions.read_guest_post_journal_rows()
@@ -3415,11 +3622,18 @@ def verify_v2_acceptance(manifest_path: Path, expected_sha256: str,
         raise ReleaseBlocked("owner route v2 activation journal changed after signed acceptance")
     if not _v2_equal(actions.read_deployed_v2_identity(), expected_identity):
         raise ReleaseBlocked("owner route v2 deployed identity changed during acceptance")
+    if bounded_canary:
+        repeated = _v2_canary_evidence(
+            manifest, digest, receipts_dir, trust_dir, source_root, commit, phase="acceptance")
+        if repeated["final_approval_sha256"] != canary_context["final_approval_sha256"]:
+            raise ReleaseBlocked("canary final acceptance approval changed during readback")
     return {"accepted": True, "release_id": manifest["release_id"],
             "commit": commit, "manifest_sha256": digest,
             "owner_id": core["owner_id"], "route_epoch": core["route_epoch"],
             "job_id": erp["job_id"], "invocation_id": erp["invocation_id"],
-            "result_count": 1, "duplicate_count": 0}
+            "result_count": 1, "duplicate_count": 0,
+            "bounded_canary": bounded_canary,
+            "general_autonomous_governance_enabled": False if bounded_canary else None}
 
 
 def _v2_hold_command(manifest: dict, digest: str, commit: str,
@@ -3480,6 +3694,11 @@ def rollback_v2_release(manifest_path: Path, expected_sha256: str,
             _trusted_key(trust_dir, "operator_recovery"),
             kind="operator_recovery", manifest_sha256=digest, commit=commit)
         operator_id, maintenance_epoch = operator_binding(operator)
+        erp_dependencies = verify_signed_receipt(
+            receipts_dir / "erp_dependencies.json",
+            _trusted_key(trust_dir, "erp_dependencies"),
+            kind="erp_dependencies", manifest_sha256=digest, commit=commit)
+        completed_baseline = _v2_completed_erp_baseline(erp_dependencies, manifest)
         activation_journal = receipts_dir / (
             manifest["release_id"] + ".v2-activation.journal.jsonl")
         activation_sha = verify_v2_activation_journal(
@@ -3507,6 +3726,9 @@ def rollback_v2_release(manifest_path: Path, expected_sha256: str,
         "delegation_source_sha256": policy["delegation_source_sha256"],
         "independent_human_review_claimed": False,
         "attestation_type": "v2_manual_rollback",
+        "rollback_policy": "retain_verified_completed_erp",
+        "completed_erp_baseline_sha256": completed_baseline["baseline_sha256"],
+        "erp_stage_rollback_permitted": False,
         "activation_journal_sha256": activation_sha,
         "owner_id": core["owner_id"], "target_id": core["target_id"],
         "expected_epoch": core["route_epoch"],
@@ -3518,6 +3740,8 @@ def rollback_v2_release(manifest_path: Path, expected_sha256: str,
             or not _v2_equal(actions.read_old_primary_identity(),
                              core["old_primary_identity"])):
         raise ReleaseBlocked("owner route v2 rollback starting identity drift")
+    if actions.read_completed_erp_baseline(v2_state="active") != completed_baseline["baseline_sha256"]:
+        raise ReleaseBlocked("completed ERP live baseline changed before route-only rollback")
     command = _v2_hold_command(manifest, digest, commit, operator_id,
                                maintenance_epoch, activation_sha)
     command_id = command["route"]["command_id"]
@@ -3562,18 +3786,21 @@ def rollback_v2_release(manifest_path: Path, expected_sha256: str,
                        artifact_sha256=snapshot["artifact_sha256"],
                        rows_sha256=snapshot["rows_sha256"],
                        row_counts=snapshot["row_counts"])
-        journal.record("v2_restore_images_intent",
-                       image_roles=sorted(V2_ERP_IMAGE_ROLES))
-        if actions.restore_erp_images(plan["images"]) is not True:
-            raise ReleaseBlocked("owner route v2 ERP image restore was not acknowledged")
+        journal.record("v2_verify_retained_erp_intent",
+                       completed_erp_baseline_sha256=completed_baseline["baseline_sha256"])
+        if actions.verify_retained_erp_baseline(plan["images"]) is not True:
+            raise ReleaseBlocked("owner route v2 retained ERP baseline was not verified")
         expected_rollback = {
             "owner_route": held_row,
             "old_primary_identity": core["old_primary_identity"],
             "primary_running": True, "legacy_channel_running": True,
-            "images": {role: item["rollback_sha256"]
+            "images": {role: item["candidate_sha256"]
                        for role, item in plan["images"].items()},
-            "containers": {role: item["rollback_image_sha256"]
+            "containers": {role: item["candidate_image_sha256"]
                            for role, item in plan["containers"].items()},
+            "rollback_policy": "retain_verified_completed_erp",
+            "completed_erp_baseline_sha256": completed_baseline["baseline_sha256"],
+            "erp_stage_retained": True, "erp_rollback_performed": False,
             "site_records_preserved": True,
             "guest_post_journal_rows_sha256": snapshot["rows_sha256"],
         }
@@ -3589,7 +3816,10 @@ def rollback_v2_release(manifest_path: Path, expected_sha256: str,
                        readback_sha256=sha256_bytes(canonical_json(observed)))
         return {"release_id": manifest["release_id"], "commit": commit,
                 "manifest_sha256": digest, "route_held_epoch": core["route_epoch"] + 1,
-                "journal": str(journal.path), "uncertain_native_rows_preserved": True}
+                "journal": str(journal.path), "uncertain_native_rows_preserved": True,
+                "rollback_policy": "retain_verified_completed_erp",
+                "completed_erp_baseline_sha256": completed_baseline["baseline_sha256"],
+                "erp_stage_retained": True, "erp_rollback_performed": False}
     except Exception as error:
         journal.record("held_for_operator_reconciliation", reason=type(error).__name__)
         raise ReleaseBlocked(
@@ -3675,7 +3905,7 @@ def _v2_guest_operator_inputs(manifest: dict, plan: dict,
     guest = plan["guest"]
     if (type(operator_manifest) is not dict
             or operator_manifest.get("schema") != "abit.orch21.erp-eight-service-operator.v1"
-            or operator_manifest.get("release_id") != manifest["release_id"]
+            or operator_manifest.get("release_id") != guest["erp_stage_release_id"]
             or operator_manifest.get("source_commit") !=
                manifest["native_erp_deployment"]["app_commit"]
             or operator_manifest.get("source_tree") !=
@@ -3721,7 +3951,7 @@ def _v2_guest_operator_inputs(manifest: dict, plan: dict,
 def bind_v2_release_actions(manifest_path: Path, expected_sha256: str,
                             receipts_dir: Path, trust_dir: Path,
                             source_root: Path, *, guest_manifest_copy: Path,
-                            guest_journal_backup: Path):
+                            guest_journal_backup: Path, canary_phase: str | None = None):
     """Bind only the reviewed fixed adapter to complete signed release data.
 
     This is read-only. The guest manifest copy is a private byte-for-byte copy
@@ -3736,12 +3966,19 @@ def bind_v2_release_actions(manifest_path: Path, expected_sha256: str,
     plan = verify_v2_release_plan(manifest)
     commit = verify_source_identity(manifest, source_root)
     verify_v2_release_sources(manifest, source_root)
-    required, blockers = _verify_required_receipts(
-        manifest, digest, receipts_dir, trust_dir, commit)
+    canary_context = None
+    if canary_phase is not None:
+        canary_context = _v2_canary_evidence(
+            manifest, digest, receipts_dir, trust_dir, source_root, commit, phase=canary_phase)
+        required, blockers = canary_context["required"], []
+    else:
+        required, blockers = _verify_required_receipts(
+            manifest, digest, receipts_dir, trust_dir, commit)
     if blockers:
         raise ReleaseBlocked("owner route v2 adapter evidence is incomplete: "
                              + "; ".join(blockers))
-    verify_v2_release_readbacks(required, manifest)
+    if canary_context is None:
+        verify_v2_release_readbacks(required, manifest)
     _v2_verify_prepare_ack(receipts_dir, trust_dir, manifest, digest, commit,
                            required["operator_recovery"])
     transport_path = Path(__file__).with_name("v2_operator_transport.py")
@@ -3779,20 +4016,23 @@ def bind_v2_release_actions(manifest_path: Path, expected_sha256: str,
         route=route, release_id=manifest["release_id"],
         manifest_sha256=digest, commit=commit, receipts_dir=receipts_dir)
     journal = transport.FixedV2GuestJournalReadback(
-        route=route, release_id=manifest["release_id"],
+        route=route, release_id=guest["erp_stage_release_id"],
         manifest_sha256=guest["operator_manifest_sha256"],
         operator_sha256=guest["operator_sha256"],
         preimage_sha256=preimage_sha,
         backup_path=guest_journal_backup,
         backup_sha256=guest["post_journal_backup_sha256"])
-    installed = transport.FixedV2GuestContainerReadback(
-        route=route, release_id=manifest["release_id"],
+    baseline = _v2_completed_erp_baseline(required["erp_dependencies"], manifest)
+    installed = transport.FixedV2CompletedERPReadback(
+        authority=baseline, source_root=source_root.resolve(strict=True).parents[1],
+        source_sha256=plan["source_sha256"], history_dir=receipts_dir,
+        route=route, release_id=guest["erp_stage_release_id"],
         manifest_sha256=guest["operator_manifest_sha256"],
         operator_sha256=guest["operator_sha256"],
         preimage=full_preimage, candidate_images=candidate_images,
         release_images=plan["images"], release_containers=plan["containers"])
     runtime = transport.FixedV2GuestRuntimeReadback(
-        route=route, release_id=manifest["release_id"],
+        route=route, release_id=guest["erp_stage_release_id"],
         manifest_sha256=guest["operator_manifest_sha256"],
         operator_sha256=guest["operator_sha256"],
         preimage_sha256=preimage_sha, source_sha256=plan["source_sha256"])
@@ -3822,12 +4062,18 @@ def bind_v2_release_actions(manifest_path: Path, expected_sha256: str,
     }
     actions = transport.FixedV2ReleaseActions(
         cas=cas, journal=journal, deployed=deployed,
-        guest_rollback=transport.FixedV2GuestImageRollback(
+        guest_rollback=transport.FixedV2CompletedERPRetention(
             route=route, installed=installed),
         stopper=transport.FixedV2NewServiceStopper(
             cas=cas, held_route=held_route,
             old_primary=core["old_primary_identity"]),
-        snapshot_dir=receipts_dir)
+        snapshot_dir=receipts_dir,
+        canary_store=transport.FixedV2CanaryPermitStore(
+            policy=canary_context["policy"],
+            runtime_files=canary_context["runtime_files"],
+            public_key_bytes=canary_context["public_key_bytes"],
+            release_id=manifest["release_id"], manifest_sha256=digest,
+            commit=commit, intent_dir=receipts_dir) if canary_context is not None else None)
     APPROVED_V2_ACTIVATION = actions
     return actions
 
@@ -3845,38 +4091,54 @@ def main():
     mode.add_argument("--apply", action="store_true")
     mode.add_argument("--verify-acceptance", action="store_true")
     mode.add_argument("--rollback", action="store_true")
+    mode.add_argument("--canary-preflight", action="store_true")
+    mode.add_argument("--canary-enroll", action="store_true")
+    mode.add_argument("--canary-execute", action="store_true")
+    mode.add_argument("--canary-accept", action="store_true")
+    mode.add_argument("--canary-rollback", action="store_true")
     parser.add_argument("--guest-operator-manifest-copy", type=Path)
     parser.add_argument("--guest-journal-backup", type=Path)
     args = parser.parse_args()
     if (args.guest_operator_manifest_copy is None) != (
             args.guest_journal_backup is None):
         parser.error("both private guest operator manifest copy and journal backup are required")
-    if not args.preflight and args.guest_operator_manifest_copy is None:
+    if not (args.preflight or args.canary_preflight) and args.guest_operator_manifest_copy is None:
         raise SystemExit(
             "No approved operator adapter: both private guest artifacts are required")
+    canary_phase = ("enrollment" if args.canary_preflight or args.canary_enroll
+                    else "execution" if args.canary_execute
+                    else "acceptance" if args.canary_accept
+                    else "rollback" if args.canary_rollback else None)
     if args.guest_operator_manifest_copy is not None:
         bind_v2_release_actions(
             args.manifest, args.manifest_sha256, args.receipts_dir,
             args.public_key, args.source_root,
             guest_manifest_copy=args.guest_operator_manifest_copy,
-            guest_journal_backup=args.guest_journal_backup)
-    if args.apply:
+            guest_journal_backup=args.guest_journal_backup, canary_phase=canary_phase)
+    if args.canary_execute:
+        result = prepare_v2_canary_execution(
+            args.manifest, args.manifest_sha256, args.receipts_dir,
+            args.public_key, args.source_root, actions=APPROVED_V2_ACTIVATION)
+    elif args.apply or args.canary_enroll:
         result = apply_v2_release(
             args.manifest, args.manifest_sha256, args.receipts_dir,
-            args.public_key, args.source_root, actions=APPROVED_V2_ACTIVATION)
-    elif args.verify_acceptance:
+            args.public_key, args.source_root, actions=APPROVED_V2_ACTIVATION,
+            bounded_canary=args.canary_enroll)
+    elif args.verify_acceptance or args.canary_accept:
         result = verify_v2_acceptance(
             args.manifest, args.manifest_sha256, args.receipts_dir,
-            args.public_key, args.source_root, actions=APPROVED_V2_ACTIVATION)
-    elif args.rollback:
+            args.public_key, args.source_root, actions=APPROVED_V2_ACTIVATION,
+            bounded_canary=args.canary_accept)
+    elif args.rollback or args.canary_rollback:
         result = rollback_v2_release(
             args.manifest, args.manifest_sha256, args.receipts_dir,
             args.public_key, args.source_root, actions=APPROVED_V2_ACTIVATION)
     else:
         result = preflight(args.manifest, args.manifest_sha256, args.receipts_dir,
-                           args.public_key, args.source_root)
+                           args.public_key, args.source_root,
+                           canary_phase=canary_phase)
     print(json.dumps(result, sort_keys=True, indent=2))
-    return 0 if not args.preflight or result["ready"] else 2
+    return 0 if not (args.preflight or args.canary_preflight) or result["ready"] else 2
 
 
 if __name__ == "__main__":

@@ -54,6 +54,7 @@ class RouteContract(unittest.TestCase):
         self.pin = route.key_sha256(self.private.public_key())
 
     def test_private_worker_claims_only_pinned_canary_without_old_primary_visibility(self):
+        from open_webui.utils import agentic_canary_policy as canary
         from open_webui import owner_route_only
         from open_webui.utils import agentic_governance as ledger
         from open_webui.utils import agentic_gateway_sessions as gateway
@@ -89,7 +90,10 @@ class RouteContract(unittest.TestCase):
                 'assigned_user': 'ai-projects@abitcons.com',
                 'revision': 'project-rev-1'}
         trust = {'project_id': project, 'owner_id': OWNER_A, 'target_id': TARGET}
+        # This fixture isolates the pre-existing owner/epoch claim fence.
+        # Signed one-PM canary admission is covered by test_agentic_canary_policy.
         with patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}), \
+             patch.object(canary, 'is_private', return_value=False), \
              patch.multiple(owner_route_only, APPROVED_LEDGER_PATH=private,
                             PRIVATE_WORKER_SCHEMA_ENABLED=True), \
              patch.object(ledger, 'path', return_value=private):
@@ -1471,6 +1475,10 @@ process.stdout.write('verified\\n');
             self.assertIsNone(route.pinned_admission_route(db, sid))
 
     def test_v2_event_inbox_is_separate_signed_idempotent_and_held(self):
+        from contextlib import asynccontextmanager
+        from unittest.mock import AsyncMock
+        from open_webui.utils import agentic_canary_policy as canary
+        from open_webui.utils import agentic_bridge as bridge_module
         from fastapi import HTTPException
         from open_webui.routers import agentic_owner_gateway as gateway
         from open_webui import owner_route_only
@@ -1514,7 +1522,18 @@ process.stdout.write('verified\\n');
             return asyncio.run(gateway.receive_erp_event_v2(
                 Request(value, key=key, raw=raw)))
 
-        with patch.object(ledger, 'path', return_value=self.registry.database), \
+        @asynccontextmanager
+        async def transport_only_readback(*args, **kwargs):
+            yield None
+
+        # Isolate signed HMAC/receipt transport here; the new canary test suite
+        # exercises this same route with real transition/readback/pin guards.
+        with patch.object(canary, 'is_private', return_value=False), \
+             patch.object(canary, 'ingress_readback', side_effect=transport_only_readback), \
+             patch.object(gateway, '_config', return_value={}), \
+             patch.object(bridge_module, 'ERPBridge',
+                          return_value=SimpleNamespace(close=AsyncMock())), \
+             patch.object(ledger, 'path', return_value=self.registry.database), \
              patch.dict(os.environ, {'ABIT_CORE_STARTUP_PROFILE': 'owner_route_only'}), \
              patch.object(owner_route_only, 'require_private_worker_boundary',
                           side_effect=gateway._v2_event_trust), \

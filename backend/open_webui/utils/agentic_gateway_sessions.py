@@ -77,6 +77,12 @@ def large_reference_transport(row, packet):
     )
 
 
+def frozen_context_required(row, packet):
+    """Original large-context and private canary reads both require confirmation."""
+    from open_webui.utils import agentic_canary_policy as canary
+    return canary.is_private() or large_reference_transport(row, packet)
+
+
 GATEWAY_WIRE_MAX_BYTES = 300_000
 ADMISSION_RECEIPT_DOMAIN = b'agov-admission-receipt-v1\n'
 ACTION_RESPONSE_DOMAIN = b'agov-action-response-v1\n'
@@ -96,7 +102,7 @@ def _gateway_response_bytes(result, *, call_id):
 async def preflight_large_context_read(row, packet, *, config, bridge=None, db_path=None,
                                        operation=None):
     """Prove the entire read fits its existing response bound before any intent."""
-    if not large_reference_transport(row, packet):
+    if not frozen_context_required(row, packet):
         return None
     if (ledger.work_packet_digest(packet) != row['packet_hash']
             or json.loads(row['work_packet']) != packet):
@@ -203,7 +209,7 @@ def _completed_context_confirmation(db, sid, row, packet):
 
 def require_large_context_confirmation(row, packet, db_path=None):
     """Fail closed before accepting a large reference-only AGOV RESULT."""
-    if not large_reference_transport(row, packet):
+    if not frozen_context_required(row, packet):
         return False
     if ledger.work_packet_digest(packet) != row['packet_hash']:
         raise CapabilityUnavailable('The original large WorkPacket digest changed')
@@ -252,7 +258,7 @@ def _completed_initial_context_read(db, sid, row, packet):
     ).fetchall()
     if len(reads) != 1 or reads[0]['state'] != 'completed':
         raise CapabilityUnavailable('The original frozen context read is missing or unsettled')
-    if large_reference_transport(row, packet):
+    if frozen_context_required(row, packet):
         return _verify_full_context_read(db, sid, reads[0]['call_id'], row, packet)
     try:
         result = json.loads(reads[0]['result_json'])
@@ -330,7 +336,7 @@ def require_paged_backlog_observation(row, packet, db_path=None):
             raise CapabilityUnavailable('Paged backlog observation belongs to another owner')
         sid = session['session_id']
         _completed_initial_context_read(db, sid, row, packet)
-        if large_reference_transport(row, packet):
+        if frozen_context_required(row, packet):
             _completed_context_confirmation(db, sid, row, packet)
         receipts = db.execute(
             "SELECT * FROM governance_gateway_call WHERE session_id=? "
@@ -545,6 +551,8 @@ async def _authority(scope, *, bridge, project_gate, config, db_path=None, admit
     }
     if scope != expected:
         raise ValueError('Gateway scope differs from the original server-owned work packet')
+    from open_webui.utils import agentic_canary_policy as canary
+    canary.check_gateway(row, original)
     _profile(config, expected)
     boundary = await bridge.gateway_boundary(expected)
     if not isinstance(boundary, dict) or boundary != {
@@ -575,7 +583,10 @@ async def _authority(scope, *, bridge, project_gate, config, db_path=None, admit
 async def proof(scope, *, bridge, project_gate, config, registry, db_path=None,
                 session_secret=None):
     """Read-only capability negotiation. It does not admit a session or run."""
-    await _authority(scope, bridge=bridge, project_gate=project_gate, config=config, db_path=db_path)
+    authority = await _authority(
+        scope, bridge=bridge, project_gate=project_gate, config=config, db_path=db_path)
+    from open_webui.utils import agentic_canary_policy as canary
+    permit = canary.check_gateway(*authority, registry=registry) if canary.is_private() else None
     if session_secret is None:
         from open_webui.utils.agentic_owner_route_protocol import pinned_invocation_route
         with connect(db_path) as db:
@@ -600,7 +611,9 @@ async def proof(scope, *, bridge, project_gate, config, registry, db_path=None,
         'gateway_session_id': session_id(scope) if session_secret is None else session_id(scope, secret=session_secret),
         'enforced_tool_scopes': scope['tool_scopes'],
         'external_write_allowlist': sorted(
-            {x.capability for x in registry.values() if not x.read_only and x.capability in scope['tool_scopes']}
+            {x.capability for name, x in registry.items()
+             if not x.read_only and x.capability in scope['tool_scopes']
+             and (permit is None or name in canary.READ_OPERATIONS)}
         ),
         'proof_id': 'agwp_' + secrets.token_hex(24),
         'issued_at': now,
@@ -631,7 +644,13 @@ async def admit(value, *, bridge, project_gate, config, registry, db_path=None,
     expected_sid = session_id(scope) if session_secret is None else session_id(scope, secret=session_secret)
     if initial['gateway_session_id'] != final['gateway_session_id'] or final['gateway_session_id'] != expected_sid:
         raise ValueError('Gateway session changed between preflight and submission')
-    await _authority(scope, bridge=bridge, project_gate=project_gate, config=config, db_path=db_path, admitted=True)
+    authority = await _authority(
+        scope, bridge=bridge, project_gate=project_gate, config=config, db_path=db_path, admitted=True)
+    from open_webui.utils import agentic_canary_policy as canary
+    permit = canary.check_gateway(*authority, registry=registry) if canary.is_private() else None
+    if permit is not None and any(proof.get('external_write_allowlist') != []
+                                  for proof in (initial, final)):
+        raise canary.CanaryHeld('canary_admission_has_write_allowance')
     if final['expires_at'] <= int(time.time()):
         raise ValueError('Gateway proof expired during native admission checks; no browser submission')
     # Re-check installed capabilities; a formerly available adapter can be revoked.
@@ -1042,6 +1061,9 @@ async def _call_locked(body, *, bridge, project_gate, config, registry,
     row, packet = await _authority(
         scope, bridge=bridge, project_gate=project_gate, config=config, db_path=db_path, admitted=True
     )
+    from open_webui.utils import agentic_canary_policy as canary
+    canary.check_gateway(row, packet, operation=body['operation'],
+                         arguments=body['arguments'], registry=registry)
     _profile(config, scope)
     # Trusted pure validation may reject a new request without reserving a call
     # or binding a conversation. Original receipts above remain authoritative.
@@ -1066,7 +1088,7 @@ async def _call_locked(body, *, bridge, project_gate, config, registry,
             raise CapabilityUnavailable('Paged backlog capture differs or exceeds its operation budget')
     prefetched_full_context = None
     if (body['operation'] == 'context.read' and body['arguments'] == {}
-            and large_reference_transport(row, packet)):
+            and frozen_context_required(row, packet)):
         prefetched_full_context = await preflight_large_context_read(
             row, packet, config=config, bridge=bridge, db_path=db_path, operation=op
         )
@@ -1089,8 +1111,10 @@ async def _call_locked(body, *, bridge, project_gate, config, registry,
         if v2_verified:
             _current_v2_route_for_new_call(db, sid, scope)
         _owned(db, row['invocation_id'])
+        canary.check_gateway(row, packet, db=db, operation=body['operation'],
+                             arguments=body['arguments'], registry=registry)
         guard_client(db, row['invocation_id'], body['client_session_hash'])
-        if large_reference_transport(row, packet):
+        if frozen_context_required(row, packet):
             bound = db.execute(
                 'SELECT client_session_hash FROM governance_gateway_session WHERE session_id=?',
                 (sid,),
@@ -1115,7 +1139,7 @@ async def _call_locked(body, *, bridge, project_gate, config, registry,
                 else:
                     _completed_context_confirmation(db, sid, row, packet)
         elif body['operation'] == 'context.confirm':
-            raise CapabilityUnavailable('Context confirmation applies only to a large reference handoff')
+            raise CapabilityUnavailable('Context confirmation requires an original reference or canary handoff')
         if body['operation'] == 'context.backlog_page':
             _completed_initial_context_read(db, sid, row, packet)
             if db.execute(
@@ -1125,7 +1149,7 @@ async def _call_locked(body, *, bridge, project_gate, config, registry,
             ).fetchone():
                 raise CapabilityUnavailable('Replay the original Project backlog page call ID')
         elif (body['operation'] == 'context.read' and body['arguments'] == {}
-              and not large_reference_transport(row, packet)
+              and not frozen_context_required(row, packet)
               and (packet.get('project_backlog') or {}).get('schema_version') == 2
               and row['target_role'] in {'solution_architect', 'project_manager'}
               and db.execute(
@@ -1198,7 +1222,7 @@ async def _call_locked(body, *, bridge, project_gate, config, registry,
     finally:
         CURRENT_DB.reset(context)
     if (body['operation'] == 'context.read' and body['arguments'] == {}
-            and large_reference_transport(row, packet)):
+            and frozen_context_required(row, packet)):
         if (
             not isinstance(result, dict)
             or result.get('work_packet') != packet

@@ -8,15 +8,20 @@ no caller-selected host, binary, helper or shell command.
 """
 from __future__ import annotations
 
+import base64
 import copy
+import importlib.util
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import resource
+import secrets
+import sqlite3
 import stat
 import subprocess
+import time
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import (
@@ -30,6 +35,17 @@ CORE_RUNTIME = "/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/ru
 CORE_PRIVATE_DATA_DIR = "/srv/abit-dev-linux/abit-ai/data/owner-route-v2"
 CORE_OWNER_UID = 999
 CORE_INSTALLED_FILES = {
+    "core_canary_policy": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_canary_policy.py", 999),
+    "core_governance": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_governance.py", 999),
+    "core_events": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_events.py", 999),
+    "core_executor": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_executor.py", 999),
+    "core_gateway_sessions": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_gateway_sessions.py", 999),
+    "core_gateway_operations": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_gateway_operations.py", 999),
+    "core_erp_channel": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_erp_channel.py", 999),
+    "core_bridge": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_bridge.py", 999),
+    "core_control_intents": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_control_intents.py", 999),
+    "core_onboarding": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_onboarding.py", 999),
+    "core_contract_validator": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_contracts/validator.py", 999),
     "core_app": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/owner_route_only.py", 999),
     "core_gateway": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/routers/agentic_owner_gateway.py", 999),
     "core_primary": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_relay_scope_v2.py", 999),
@@ -999,6 +1015,9 @@ class FixedV2GuestContainerReadback:
             "readback", release_id=self.release_id,
             manifest_sha256=self.manifest_sha256,
             operator_sha256=self.operator_sha256)
+        return self._validate_installed(receipt)
+
+    def _validate_installed(self, receipt: dict) -> dict:
         current = receipt["container_roles"]
         images = receipt["image_roles"]
         if (receipt["preimage_sha256"] != self.preimage_sha256
@@ -1027,6 +1046,176 @@ class FixedV2GuestContainerReadback:
             raise OperatorRouteDenied("fixed guest installed result digest differs")
         return {"image_roles": images, "container_roles": current,
                 "result_sha256": receipt["result_sha256"]}
+
+
+class FixedV2CompletedERPReadback(FixedV2GuestContainerReadback):
+    """Fresh observation of a separately signed, reconciled ERP baseline.
+
+    No raw install readback is used: its original journal remains uncertain.
+    The three read-only programs are source-pinned, sent only over the fixed
+    SSH route, and receive no caller-selected command, host or path.
+    """
+
+    def __init__(self, *, authority: dict, source_root: Path, source_sha256: dict,
+                 history_dir: Path, **kwargs):
+        super().__init__(**kwargs)
+        self.authority = copy.deepcopy(authority)
+        self.source_root = Path(source_root).resolve(strict=True)
+        self.source_sha256 = copy.deepcopy(source_sha256)
+        self.history_dir = Path(history_dir)
+        self._programs = {
+            "probe_source_sha256": self.source_root /
+                "deployment/abitdot-only-continuation-20261123/completed_erp_baseline.py",
+            "completion_operator_sha256": self.source_root /
+                "deployment/linux/abit-ai/erp_postmigration_completion_operator.py",
+            "recovery_operator_sha256": self.source_root /
+                "deployment/linux/abit-ai/erp_postmigration_recovery_operator.py",
+        }
+        self.baseline_sha256 = self.authority.get("baseline_sha256")
+        self._helper().validate(
+            self.authority, release_id=self.authority.get("release_id"),
+            erp_stage_release_id=self.release_id, site_id="erp.abit.ai",
+            deployed_app_commit=self.authority.get("deployed_app_commit"),
+            guest_manifest_sha256=self.manifest_sha256,
+            guest_operator_sha256=self.operator_sha256,
+            source_sha256=self.source_sha256)
+        self._verify_history()
+        baseline = self.authority["baseline"]
+        self._validate_installed({
+            "preimage_sha256": self.preimage_sha256,
+            "container_roles": baseline["container_roles"],
+            "image_roles": baseline["image_roles"],
+            "result_sha256": hashlib.sha256(
+                _canonical(baseline["container_roles"])).hexdigest(),
+        })
+        expected_retained = {
+            role: {**self.preimage[role], "running": False}
+            for role in self._APP_IMAGE_ROLE
+        }
+        if _canonical(baseline["retained_original_app_containers"]) != _canonical(expected_retained):
+            raise OperatorRouteDenied("completed ERP retained original inventory differs")
+
+    def _sources(self):
+        result = {}
+        for key, path in self._programs.items():
+            raw = path.read_bytes()
+            if (not 0 < len(raw) <= 131072
+                    or hashlib.sha256(raw).hexdigest() != self.authority[key]
+                    or _sha(path) != self.authority[key]):
+                raise OperatorRouteDenied("completed ERP read-only source changed")
+            result[key] = raw
+        return result
+
+    def _helper(self):
+        raw = self._sources()["probe_source_sha256"]
+        spec = importlib.util.spec_from_loader("orch21_completed_erp_readback", loader=None)
+        module = importlib.util.module_from_spec(spec)
+        exec(compile(raw, "<source-pinned-completed-erp-baseline>", "exec"), module.__dict__)
+        return module
+
+    def _verify_history(self):
+        def read(name):
+            path = self.history_dir / name
+            expected = _private_artifact_sha256(path, maximum=4 * 1024 * 1024)
+            raw = path.read_bytes()
+            if (hashlib.sha256(raw).hexdigest() != expected
+                    or _private_artifact_sha256(path, maximum=4 * 1024 * 1024) != expected):
+                raise OperatorRouteDenied("completed ERP historical evidence changed during read")
+            return raw
+        self._helper().verify_history(self.authority, read)
+
+    def _observe(self, v2_state):
+        if v2_state not in ("active", "inactive"):
+            raise OperatorRouteDenied("completed ERP release phase is invalid")
+        self._verify_history()
+        if (_sha(SSH_CONFIG) != self.route.ssh_config_sha256
+                or _sha(SSH_KNOWN_HOSTS) != APPROVED_SSH_KNOWN_HOSTS_SHA256):
+            raise OperatorRouteDenied("completed ERP fixed SSH route changed")
+        sources = self._sources()
+        challenge = secrets.token_hex(32)
+        payload = _canonical({"authority": self.authority, "challenge": challenge,
+                              "v2_state": v2_state})
+        def encoded(raw):
+            return repr(base64.b64encode(raw).decode("ascii"))
+        program = (
+            "import base64,hashlib,json,os,sys,types\n"
+            "assert os.geteuid()==0\n"
+            "p=base64.b64decode(" + encoded(sources["probe_source_sha256"]) + ",validate=True)\n"
+            "c=base64.b64decode(" + encoded(sources["completion_operator_sha256"]) + ",validate=True)\n"
+            "r=base64.b64decode(" + encoded(sources["recovery_operator_sha256"]) + ",validate=True)\n"
+            "a=base64.b64decode(" + encoded(payload) + ",validate=True)\n"
+            "assert hashlib.sha256(p).hexdigest()==" + repr(self.authority["probe_source_sha256"]) + "\n"
+            "assert hashlib.sha256(a).hexdigest()==" + repr(hashlib.sha256(payload).hexdigest()) + "\n"
+            "m=types.ModuleType('orch21_completed_erp_baseline')\n"
+            "exec(compile(p,'<signed-readonly-baseline>','exec'),m.__dict__)\n"
+            "q=json.loads(a)\n"
+            "v=m.observe(q['authority'],challenge=q['challenge'],v2_state=q['v2_state'],"
+            "completion_source=c,recovery_source=r)\n"
+            "out=m.canonical(v)\n"
+            "assert len(out)<=262144\n"
+            "sys.stdout.buffer.write(out+b'\\n')\n"
+        ).encode()
+        started = time.monotonic()
+        result = subprocess.run(
+            self.route._ssh_argv("sudo -n python3 -B -"), input=program,
+            capture_output=True, timeout=900, check=False)
+        if result.returncode != 0 or result.stderr or len(result.stdout) > 262144:
+            raise OperatorRouteDenied("completed ERP read-only observation failed")
+        try:
+            def unique(pairs):
+                value = {}
+                for key, item in pairs:
+                    if key in value:
+                        raise ValueError("duplicate observation field")
+                    value[key] = item
+                return value
+            observation = json.loads(result.stdout, object_pairs_hook=unique)
+            self._helper().validate_observation(
+                observation, self.authority, challenge=challenge, v2_state=v2_state)
+        except (ValueError, TypeError, KeyError, RuntimeError) as error:
+            raise OperatorRouteDenied("completed ERP live baseline is not verified") from error
+        if time.monotonic() - started > 900:
+            raise OperatorRouteDenied("completed ERP read-only observation exceeded its bound")
+        self._verify_history()
+        self._sources()
+        return observation
+
+    def read_completed_baseline(self, *, v2_state):
+        return self._observe(v2_state)["baseline_sha256"]
+
+    def read_installed(self):
+        observed = self._observe("active")
+        baseline = observed["baseline"]
+        return self._validate_installed({
+            "preimage_sha256": self.preimage_sha256,
+            "container_roles": baseline["container_roles"],
+            "image_roles": baseline["image_roles"],
+            "result_sha256": hashlib.sha256(_canonical(baseline["container_roles"])).hexdigest(),
+        })
+
+    def read_retained(self):
+        return self._observe("inactive")
+
+
+class FixedV2CompletedERPRetention:
+    """Verify retained ERP after v2-only rollback; no ERP mutation method exists."""
+
+    def __init__(self, *, route, installed):
+        if (not isinstance(route, FixedV2OperatorCommandRoute)
+                or not isinstance(installed, FixedV2CompletedERPReadback)
+                or installed.route is not route):
+            raise OperatorRouteDenied("completed ERP retention requires the fixed baseline reader")
+        self.route = route
+        self.installed = installed
+
+    def verify_retained_erp_baseline(self, release_images):
+        if _canonical(release_images) != _canonical(self.installed.release_images):
+            raise OperatorRouteDenied("completed ERP retained image plan differs")
+        self.installed.read_retained()
+        return True
+
+    def read_retained(self):
+        return self.installed.read_retained()
 
 
 class FixedV2GuestRuntimeReadback:
@@ -1393,6 +1582,250 @@ class FixedV2NewServiceStopper:
 
 
 
+
+class FixedV2CanaryPermitStore:
+    """Install only a reviewed signed permit at fixed public-policy paths.
+
+    Each phase has an immutable exclusive intent before any file write.
+    Unknown outcomes require read-only reconciliation; install never retries,
+    creates a key, changes directory custody, or enables a route.
+    """
+
+    PERMIT = Path(CORE_PRIVATE_DATA_DIR) / "canary-permit.json"
+    PUBLIC_KEY = Path(CORE_PRIVATE_DATA_DIR) / "release-approval-public.pem"
+    IDENTITY = Path(CORE_PRIVATE_DATA_DIR) / "canary-runtime-identity.json"
+
+    def __init__(self, *, policy, runtime_files, public_key_bytes,
+                 release_id, manifest_sha256, commit, intent_dir):
+        if (not _RELEASE_ID.fullmatch(release_id)
+                or not _SHA256.fullmatch(manifest_sha256)
+                or not re.fullmatch(r"[0-9a-f]{40}", commit)
+                or not isinstance(intent_dir, Path) or not intent_dir.is_absolute()
+                or policy.PERMIT_PATH != self.PERMIT
+                or policy.PUBLIC_KEY_PATH != self.PUBLIC_KEY
+                or policy.RUNTIME_IDENTITY_PATH != self.IDENTITY
+                or str(policy.APPROVED_RUNTIME_ROOT) != CORE_RUNTIME
+                or policy.APPROVED_OWNER_UID != CORE_OWNER_UID
+                or hashlib.sha256(public_key_bytes).hexdigest() !=
+                   policy.PUBLIC_KEY_SHA256
+                or set(runtime_files) != set(policy.RUNTIME_FILES)):
+            raise OperatorRouteDenied("fixed canary policy bindings differ")
+        self.policy = policy
+        self.runtime_files = copy.deepcopy(runtime_files)
+        self.public_key_bytes = bytes(public_key_bytes)
+        self.release_id, self.manifest_sha256, self.commit = (
+            release_id, manifest_sha256, commit)
+        self.intent_dir = intent_dir
+        self.identity = {
+            "schema_version": 1, "policy_version": policy.POLICY_VERSION,
+            "release_id": release_id, "source_commit": commit,
+            "manifest_sha256": manifest_sha256,
+            "enforcement_sha256": policy.digest(runtime_files),
+            "runtime_root": CORE_RUNTIME,
+        }
+        self.identity_raw = policy.canonical(self.identity) + b"\n"
+        policy.verify_runtime_identity_bytes(
+            self.identity_raw, runtime_files=self.runtime_files)
+        self._attempted = False
+
+    def _parent(self):
+        parent = self.PERMIT.parent
+        if parent.resolve(strict=True) != parent:
+            raise OperatorRouteDenied("fixed canary directory is a symlink")
+        info = parent.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != CORE_OWNER_UID
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise OperatorRouteDenied("fixed canary directory custody differs")
+        return info
+
+    def _runtime(self):
+        if self.policy.installed_runtime_files() != self.runtime_files:
+            raise OperatorRouteDenied("installed canary enforcement source differs")
+
+    def _bytes(self, path):
+        return self.policy._protected_bytes(
+            path, owner=0, exact_mode=0o444,
+            limit=32768 if path == self.PERMIT else 8192)
+
+    def _verify(self, raw, *, now=None):
+        return self.policy.verify_permit_bytes(
+            raw, self.public_key_bytes, runtime_files=self.runtime_files,
+            now=now, expected_release_id=self.release_id,
+            expected_source_commit=self.commit,
+            expected_manifest_sha256=self.manifest_sha256)
+
+    def read_state(self, *, observed_at_unix=None):
+        """Forensic historical time may validate an expired permit, never install it."""
+        before = self._parent()
+        self._runtime()
+        if self._bytes(self.PUBLIC_KEY) != self.public_key_bytes:
+            raise OperatorRouteDenied("installed canary approval public key differs")
+        identity_raw = self._bytes(self.IDENTITY)
+        identity = self.policy.verify_runtime_identity_bytes(
+            identity_raw, runtime_files=self.runtime_files)
+        if identity != self.identity:
+            raise OperatorRouteDenied("installed canary runtime identity differs")
+        raw = self._bytes(self.PERMIT)
+        permit = self._verify(raw, now=observed_at_unix)
+        after = self._parent()
+        if (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino):
+            raise OperatorRouteDenied("canary directory changed during read")
+        return {
+            "phase": permit.phase, "permit_sha256": permit.envelope_sha256,
+            "runtime_identity_sha256": hashlib.sha256(identity_raw).hexdigest(),
+            "public_key_sha256": hashlib.sha256(self.public_key_bytes).hexdigest(),
+            "enforcement_sha256": permit.enforcement_sha256,
+            "runtime_files": copy.deepcopy(self.runtime_files),
+        }
+
+
+    def read_event(self, raw, *, observed_at_unix):
+        """Read the persisted original pin and inbox in one query-only snapshot."""
+        permit = self._verify(raw, now=observed_at_unix)
+        self._parent()
+        self._runtime()
+        if self._bytes(self.PUBLIC_KEY) != self.public_key_bytes:
+            raise OperatorRouteDenied("canary event approval key differs")
+        if self._bytes(self.IDENTITY) != self.identity_raw:
+            raise OperatorRouteDenied("canary event runtime identity differs")
+        path = self.PERMIT.parent / "agentic-governance.sqlite"
+        if path.resolve(strict=True) != path:
+            raise OperatorRouteDenied("canary event ledger path differs")
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            before = os.fstat(fd)
+            if (not stat.S_ISREG(before.st_mode) or before.st_uid != CORE_OWNER_UID
+                    or before.st_nlink != 1 or stat.S_IMODE(before.st_mode) != 0o600):
+                raise OperatorRouteDenied("canary event ledger custody differs")
+            with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
+                db.row_factory = sqlite3.Row
+                db.execute("PRAGMA query_only=ON")
+                db.execute("BEGIN")
+                self.policy._route(db, permit)
+                event = self.policy.bound_event(db, permit, processed=True)
+                pins = self.policy.bound_events(db)
+                pin = pins.get(permit.phase)
+                if (pin is None or pin["event_id"] != event["event_id"]
+                        or pin["sha256"] != self.policy.digest(event)
+                        or pin["permit_sha256"] != permit.envelope_sha256
+                        or pin["state"] != "processed"):
+                    raise OperatorRouteDenied("canary original event pin differs")
+                observed = {"phase": permit.phase, **{
+                    key: value for key, value in pin.items() if key != "state"}}
+            after = path.lstat()
+            if ((before.st_dev, before.st_ino, before.st_uid, before.st_mode, before.st_nlink)
+                    != (after.st_dev, after.st_ino, after.st_uid, after.st_mode, after.st_nlink)):
+                raise OperatorRouteDenied("canary event ledger identity changed")
+            self._runtime()
+            return observed
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _write_new(path, raw, mode):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                     | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            if os.write(fd, raw) != len(raw):
+                raise OperatorRouteDenied("canary durable write was incomplete")
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY
+                            | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+    def install(self, raw, *, expected_previous_sha256):
+        if os.geteuid() != 0 or self._attempted:
+            raise OperatorRouteDenied("canary install requires one fresh root-custody attempt")
+        self._attempted = True
+        before = self._parent()
+        self._runtime()
+        permit = self._verify(raw)  # Always current; forensic time is not accepted here.
+        if ((permit.phase == "enrollment" and expected_previous_sha256 is not None)
+                or (permit.phase == "execution" and (
+                    type(expected_previous_sha256) is not str
+                    or _SHA256.fullmatch(expected_previous_sha256) is None))):
+            raise OperatorRouteDenied("canary permit phase transition differs")
+        current = None
+        try:
+            current = hashlib.sha256(self._bytes(self.PERMIT)).hexdigest()
+        except FileNotFoundError:
+            pass
+        if current != expected_previous_sha256:
+            raise OperatorRouteDenied("canary permit preimage differs")
+        for path, expected in ((self.PUBLIC_KEY, self.public_key_bytes),
+                               (self.IDENTITY, self.identity_raw)):
+            try:
+                if self._bytes(path) != expected:
+                    raise OperatorRouteDenied("existing canary public identity differs")
+            except FileNotFoundError:
+                if permit.phase != "enrollment":
+                    raise OperatorRouteDenied("canary execution lacks original public identity") from None
+        directory = self.intent_dir
+        if directory.resolve(strict=True) != directory:
+            raise OperatorRouteDenied("canary intent directory has a symlink")
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != 0
+                or stat.S_IMODE(info.st_mode) != 0o700):
+            raise OperatorRouteDenied("canary intent directory is not private root custody")
+        intent = {
+            "schema": "abit.orch21.canary-permit-install-intent.v1",
+            "release_id": self.release_id, "manifest_sha256": self.manifest_sha256,
+            "commit": self.commit, "phase": permit.phase,
+            "permit_sha256": permit.envelope_sha256,
+            "expected_previous_sha256": expected_previous_sha256,
+            "runtime_identity_sha256": hashlib.sha256(self.identity_raw).hexdigest(),
+            "enforcement_sha256": permit.enforcement_sha256,
+            "original_request_replayed": False,
+        }
+        intent_raw = _canonical(intent) + b"\n"
+        intent_path = directory / (
+            self.release_id + ".v2-canary-" + permit.phase + ".install-intent.json")
+        self._write_new(intent_path, intent_raw, 0o600)
+        # No original intent is edited or deleted on any later failure.
+        for path, expected in ((self.PUBLIC_KEY, self.public_key_bytes),
+                               (self.IDENTITY, self.identity_raw)):
+            try:
+                self._bytes(path)
+            except FileNotFoundError:
+                self._write_new(path, expected, 0o444)
+        temporary = self.PERMIT.with_name(
+            ".canary-permit-" + permit.envelope_sha256 + ".prepared")
+        self._write_new(temporary, raw, 0o444)
+        current = None
+        try:
+            current = hashlib.sha256(self._bytes(self.PERMIT)).hexdigest()
+        except FileNotFoundError:
+            pass
+        after = self._parent()
+        self._runtime()
+        self._verify(raw)
+        if (current != expected_previous_sha256
+                or (before.st_dev, before.st_ino) != (after.st_dev, after.st_ino)):
+            raise OperatorRouteDenied("canary permit preimage changed before replace")
+        if expected_previous_sha256 is None:
+            # link is an atomic create-if-absent; no existing permit is replaced.
+            os.link(temporary, self.PERMIT, follow_symlinks=False)
+            os.unlink(temporary)
+        else:
+            os.replace(temporary, self.PERMIT)
+        parent_fd = os.open(self.PERMIT.parent, os.O_RDONLY | os.O_DIRECTORY
+                            | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            os.fsync(parent_fd)
+        finally:
+            os.close(parent_fd)
+        observed = self.read_state()
+        if observed["permit_sha256"] != permit.envelope_sha256:
+            raise OperatorRouteDenied("installed canary permit differs")
+        return {**observed, "install_intent_sha256": hashlib.sha256(intent_raw).hexdigest()}
+
+
 class FixedV2ReleaseActions:
     """One pinned release action object for controller activation and rollback.
 
@@ -1405,14 +1838,14 @@ class FixedV2ReleaseActions:
     def __init__(self, *, cas: SignedV2RouteCas,
                  journal: FixedV2GuestJournalReadback,
                  deployed: FixedV2DeploymentReadback,
-                 guest_rollback: FixedV2GuestImageRollback,
+                 guest_rollback: FixedV2CompletedERPRetention,
                  stopper: FixedV2NewServiceStopper,
-                 snapshot_dir: Path):
+                 snapshot_dir: Path, canary_store=None):
         route = cas.route
         if (not isinstance(cas, SignedV2RouteCas)
                 or not isinstance(journal, FixedV2GuestJournalReadback)
                 or not isinstance(deployed, FixedV2DeploymentReadback)
-                or not isinstance(guest_rollback, FixedV2GuestImageRollback)
+                or not isinstance(guest_rollback, FixedV2CompletedERPRetention)
                 or not isinstance(stopper, FixedV2NewServiceStopper)
                 or any(item.route is not route for item in
                        (journal, deployed, guest_rollback, stopper))
@@ -1429,6 +1862,24 @@ class FixedV2ReleaseActions:
         self.stopper = stopper
         self.snapshot_dir = snapshot_dir
         self._latest_snapshot = None
+        if canary_store is not None and not isinstance(canary_store, FixedV2CanaryPermitStore):
+            raise OperatorRouteDenied("fixed canary policy store differs")
+        self.canary_store = canary_store
+
+    def read_canary_policy(self, *, observed_at_unix=None):
+        if self.canary_store is None:
+            raise OperatorRouteDenied("signed canary policy store is not bound")
+        return self.canary_store.read_state(observed_at_unix=observed_at_unix)
+
+    def read_canary_event(self, raw, *, observed_at_unix):
+        if self.canary_store is None:
+            raise OperatorRouteDenied("signed canary policy store is not bound")
+        return self.canary_store.read_event(raw, observed_at_unix=observed_at_unix)
+
+    def install_canary_policy(self, raw, *, expected_previous_sha256):
+        if self.canary_store is None:
+            raise OperatorRouteDenied("signed canary policy store is not bound")
+        return self.canary_store.install(raw, expected_previous_sha256=expected_previous_sha256)
 
     def read_owner_route(self) -> dict:
         return self.route.read_owner_route()
@@ -1475,11 +1926,14 @@ class FixedV2ReleaseActions:
         self._latest_snapshot = observed
         return observed
 
-    def restore_erp_images(self, release_images: dict) -> bool:
+    def read_completed_erp_baseline(self, *, v2_state) -> str:
+        return self.guest_rollback.installed.read_completed_baseline(v2_state=v2_state)
+
+    def verify_retained_erp_baseline(self, release_images: dict) -> bool:
         if type(self._latest_snapshot) is not dict:
             raise OperatorRouteDenied(
                 "guest post journal preservation is not acknowledged")
-        return self.guest_rollback.restore_erp_images(release_images)
+        return self.guest_rollback.verify_retained_erp_baseline(release_images)
 
     def read_v2_rollback_state(self) -> dict:
         snapshot = self._latest_snapshot
@@ -1495,7 +1949,7 @@ class FixedV2ReleaseActions:
         if (set(statuses) != set(FixedV2NewServiceStopper.STOP_ORDER)
                 or any(state != "inactive" for state in statuses.values())):
             raise OperatorRouteDenied("guest rollback new services remain active")
-        self.guest_rollback.read_restored()
+        retained = self.guest_rollback.read_retained()
         current_rows = self.journal.read_guest_post_journal_rows()
         if (current_rows.get("rows_sha256") != snapshot.get("rows_sha256")
                 or _canonical(current_rows.get("row_counts")) !=
@@ -1507,13 +1961,15 @@ class FixedV2ReleaseActions:
             "old_primary_identity": copy.deepcopy(self.stopper.old_primary),
             "primary_running": True,
             "legacy_channel_running": True,
-            "images": {role: image["rollback_sha256"] for role, image in
+            "images": {role: image["candidate_sha256"] for role, image in
                        installed.release_images.items()},
-            "containers": {role: item["rollback_image_sha256"] for role, item in
+            "containers": {role: item["candidate_image_sha256"] for role, item in
                            installed.release_containers.items()},
-            # The guest operator proved the exact original DB/sites container
-            # IDs and volume mounts after restoring the app roles. No site
-            # volume was replaced by the image switch or rollback.
+            "rollback_policy": "retain_verified_completed_erp",
+            "completed_erp_baseline_sha256": retained["baseline_sha256"],
+            "erp_stage_retained": True, "erp_rollback_performed": False,
+            # Fresh readback rechecked protected records, site config, source,
+            # every container and all immutable historical intents.
             "site_records_preserved": True,
             "guest_post_journal_rows_sha256": snapshot["rows_sha256"],
         }

@@ -146,6 +146,13 @@ jobs:
           manifests = {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
                        for name in ('package.json', 'package-lock.json')}
           lock = json.loads((root / 'package-lock.json').read_text())
+          reviewed_vendor = {
+              'node': 'node_modules/xlsx', 'version': '0.20.3',
+              'resolved': 'https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz',
+              'integrity': 'sha512-oLDq3jw7AcLqKWH2AhCpVTZl8mf6X2YReP+Neh0SJUzV/BdZYjth94tG5toiMB1PPrYtxOCfaoUCkvtuH+3AJA==',
+              'archive_sha256': '8dc73fc3b00203e72d176e85b50938627c7b086e607c682e8d3c22c02bb99fe8',
+              'acquisition_azure_run_id': 11091,
+          }
           public_names = set()
           for node, item in lock['packages'].items():
               if not node:
@@ -153,8 +160,11 @@ jobs:
               assert not item.get('link'), 'npm advisory capture requires public registry packages'
               resolved = urllib.parse.urlsplit(item.get('resolved', ''))
               approved_bundle = reviewed_bundle_record(node, item, lock['packages'])
+              approved_vendor = node == reviewed_vendor['node'] and all(
+                  item.get(field) == reviewed_vendor[field] for field in ('version', 'resolved', 'integrity'))
               assert approved_bundle or 'inBundle' not in item, 'Unexpected bundled dependency'
-              assert approved_bundle or (resolved.scheme == 'https' and resolved.hostname == 'registry.npmjs.org'
+              assert approved_bundle or (resolved.scheme == 'https'
+                      and (resolved.hostname == 'registry.npmjs.org' or approved_vendor)
                       and not resolved.username and not resolved.password
                       and not resolved.query and not resolved.fragment), 'Unexpected dependency registry'
               public_names.add(node.rsplit('node_modules/', 1)[-1])
@@ -252,7 +262,8 @@ jobs:
               'azure_run_id': int(os.environ['BUILD_BUILDID']),
               'azure_agent_id': int(os.environ['AGENT_ID']), 'npm_version': version,
               'capture_verified': True, 'reports': captures, 'manifest_sha256': manifests,
-              'registry': 'https://registry.npmjs.org', 'advisory_triage_completed': False,
+              'registry': 'https://registry.npmjs.org', 'reviewed_vendor_input': reviewed_vendor,
+              'advisory_triage_completed': False,
               'runtime_reachability_established': False, 'dependency_fixes_applied': False,
               'release_security_acceptance': False, 'production_acceptance_proven': False,
               'interpretation': 'Untriaged public-package advisories; capture success is not security or production acceptance.',

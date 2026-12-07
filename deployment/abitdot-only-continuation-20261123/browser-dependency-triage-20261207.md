@@ -4,13 +4,13 @@
 
 Hold publication of the source `761dbff360ee3a45821231cc10fce1c9c86fdc97` frontend until the reachable parser/editor/diagram issues and identified KaTeX composition are addressed and verified in a new exact-source Azure run. This review covers all **3 critical package entries in the full audit and all 36 package entries in the omit-dev audit**, including its 24 high, 10 moderate and 2 low entries. The 39 distinct entries are accounted for in the grouped matrix. It is a static source and installed-package dataflow assessment, with primary maintainer/GitHub advisory verification. No malicious payload, local test, local audit, package installation or deployment was performed during triage.
 
-Run **11086 finished failed at 2026-12-07 18:58:35.281749 UTC**, at the Core backup fixture gate. Its successful earlier fixture/advisory-capture stages do not make it a successful release run. Any artifacts from that failed run are failure evidence, not a qualified release candidate. The subsequent lock-only run 11088 generated a candidate but failed its delta gate. No accepted generated-lock artifact, full verification of the repaired graph or deployment has resulted; proposed manifest pins alone do not establish remediation.
+Run **11086 finished failed at 2026-12-07 18:58:35.281749 UTC**, at the Core backup fixture gate. Its successful earlier fixture/advisory-capture stages do not make it a successful release run. Any artifacts from that failed run are failure evidence, not a qualified release candidate. The subsequent lock-only run 11088 generated a candidate but failed its delta gate. After reviewing the six materialized records from the unchanged Tailwind bundle, lock-only run 11091 succeeded with 25 retained offline fixture passes. This revision imports its accepted generated lock. Full verification of the repaired graph and deployment remain pending; lock preparation is not release acceptance.
 
 The selected narrow remediation is:
 
 - `prosemirror-view 1.41.6 → 1.42.3`; also `prosemirror-model 1.25.4 → 1.25.8`, because the patched view requires `^1.25.8`. Keep one model instance shared by Tiptap, state and transform.
 - `@xmldom/xmldom 0.8.13 → 0.8.15`, through an exact override; this remains within Mammoth 1.12.0's `^0.8.6` requirement.
-- `xlsx 0.18.5 → official SheetJS CE 0.20.3`, retaining imports under the name `xlsx`. Use the exact official URL `https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz`. Its actual archive digest and npm lock integrity must be acquired and matched in Azure; they are not invented in this note.
+- `xlsx 0.18.5 → official SheetJS CE 0.20.3`, retaining imports under the name `xlsx`. Use the exact official URL `https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz`. Its actual archive digest and npm lock integrity were acquired and matched in Azure run 11091; the retained values are recorded below.
 
 The remaining four selected records are:
 
@@ -117,7 +117,7 @@ The pure `reviewed_bundle_record(node, record, packages)` predicate is shared wi
 | `@rollup/plugin-commonjs 25.0.8`; `@sveltejs/adapter-node 2.1.2`; `glob 8.1.0` | Affected build option not used | Adapter-node is installed but svelte.config.js selects adapter-static. The inspected CommonJS plugin calls glob.sync(pattern) without an ignore option, and the fixed source/Azure paths contain no braces. The reported absolute-ignore/root-brace prerequisite is not present in this build path. |
 | `@sveltejs/vite-plugin-svelte 4.0.4`; `@sveltejs/vite-plugin-svelte-inspector 3.0.1`; `esbuild 0.21.5` | Development server not published | These entries inherit Vite/esbuild development-server findings. The inspector is apply:'serve'; the actual workflow produces a static build and publishes no Vite/inspector/esbuild server. Esbuild's reported CORS issue is its serve API, not build/transform. |
 | `fflate 0.8.2` | Residual advisory; affected parser not invoked | The only lock parent is jsPDF. Its actual browser entry imports zlibSync only; the inspected calls compress PDF data. No app fflate or unzipSync import was found. The ZIP64/unzipSync defect remains in the installed package, but no reachable extraction path was established. A future ZIP import requires a new review. |
-| `mermaid 11.15.0` | Block publication until repaired | Normal untrusted chat/file diagrams reach the architecture groupAlignments prototype writer and XY/radar rendering loops before post-render sanitization. Upgrade to11.16.1 with parser1.2.0/cytoscape3.33.3/KaTeX0.16.45 required by its metadata. The same patch covers all five reported Mermaid advisories; do not infer separate exploitability for every one. |
+| `mermaid 11.15.0` | Block publication until repaired | Normal untrusted chat/file diagrams reach the architecture groupAlignments prototype writer and XY/radar rendering loops before post-render sanitization. Upgrade to11.16.1 with parser1.2.0/cytoscape3.33.3/KaTeX 0.16.45 required by its metadata. The same patch covers all five reported Mermaid advisories; do not infer separate exploitability for every one. |
 | `katex 0.16.38` | Block pending writer mitigation; gadget remains | App math rendering omits an own trust setting and inserts KaTeX HTML; installed settings read inherited options. The currently reachable Mermaid pollution can therefore compose with the gadget. Selected compatible0.16.45 is not the advisory's0.18.2 patch. The maintainer-supported mitigation removes identified pollution writers through the Mermaid and SheetJS fixes; fresh installed-graph/audit verification remains required. |
 | `i18next 23.16.8` | Inspected advisory prerequisites absent | Only app call src/lib/i18n/index.ts:33 supplies three arguments. Installed BackendConnector passes both flags undefined at dist/esm/i18next.js:1652; ResourceStore calls deepExtend only at its if(deep) branch (404–405). Neither call sets overwrite=true. Locale dot-path normalization does not set overwrite. |
 | `protobufjs 7.6.4` | Inspected advisory prerequisites absent | Only lock parent is onnxruntime-web. Generated ONNX module explicitly requires protobufjs/minimal; model.ts decodes ModelProto binary bytes with a generated schema. Minimal entry contains Reader/Writer/util/rpc/roots, not the reflection parser. No application protobufjs or schema-parser import. |
@@ -207,14 +207,28 @@ A successful nonrelease artifact contains the actual validated lock, original of
 
 The full audit capture retains registry.npmjs.org origin validation, plus the shared exact bundled-record predicate. After the actual vendor integrity is obtained, the SheetJS allowance must require the exact `node_modules/xlsx` name, version, official URL and integrity. It must not permit arbitrary external packages, broadly trust a new hostname, or accept arbitrary bundled records.
 
+## Accepted Azure lock acquisition
+
+[Manual definition 191, run 11091](https://dev.azure.com/abit-consulting/Common/_build/results?buildId=11091&view=results) succeeded at 2026-12-07 19:58:32.622463 UTC on source `82f80c18ad3f8f12710d6eca9554632244c96350`, tree `3830020ca511802c486fcaf906b322381727f54d`, approved agent 258. The original retained log has all 25 declared fixture methods passed and zero failures/skips; its SHA256 is `2629c023f2be7936a0e6a590e1e9040cde0435c160267cd4c290a5ad8b8bd3da`.
+
+Published nonrelease artifact 6346 is `orch21-browser-dependency-lock-11091`. The accepted lock is 546,375 bytes with SHA256 `d28a2edf7255343eb2a1af58def43981e94c995dddda6361631266c57fbb61b2`: eight selected records plus root changed, seven old-SheetJS-exclusive records removed, and exactly six reviewed nested bundle records materialized. This revision copies those exact generated bytes without editing resolutions.
+
+The official SheetJS 0.20.3 archive is 2,409,319 bytes, SHA256 `8dc73fc3b00203e72d176e85b50938627c7b086e607c682e8d3c22c02bb99fe8`. Its npm integrity is:
+
+```text
+sha512-oLDq3jw7AcLqKWH2AhCpVTZl8mf6X2YReP+Neh0SJUzV/BdZYjth94tG5toiMB1PPrYtxOCfaoUCkvtuH+3AJA==
+```
+
+The independently read original archive contains 26 members and 8,097,792 decompressed bytes. Its package manifest names `xlsx` 0.20.3 with no dependency edges; that manifest's SHA256 is `bb9458277a69b41a304a89e45f19173ac0d23f2fc296091db49dba3c8b61c546`. No archive content was extracted or executed during the review. The full audit origin allowance now requires the exact xlsx node, version, official URL and this observed integrity. It does not allow other packages from the vendor hostname.
+
+The CLI principal's cloud artifact download was denied. Review and import therefore use the original job-owned files retained in the approved Linux worker's artifact directory, checked against the successful run's original source/helper/test/YAML, fixture, archive and lock digests. The vendor archive and accepted lock are also preserved privately on the host. This is not represented as a verified cloud download. The later frontend publisher still requires its own successful Azure artifact download and identity checks.
+
 ## Remaining acceptance work
 
-1. Review the actual Azure-generated lock and vendor metadata; commit the generated bytes without hand-editing package resolution.
-2. Bind the exact official SheetJS allowance to the observed archive integrity.
-3. Run the full existing exact-source Azure verification/build with fresh all/runtime advisory captures.
-4. Verify all eight selected package records, the single compatible ProseMirror model and absence of old vulnerable duplicate target copies in the actual installed dependency graph. Recheck the KaTeX writer-removal mitigation; do not label KaTeX 0.16.45 patched.
-5. Evaluate the new audit delta against these scoped conclusions; unexplained new or still-reachable findings remain a hold.
-6. Continue publication through its existing backup, approval, artifact and live-verification gates. Neither this triage nor the maintenance artifact changes those requirements.
+1. Run the full existing exact-source Azure verification/build with fresh all/runtime advisory captures.
+2. Verify all eight selected package records, the single compatible ProseMirror model and absence of old vulnerable duplicate target copies in the actual installed dependency graph. Recheck the KaTeX writer-removal mitigation; do not label KaTeX 0.16.45 patched.
+3. Evaluate the new audit delta against these scoped conclusions; unexplained new or still-reachable findings remain a hold.
+4. Continue publication through its existing backup, approval, artifact and live-verification gates. Neither this triage nor the maintenance artifact changes those requirements.
 
 All 36 runtime entries and the three full-audit critical entries are now classified. The other full-audit-only lower-severity development entries are outside this bounded review; this is not a general security certification. The grouped nonblocking cases are scoped to this source and deployment topology, and should be reconsidered if new SSR, Node services, Markdown parsers, sanitizer options or untrusted network peers are introduced.
 

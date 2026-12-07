@@ -458,6 +458,50 @@ class Planning(unittest.IsolatedAsyncioTestCase):
         item.update(existing_task_id=row['task_id'],existing_task_revision=row['task_revision'])
         if item['role']=='human':item['human_user']=row['assignees'][0]
 
+
+    def test_held_srs_draft_exclusion_preserves_full_snapshot_and_execution_policy(self):
+        draft = task_row('TASK-held-srs-draft', managed=True, executor_role='developer',
+                         srs_revision='native-srs-revision', requirement_ids=['REQ-API-02'],
+                         assignees=[], dispatch_released=False)
+        snapshot = backlog(self.project, [draft], [draft['task_id']])
+        snapshot['project_execution_policy'] = {'max_concurrency': 2}
+        snapshot['snapshot_sha256'] = planning._digest({
+            'project_id': self.project, 'tasks': snapshot['tasks'],
+            'project_execution_policy': snapshot['project_execution_policy'],
+        })
+        packet = {**self.packet, 'project_backlog': snapshot, 'project_execution_policy': {'max_concurrency': 2}}
+        retained = deepcopy(packet)
+        selected = planning._complete_backlog(packet)
+        self.assertEqual(selected['tasks'], [draft])
+        self.assertEqual(selected['context_sha256'], planning._digest({'project_id': self.project, 'tasks': []}))
+        self.assertEqual(packet, retained)
+        tampered = deepcopy(packet)
+        tampered['project_backlog']['project_execution_policy']['max_concurrency'] = 3
+        with self.assertRaisesRegex(ValueError, 'content digest'):
+            planning._complete_backlog(tampered)
+        # Existing managed source-run provenance remains independently valid.
+        old = task_row('TASK-managed-published', managed=True, source_run_id='published-original-run')
+        original = backlog(self.project, [old], [old['task_id']])
+        self.assertEqual(planning._complete_backlog({**self.packet, 'project_backlog': original}), original)
+        self.assertEqual(self.bridge.calls, [])
+
+    def test_held_srs_draft_exclusion_denies_claimed_unmanaged_or_incomplete_rows(self):
+        draft = task_row('TASK-held-srs-draft', managed=True, executor_role='developer',
+                         srs_revision='native-srs-revision', requirement_ids=['REQ-API-02'],
+                         assignees=[], dispatch_released=False)
+        for field, value in (
+            ('managed', False), ('executor_role', 'qa'), ('srs_revision', ''),
+            ('requirement_ids', []), ('status', 'Working'), ('dispatch_released', True),
+            ('dispatch_released', 0), ('assignees', ['human@example.test']),
+        ):
+            with self.subTest(field=field, value=value):
+                changed = {**draft, field: value}
+                packet = {**self.packet, 'project_backlog': backlog(
+                    self.project, [changed], [changed['task_id']])}
+                with self.assertRaisesRegex(ValueError, 'Only source-provenance'):
+                    planning._complete_backlog(packet)
+        self.assertEqual(self.bridge.calls, [])
+
     async def test_complete_paginated_project_backlog_never_silently_truncates(self):
         rows=[task_row('TASK-existing-'+str(i)) for i in range(111)]
         self.bridge.backlog_rows=rows

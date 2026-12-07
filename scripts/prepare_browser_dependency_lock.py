@@ -37,7 +37,7 @@ NODE_VERSION = "v24.22.2"
 SHEETJS_URL = "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
 HELPER = "scripts/prepare_browser_dependency_lock.py"
 TEST_FILE = "scripts/tests/test_browser_dependency_lock.py"
-FIXTURE_COUNT = 18
+FIXTURE_COUNT = 25
 MAX_DOWNLOAD = 32 * 1024 * 1024
 MAX_JSON = 1024 * 1024
 MAX_LOG_BYTES = 16 * 1024 * 1024
@@ -45,6 +45,54 @@ MAX_ARCHIVE_CONTENT = 128 * 1024 * 1024
 OLD_XLSX_DEPENDENCIES = {"adler-32": "~1.3.0", "cfb": "~1.2.1", "codepage": "~1.15.0",
                          "crc-32": "~1.2.1", "ssf": "~0.11.2", "wmf": "~1.0.1", "word": "~0.3.0"}
 REGISTRY = "https://registry.npmjs.org"
+# npm 11.19.1 materializes these already bundled children during lock-only
+# generation. Their bytes belong to this unchanged, integrity-pinned archive;
+# they are not separately fetched package origins.
+BUNDLE_PARENT = "node_modules/@tailwindcss/oxide-wasm32-wasi"
+BUNDLE_PARENT_RECORD = {
+    "version": "4.2.1",
+    "resolved": REGISTRY + "/@tailwindcss/oxide-wasm32-wasi/-/oxide-wasm32-wasi-4.2.1.tgz",
+    "integrity": "sha512-MGFB5cVPvshR85MTJkEvqDUnuNoysrsRxd6vnk1Lf2tbiqNlXpHYZqkqOQalydienEWOHHFyyuTSYRsLfxFJ2Q==",
+    "bundleDependencies": ["@napi-rs/wasm-runtime", "@emnapi/core", "@emnapi/runtime",
+                           "@tybys/wasm-util", "@emnapi/wasi-threads", "tslib"],
+    "cpu": ["wasm32"], "dev": True, "license": "MIT", "optional": True,
+    "dependencies": {
+        "@emnapi/core": "^1.8.1", "@emnapi/runtime": "^1.8.1",
+        "@emnapi/wasi-threads": "^1.1.0", "@napi-rs/wasm-runtime": "^1.1.1",
+        "@tybys/wasm-util": "^0.10.1", "tslib": "^2.8.1",
+    },
+    "engines": {"node": ">=14.0.0"},
+}
+BUNDLED_LOCK_RECORDS = {
+    BUNDLE_PARENT + "/node_modules/" + name: record for name, record in {
+        "@emnapi/core": {
+            "version": "1.8.1", "dev": True, "inBundle": True, "license": "MIT", "optional": True,
+            "dependencies": {"@emnapi/wasi-threads": "1.1.0", "tslib": "^2.4.0"},
+        },
+        "@emnapi/runtime": {
+            "version": "1.8.1", "dev": True, "inBundle": True, "license": "MIT", "optional": True,
+            "dependencies": {"tslib": "^2.4.0"},
+        },
+        "@emnapi/wasi-threads": {
+            "version": "1.1.0", "dev": True, "inBundle": True, "license": "MIT", "optional": True,
+            "dependencies": {"tslib": "^2.4.0"},
+        },
+        "@napi-rs/wasm-runtime": {
+            "version": "1.1.1", "dev": True, "inBundle": True, "license": "MIT", "optional": True,
+            "dependencies": {"@emnapi/core": "^1.7.1", "@emnapi/runtime": "^1.7.1",
+                             "@tybys/wasm-util": "^0.10.1"},
+            "funding": {"type": "github", "url": "https://github.com/sponsors/Brooooooklyn"},
+        },
+        "@tybys/wasm-util": {
+            "version": "0.10.1", "dev": True, "inBundle": True, "license": "MIT", "optional": True,
+            "dependencies": {"tslib": "^2.4.0"},
+        },
+        "tslib": {
+            "version": "2.8.1", "dev": True, "inBundle": True, "license": "0BSD", "optional": True,
+        },
+    }.items()
+}
+
 TARGETS = {
     "prosemirror-view": {
         "version": "1.42.3",
@@ -214,6 +262,28 @@ def exclusive_xlsx_nodes(packages):
     return old - other - {xlsx}
 
 
+def _same_json(actual, expected):
+    """Compare reviewed JSON records without accepting integers as booleans."""
+    if type(actual) is not type(expected):
+        return False
+    if type(expected) is dict:
+        return actual.keys() == expected.keys() and all(
+            _same_json(actual[key], value) for key, value in expected.items())
+    if type(expected) is list:
+        return len(actual) == len(expected) and all(
+            _same_json(left, right) for left, right in zip(actual, expected))
+    return actual == expected
+
+
+def reviewed_bundle_record(node, record, packages):
+    """Pure exact-record/parent predicate shared with full advisory capture."""
+    if type(node) is not str or type(packages) is not dict or node not in BUNDLED_LOCK_RECORDS:
+        return False
+    return (_same_json(packages.get(BUNDLE_PARENT), BUNDLE_PARENT_RECORD) and
+            _same_json(packages.get(node), record) and
+            _same_json(record, BUNDLED_LOCK_RECORDS[node]))
+
+
 def validate_lock(base, candidate, manifest, vendor):
     need(base.get("lockfileVersion") == candidate.get("lockfileVersion") == 3, "LOCK_VERSION_DRIFT")
     need({k: v for k, v in base.items() if k != "packages"} ==
@@ -224,7 +294,12 @@ def validate_lock(base, candidate, manifest, vendor):
     expected_root = dict(before[""])
     expected_root["dependencies"] = manifest["dependencies"]
     need(after[""] == expected_root, "LOCK_ROOT_DRIFT")
-    need(not (set(after) - set(before)), "UNREVIEWED_LOCK_ADDITION")
+    added = set(after) - set(before)
+    need(added == set(BUNDLED_LOCK_RECORDS), "UNREVIEWED_LOCK_ADDITION")
+    need(_same_json(before.get(BUNDLE_PARENT), BUNDLE_PARENT_RECORD) and
+         _same_json(after.get(BUNDLE_PARENT), BUNDLE_PARENT_RECORD), "BUNDLE_PARENT_DRIFT")
+    need(all(reviewed_bundle_record(node, after[node], after) for node in added),
+         "BUNDLED_RECORD_DRIFT")
     removed = set(before) - set(after)
     need(removed <= exclusive_xlsx_nodes(before), "UNREVIEWED_LOCK_REMOVAL")
     required = dict(TARGETS)
@@ -261,13 +336,16 @@ def validate_lock(base, candidate, manifest, vendor):
         if not node:
             continue
         need(not record.get("link"), "LINKED_DEPENDENCY_REJECTED")
+        if reviewed_bundle_record(node, record, after):
+            continue
+        need("inBundle" not in record, "UNREVIEWED_BUNDLED_DEPENDENCY")
         url = urllib.parse.urlsplit(record.get("resolved", ""))
         need(not url.username and not url.password and not url.query and not url.fragment and
              url.scheme == "https" and
              (url.hostname == "registry.npmjs.org" or
               (node == "node_modules/xlsx" and record["resolved"] == SHEETJS_URL)),
              "UNREVIEWED_DEPENDENCY_ORIGIN")
-    return {"changed": sorted(changed), "removed": sorted(removed), "added": []}
+    return {"changed": sorted(changed), "removed": sorted(removed), "added": sorted(added)}
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -529,8 +607,13 @@ def generate(context):
                                    context, "offline-fixtures", timeout=90)
     fixture_raw = regular(fixture_log, MAX_JSON)
     fixtures = verify_fixtures(fixture_raw, code)
+    # Preserve only validated public evidence before a later npm/lock hold.
+    # Raw npm logs and rejected, potentially unreviewed lock origins stay private.
+    emit(context, "offline-fixtures.log", fixture_raw)
     vendor_raw = download_vendor()
     vendor = inspect_vendor(vendor_raw)
+    emit(context, "xlsx-0.20.3.tgz", vendor_raw)
+    emit(context, "sheetjs-package-metadata.json", (json.dumps(vendor, indent=2) + "\n").encode())
     need(regular(root / "package.json") == manifest_raw and regular(root / "package-lock.json") == old_raw and
          git(root, "rev-parse", "HEAD").decode().strip() == context["source_commit"] and
          git(root, "status", "--porcelain=v1", "--untracked-files=all").strip() == b"",
@@ -558,14 +641,15 @@ def generate(context):
         "output_lock_sha256": sha256(lock_raw), "source_sha256": source_hashes,
         "offline_fixtures": fixtures, "npm_command": npm_command,
         "npm_log_sha256": sha256(regular(npm_log, MAX_LOG_BYTES)), "vendor": vendor, "lock_delta": delta,
+        "bundled_origin": {"parent": BUNDLE_PARENT, "parent_version": BUNDLE_PARENT_RECORD["version"],
+                           "parent_integrity": BUNDLE_PARENT_RECORD["integrity"],
+                           "materialized_records": sorted(BUNDLED_LOCK_RECORDS),
+                           "parent_record_unchanged": True},
         "lock_regeneration_completed": True, "release_artifact": False,
         "dependency_security_acceptance": False, "production_acceptance_proven": False,
         "next_gate": "Review and commit the actual lock, then obtain a fresh full exact-source CI and advisory capture.",
     }
     emit(context, "package-lock.json", lock_raw)
-    emit(context, "offline-fixtures.log", fixture_raw)
-    emit(context, "xlsx-0.20.3.tgz", vendor_raw)
-    emit(context, "sheetjs-package-metadata.json", (json.dumps(vendor, indent=2) + "\n").encode())
     emit(context, "browser-dependency-lock-summary.json", (json.dumps(summary, indent=2) + "\n").encode())
     return summary
 

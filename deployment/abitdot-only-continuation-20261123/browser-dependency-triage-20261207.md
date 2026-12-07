@@ -1,10 +1,10 @@
-# Browser dependency security triage — Azure 11086
+# Browser dependency security triage and Azure lock evidence
 
 ## Decision and scope
 
 Hold publication of the source `761dbff360ee3a45821231cc10fce1c9c86fdc97` frontend until the reachable parser/editor/diagram issues and identified KaTeX composition are addressed and verified in a new exact-source Azure run. This review covers all **3 critical package entries in the full audit and all 36 package entries in the omit-dev audit**, including its 24 high, 10 moderate and 2 low entries. The 39 distinct entries are accounted for in the grouped matrix. It is a static source and installed-package dataflow assessment, with primary maintainer/GitHub advisory verification. No malicious payload, local test, local audit, package installation or deployment was performed during triage.
 
-Run **11086 finished failed at 2026-12-07 18:58:35.281749 UTC**, at the Core backup fixture gate. Its successful earlier fixture/advisory-capture stages do not make it a successful release run. Any artifacts from that failed run are failure evidence, not a qualified release candidate. Dependency regeneration, verification of the repaired dependency graph, and deployment remain unexecuted; proposed manifest pins alone do not establish remediation.
+Run **11086 finished failed at 2026-12-07 18:58:35.281749 UTC**, at the Core backup fixture gate. Its successful earlier fixture/advisory-capture stages do not make it a successful release run. Any artifacts from that failed run are failure evidence, not a qualified release candidate. The subsequent lock-only run 11088 generated a candidate but failed its delta gate. No accepted generated-lock artifact, full verification of the repaired graph or deployment has resulted; proposed manifest pins alone do not establish remediation.
 
 The selected narrow remediation is:
 
@@ -18,7 +18,7 @@ The remaining four selected records are:
 - `@mermaid-js/parser 1.1.1 → 1.2.0` and `cytoscape 3.33.1 → 3.33.3`, exact required companions of the patched Mermaid.
 - `katex 0.16.38 → 0.16.45`, the compatible version required by Mermaid 11.16.1. This **does not patch** the KaTeX prototype-pollution gadget, whose maintainer patch is 0.18.2. The selected workaround removes the identified reachable pollution writers in Mermaid and SheetJS; its verification remains pending. No unsupported KaTeX 0.18 override is introduced into Mermaid's 0.16 range.
 
-The eight package records are the complete selected lock delta. Existing `@chevrotain/types 11.1.2`, `commander 8.3.0`, `dayjs 1.11.20` and `@braintree/sanitize-url 7.1.2` already satisfy the new requirements and must remain unchanged.
+The eight package records are the complete set of intentional dependency changes. Lock-only generation also materializes six exact bundled-child records under the unchanged, already pinned Tailwind WASM parent, as reviewed below. Existing `@chevrotain/types 11.1.2`, `commander 8.3.0`, `dayjs 1.11.20` and `@braintree/sanitize-url 7.1.2` already satisfy the new requirements and must remain unchanged.
 
 The three critical audit entries do not, by themselves, establish a critical vulnerability in the published Python-served static application. Their platform/CI prerequisites and remaining maintenance obligations are recorded below. Likewise, `--omit=dev` is package classification, not proof that code is or is not included in a browser bundle.
 
@@ -51,6 +51,50 @@ Installed-package inspection used only the matching CI checkout:
 
 No inspection of credentials, user conversations, uploaded document contents or business records was needed.
 
+## Lock-generation readback — Azure 11088
+
+Run [11088](https://dev.azure.com/abit-consulting/Common/_build/results?buildId=11088&view=results) used the manual lock-only route on source `2093bb347c1b1c35cb7e4afd2c34e2e1fc79c554` and agent 258. It finished failed at **2026-12-07 19:34:04.198640 UTC**, with `UNREVIEWED_LOCK_ADDITION`. No nonrelease artifact was published. The original rejected candidate was preserved as:
+
+`ORCH21_AZURE_BROWSER_LOCK_11088_REJECTED_CANDIDATE_20261207.json`
+
+SHA256 `d28a2edf7255343eb2a1af58def43981e94c995dddda6361631266c57fbb61b2`; 546,375 bytes.
+
+The actual delta contains exactly eight changed target records plus the root dependency specification; seven removals exclusively belonging to the old SheetJS graph (`adler-32`, `cfb`, `codepage`, `frac`, `ssf`, `wmf`, `word`); and six additional records listed below. No other existing record changed. The source checkout remained on the queued commit, with only its lock modified.
+
+The private fixture and npm logs were no longer present at post-job readback. Although execution reached the later lock-validation boundary, this review does not claim independently retained evidence of all 18 original fixture results. The updated helper preserves verified public fixture/vendor evidence before npm or lock validation; private npm diagnostics and rejected arbitrary-origin locks remain excluded from artifacts. Its fixture suite now contains **25 methods**, pending execution in Azure.
+
+### Existing bundled parent
+
+The parent `node_modules/@tailwindcss/oxide-wasm32-wasi` has an unchanged complete lock record at **4.2.1**. Its full record already declares all six bundled names, their dependency ranges, `dev: true`, `optional: true`, and `cpu: ["wasm32"]`.
+
+- Archive: https://registry.npmjs.org/@tailwindcss/oxide-wasm32-wasi/-/oxide-wasm32-wasi-4.2.1.tgz
+- Integrity: `sha512-MGFB5cVPvshR85MTJkEvqDUnuNoysrsRxd6vnk1Lf2tbiqNlXpHYZqkqOQalydienEWOHHFyyuTSYRsLfxFJ2Q==`
+- Official version metadata SHA256: `3a2e2d9fbc23bf835e2b9d42b4ddf5befab8e2e9792956d8765da3f9a568a241`.
+- Official metadata reports 10,332,986 unpacked bytes / 113 files and no install lifecycle, optional or peer dependency edges.
+
+All added children are directly under that parent's `node_modules/`. Each has exact boolean `dev`, `optional` and `inBundle` flags set to true. Their individual `resolved` and `integrity` fields are absent because their bytes come from the parent archive.
+
+| Bundled child | Exact version | Dependencies |
+|---|---|---|
+| @emnapi/core | 1.8.1 | @emnapi/wasi-threads 1.1.0; tslib ^2.4.0 |
+| @emnapi/runtime | 1.8.1 | tslib ^2.4.0 |
+| @emnapi/wasi-threads | 1.1.0 | tslib ^2.4.0 |
+| @napi-rs/wasm-runtime | 1.1.1 | @emnapi/core ^1.7.1; @emnapi/runtime ^1.7.1; @tybys/wasm-util ^0.10.1 |
+| @tybys/wasm-util | 0.10.1 | tslib ^2.4.0 |
+| tslib | 2.8.1 | None |
+
+The complete child records also pin MIT licenses except tslib's 0BSD, and the single existing @napi-rs/wasm-runtime GitHub funding object. Their official version metadata agrees. The helper requires exact complete records, exact paths and the complete unchanged parent record; a missing child, extra child, changed field, nonboolean flag or changed parent fails. Arbitrary `inBundle` records and other missing-origin packages remain rejected.
+
+### Why lock-only npm materialized the children
+
+Installed npm 11.19.1's `@npmcli/arborist/lib/arborist/build-ideal-tree.js` explicitly opens bundled tarballs during complete lock-only generation, passes the parent's existing integrity to pacote extraction, then reads the actual bundled tree. This source was read without executing npm; SHA256:
+
+`1a860c5448c7b65dbd8bb26afab39282b645525f154cfe40b451e4a5dd8cecfa`.
+
+This explains the six additions as metadata for already pinned bundled bytes. No standalone child archive digest is substituted for the digest of those actual bytes. No second archive download was performed during review. The parent and children remain subject to the later full audit/build; this finding grants only the exact lock-normalization allowance.
+
+The pure `reviewed_bundle_record(node, record, packages)` predicate is shared with full advisory capture so that a generic external-origin or `inBundle` exception is unnecessary. It has no filesystem, environment, process or network effects.
+
 ## Grouped findings
 
 | Locked packages | Release assessment | Evidence and limitation |
@@ -70,7 +114,6 @@ No inspection of credentials, user conversations, uploaded document contents or 
 | `brace-expansion 2.1.0`; `immutable 5.1.5`; `nanoid 3.3.11`; `postcss 8.5.14`; `source-map-js 1.2.1`; `vite 5.4.21` | Build tooling; no demonstrated customer runtime sink | Relevant chains are Rollup/glob, Sass and PostCSS. Source has no application imports for these processors; inputs are committed build sources. PostCSS calls nanoid with a fixed6, not attacker-chosen size. Vite's reported high launch-editor issue requires Windows; no Vite dev/preview server is published. |
 | `tar 7.5.19` | Install path explicitly skipped | Only parent is onnxruntime-node1.21.0. Its archive download/extraction is an install-time CUDA path; pipeline explicitly sets ONNXRUNTIME_NODE_INSTALL_CUDA=skip. The frontend publisher uses separate guarded Python archive handling. |
 | `undici 7.28.0` | Build-only use; affected customer sink not established | Only application-source import is the pinned build downloader's ProxyAgent. Other parent i18next-parser uses Cheerio.load on local content, not Node Cheerio.fromURL; Cheerio's browser export omits that fetch API. Package-specific cache/WebSocket/BalancedPool/custom-TLS paths are not used. Build network and future Node uses remain maintenance scope; no blanket undici security approval. |
-
 | `@rollup/plugin-commonjs 25.0.8`; `@sveltejs/adapter-node 2.1.2`; `glob 8.1.0` | Affected build option not used | Adapter-node is installed but svelte.config.js selects adapter-static. The inspected CommonJS plugin calls glob.sync(pattern) without an ignore option, and the fixed source/Azure paths contain no braces. The reported absolute-ignore/root-brace prerequisite is not present in this build path. |
 | `@sveltejs/vite-plugin-svelte 4.0.4`; `@sveltejs/vite-plugin-svelte-inspector 3.0.1`; `esbuild 0.21.5` | Development server not published | These entries inherit Vite/esbuild development-server findings. The inspector is apply:'serve'; the actual workflow produces a static build and publishes no Vite/inspector/esbuild server. Esbuild's reported CORS issue is its serve API, not build/transform. |
 | `fflate 0.8.2` | Residual advisory; affected parser not invoked | The only lock parent is jsPDF. Its actual browser entry imports zlibSync only; the inspected calls compress PDF data. No app fflate or unzipSync import was found. The ZIP64/unzipSync defect remains in the installed package, but no reachable extraction path was established. A future ZIP import requires a new review. |
@@ -158,11 +201,11 @@ npm install --package-lock-only --ignore-scripts --no-audit --no-fund --force --
 
 The fixed official SheetJS archive is downloaded with redirects rejected and byte/time bounds, inspected in memory without extraction, and bound by both SHA256 and SHA512 npm integrity to the generated lock. Registry integrity pins for the selected view/model/xmldom/Mermaid/parser/cytoscape/KaTeX versions come from their primary version metadata. The complete decompressed tar stream, including extension headers and padding, is bounded before tarfile parses archive-controlled sizes.
 
-Only the eight necessary package records and the root dependency specifications may change. Removals are limited to dependencies exclusively needed by the old SheetJS package. Shared dependencies, including dev roots, must remain. No extra model copy, unreviewed dependency addition, unrelated version churn or changed source file other than the lock is accepted.
+Only the eight necessary existing package records and the root dependency specifications may change. Exactly six reviewed bundled-child records may be materialized under the unchanged Tailwind WASM parent described above; no other addition is accepted. Removals remain limited to dependencies exclusively needed by the old SheetJS package. Shared dependencies, including dev roots, must remain. No extra model copy, unrelated version churn or changed source file other than the lock is accepted.
 
-The nonrelease artifact contains the actual lock, original offline-fixture log, actual vendor archive/metadata and a source/run/agent/delta summary. It does not contain a production candidate or release acceptance.
+A successful nonrelease artifact contains the actual validated lock, original offline-fixture log, actual vendor archive/metadata and a source/run/agent/delta summary. Verified fixture logs and verified vendor archive/metadata are emitted as soon as safe, before npm/lock validation. The maintenance publication step must retain those safe original files even if a later guard fails. Unverified fixture output, private npm logs and rejected arbitrary-origin lock bytes are not exported. No maintenance output is a production candidate or release acceptance.
 
-The existing full audit capture initially allows only registry.npmjs.org URLs. After the actual vendor integrity is obtained, its narrowly scoped allowance must require the exact `node_modules/xlsx` name, version, official URL and integrity. It must not permit arbitrary external packages or broadly trust a new hostname.
+The full audit capture retains registry.npmjs.org origin validation, plus the shared exact bundled-record predicate. After the actual vendor integrity is obtained, the SheetJS allowance must require the exact `node_modules/xlsx` name, version, official URL and integrity. It must not permit arbitrary external packages, broadly trust a new hostname, or accept arbitrary bundled records.
 
 ## Remaining acceptance work
 
@@ -266,3 +309,14 @@ All 36 runtime entries and the three full-audit critical entries are now classif
 - https://github.com/advisories/GHSA-6jcc-5g8w-32mx
 - https://github.com/advisories/GHSA-j3f2-48v5-ccww
 - https://github.com/advisories/GHSA-pxg6-pf52-xh8x
+
+### Bundled lock normalization
+
+- https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json/
+- https://registry.npmjs.org/@tailwindcss%2foxide-wasm32-wasi/4.2.1
+- https://registry.npmjs.org/@emnapi%2fcore/1.8.1
+- https://registry.npmjs.org/@emnapi%2fruntime/1.8.1
+- https://registry.npmjs.org/@emnapi%2fwasi-threads/1.1.0
+- https://registry.npmjs.org/@napi-rs%2fwasm-runtime/1.1.1
+- https://registry.npmjs.org/@tybys%2fwasm-util/0.10.1
+- https://registry.npmjs.org/tslib/2.8.1

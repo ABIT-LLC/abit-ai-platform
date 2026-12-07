@@ -20,7 +20,7 @@ PROFILE_FIELDS = {
     'repository', 'environment', 'allowed_paths', 'read_paths', 'test_paths',
     'tests', 'test_acceptance_ids', 'base_branch', 'base_commit', 'git_author',
 }
-TEMPLATE_FIELDS = PROFILE_FIELDS | {'enabled', 'workspace_base'}
+TEMPLATE_FIELDS = PROFILE_FIELDS | {'enabled', 'workspace_base', 'test_resources', 'read_only_paths'}
 TEST_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,79}')
 BRANCH = re.compile(r'[A-Za-z0-9][A-Za-z0-9_./-]{0,100}')
 
@@ -35,7 +35,19 @@ def _pair(profile, repository, environment):
             and profile.get('environment') == environment)
 
 
+def _read_only_policy(profile):
+    _need(isinstance(profile, dict), 'Registered repository profile must be an object')
+    paths = profile.get('read_only_paths', [])
+    allowed = profile.get('allowed_paths', [])
+    _need(isinstance(paths, list) and len(paths) <= 100
+          and all(isinstance(path, str) and path and path not in {'.', '..'} for path in paths)
+          and isinstance(allowed, list) and all(isinstance(path, str) for path in allowed)
+          and len(set(paths)) == len(paths) and set(paths) <= set(allowed),
+          'Read-only repository references must be explicit registered source paths')
+
+
 def _template_policy(template):
+    _read_only_policy(template)
     # Validate registrations before advertising them. Runtime source snapshots,
     # credential-path filters, sandboxing and delivery checks still apply.
     for key in ('allowed_paths', 'read_paths', 'test_paths'):
@@ -79,6 +91,8 @@ def resolve_repository_profile(config, project, repository, environment):
     entry: it can never fall back to a more permissive template. Templates are
     opt-in server registrations matched by the exact repository/environment pair.
     """
+    from open_webui.utils.agentic_test_resources import limits
+
     _need(isinstance(config, dict) and isinstance(project, str) and project,
           'A valid authorized Project context is required')
     repo_match = REPOSITORY.fullmatch(repository) if isinstance(repository, str) else None
@@ -94,6 +108,11 @@ def resolve_repository_profile(config, project, repository, environment):
         profile = projects[project]
         _need(_pair(profile, repository, environment),
               'The registered Project profile does not match its repository and environment')
+        _read_only_policy(profile)
+        try:
+            limits(profile)
+        except ValueError as error:
+            raise ProfileUnavailable(str(error)) from error
         return deepcopy(profile), {'kind': 'project', 'ready': True}
 
     templates = gateway.get('templates', {})
@@ -110,6 +129,10 @@ def resolve_repository_profile(config, project, repository, environment):
     _need(set(template) <= TEMPLATE_FIELDS and PROFILE_FIELDS <= set(template),
           'Approved repository template contains invalid or missing policy fields')
     _template_policy(template)
+    try:
+        limits(template)
+    except ValueError as error:
+        raise ProfileUnavailable(str(error)) from error
     _need(PROJECT.fullmatch(project), 'Project identity cannot form a safe repository workspace')
     base = template.get('workspace_base')
     _need(isinstance(base, str) and base.startswith('/srv/abit-dev-linux/')
@@ -117,6 +140,9 @@ def resolve_repository_profile(config, project, repository, environment):
           and str(PurePosixPath(base)) == base and '..' not in PurePosixPath(base).parts,
           'Approved template workspace base is invalid')
     profile = {key: deepcopy(template[key]) for key in PROFILE_FIELDS}
+    for key in ('test_resources', 'read_only_paths'):
+        if key in template:
+            profile[key] = deepcopy(template[key])
     profile['workspace_root'] = str(PurePosixPath(base) / project)
     return profile, {'kind': 'template', 'template_id': name, 'ready': True}
 

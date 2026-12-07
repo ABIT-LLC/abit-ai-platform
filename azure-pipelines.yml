@@ -33,6 +33,7 @@ variables:
   TMPDIR: $(Agent.TempDirectory)
   npm_config_cache: $(Agent.TempDirectory)/npm-cache
   XDG_CACHE_HOME: $(Agent.TempDirectory)/xdg-cache
+  CYPRESS_CACHE_FOLDER: $(Agent.TempDirectory)/cypress-cache
 jobs:
   - job: exact_sha_tests
     condition: and(succeeded(), eq('${{ parameters.maintenanceAction }}', 'verify'))
@@ -132,8 +133,12 @@ jobs:
           # Capture advisories only; never run npm audit fix or accept these reports as release approval.
           # npm audit exit behavior: https://docs.npmjs.com/cli/v11/commands/npm-audit/#exit-code
           "$ABIT_PYTHON" - <<'NPM_ADVISORY_CAPTURE'
-          import hashlib, json, os, pathlib, re, resource, subprocess, urllib.parse
+          import hashlib, importlib.util, json, os, pathlib, re, resource, subprocess, urllib.parse
           root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          spec = importlib.util.spec_from_file_location('browser_dependency_lock', root / 'scripts/prepare_browser_dependency_lock.py')
+          bundle_guard = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bundle_guard)
+          reviewed_bundle_record = bundle_guard.reviewed_bundle_record
           logs = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs'
           artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21'
           assert logs.is_dir() and artifact.is_dir()
@@ -147,8 +152,11 @@ jobs:
                   continue
               assert not item.get('link'), 'npm advisory capture requires public registry packages'
               resolved = urllib.parse.urlsplit(item.get('resolved', ''))
-              assert (resolved.scheme == 'https' and resolved.hostname == 'registry.npmjs.org'
-                      and not resolved.username and not resolved.password), 'Unexpected dependency registry'
+              approved_bundle = reviewed_bundle_record(node, item, lock['packages'])
+              assert approved_bundle or 'inBundle' not in item, 'Unexpected bundled dependency'
+              assert approved_bundle or (resolved.scheme == 'https' and resolved.hostname == 'registry.npmjs.org'
+                      and not resolved.username and not resolved.password
+                      and not resolved.query and not resolved.fragment), 'Unexpected dependency registry'
               public_names.add(node.rsplit('node_modules/', 1)[-1])
               if isinstance(item.get('name'), str):
                   public_names.add(item['name'])
@@ -332,7 +340,7 @@ jobs:
           "$ABIT_PYTHON" scripts/run_agentic_governance_tests.py \
             --output-dir "$(Agent.TempDirectory)/orch21-logs/governance-modules" \
             --expected-commit "$(Build.SourceVersion)" \
-            --expected-modules 69 --expected-tests 1102 \
+            --expected-modules 69 --expected-tests 1145 \
             2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/governance.log"
           cp "$(Agent.TempDirectory)/orch21-logs/governance-modules/summary.json" \
             "$(Build.ArtifactStagingDirectory)/orch21/governance-summary.json"
@@ -391,7 +399,7 @@ jobs:
           artifact.mkdir(parents=True, exist_ok=True)
           (artifact / 'backend-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
           print(json.dumps({k: summary[k] for k in ('commit','modules','tests','failures','blocked_namespace_canaries')}))
-          assert not summary['failures'] and summary['tests'] >= 1456
+          assert not summary['failures'] and summary['tests'] >= 1501
           required_module_counts = {'test_agentic_canary_policy': 18, 'test_automation_activity_readback': 8}
           by_module = {item['module']: item for item in results}
           assert all(name in by_module and (by_module[name]['tests'] or 0) >= minimum
@@ -1168,3 +1176,4 @@ jobs:
       - publish: $(Build.ArtifactStagingDirectory)
         artifact: orch21-browser-dependency-lock-$(Build.BuildId)
         displayName: Publish nonrelease lock and original acquisition evidence
+        condition: always()

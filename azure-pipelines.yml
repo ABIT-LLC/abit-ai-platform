@@ -70,6 +70,56 @@ jobs:
           ABIT_PYTHON: $(ABIT_PYTHON)
       - bash: |
           set -euo pipefail
+          test "$(Agent.Id)" = 258
+          mkdir -p "$(Agent.TempDirectory)/orch21-logs" "$(Build.ArtifactStagingDirectory)/orch21"
+          node --test --test-reporter=tap scripts/tests/test_pyodide_bundle.mjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/pyodide-bundle.log"
+          "$ABIT_PYTHON" - <<'PYODIDE_BUNDLE_TEST_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/pyodide-bundle.log').read_bytes()
+          text = raw.decode()
+          expected = 27
+          counts = {}
+          for field in ('tests', 'suites', 'pass', 'fail', 'cancelled', 'skipped', 'todo'):
+              matches = re.findall(r'^# ' + field + r' (\d+)$', text, re.M)
+              assert len(matches) == 1, 'Pyodide TAP summary missing or ambiguous: ' + field
+              counts[field] = int(matches[0])
+          assert counts['tests'] == counts['pass'] == expected
+          assert all(counts[field] == 0 for field in ('suites', 'fail', 'cancelled', 'skipped', 'todo'))
+          records = re.findall(r'^ok (\d+) - (.+)$', text, re.M)
+          assert [int(number) for number, _ in records] == list(range(1, expected + 1)), 'Pyodide original test records incomplete'
+          assert len({name for _, name in records}) == expected, 'Pyodide test names are ambiguous'
+          assert re.findall(r'^1\.\.(\d+)$', text, re.M) == [str(expected)], 'Pyodide TAP plan differs'
+          paths = [
+              'scripts/prepare-pyodide.js',
+              'scripts/pyodide-bundle.mjs',
+              'scripts/tests/test_pyodide_bundle.mjs',
+              'static/pyodide/pyodide-lock.json',
+          ]
+          assert all((root / path).is_file() and not (root / path).is_symlink() for path in paths)
+          summary = {
+              'schema': 'abit.orch21.pyodide-bundle-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'tests': expected, 'passed': True, 'failed': 0, 'cancelled': 0,
+              'skipped': 0, 'todo': 0, 'test_names': [name for _, name in records],
+              'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
+                                for path in paths},
+              'scope': 'Offline bundling fixtures; production acceptance is not established.',
+              'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/pyodide-bundle-test-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          PYODIDE_BUNDLE_TEST_SUMMARY
+        displayName: Verify deterministic Pyodide bundling with offline fixtures
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 5
+      - bash: |
+          set -euo pipefail
           mkdir -p "$(Agent.TempDirectory)/orch21-logs" "$(Build.ArtifactStagingDirectory)/orch21"
           npm ci --force 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/npm-ci.log"
           # Capture advisories only; never run npm audit fix or accept these reports as release approval.
@@ -911,21 +961,71 @@ jobs:
           FRONTEND_RESOURCE_CHECK
           test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          "$ABIT_PYTHON" - <<'PYODIDE_PREBUILD_GUARD'
+          import hashlib, json, os, pathlib
+          source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21'
+          value = json.loads((artifact / 'pyodide-bundle-test-summary.json').read_bytes())
+          paths = {'scripts/prepare-pyodide.js', 'scripts/pyodide-bundle.mjs',
+                   'scripts/tests/test_pyodide_bundle.mjs', 'static/pyodide/pyodide-lock.json'}
+          assert value.get('schema') == 'abit.orch21.pyodide-bundle-tests.v1'
+          assert value.get('source_commit') == os.environ['BUILD_SOURCEVERSION']
+          assert value.get('azure_run_id') == int(os.environ['BUILD_BUILDID'])
+          assert value.get('azure_agent_id') == int(os.environ['AGENT_ID']) == 258
+          assert value.get('tests') == 27 and value.get('passed') is True
+          assert all(value.get(key) == 0 for key in ('failed', 'cancelled', 'skipped', 'todo'))
+          assert value.get('production_acceptance_proven') is False
+          assert set(value.get('source_sha256', {})) == paths
+          assert all(hashlib.sha256((source / path).read_bytes()).hexdigest() == value['source_sha256'][path]
+                     for path in paths), 'Pyodide tested source or checked-in lock changed'
+          assert value['log_sha256'] == hashlib.sha256(
+              (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/pyodide-bundle.log').read_bytes()).hexdigest()
+          assert os.environ.get('USE_SLIM') == 'false', 'Production candidate must retain full offline Python'
+          PYODIDE_PREBUILD_GUARD
           npm run build 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/production-frontend-build.log"
           test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
           test -f build/index.html
           tar -C build -czf "$(Build.ArtifactStagingDirectory)/orch21/frontend-production.tar.gz" .
           "$ABIT_PYTHON" - <<'FRONTEND_BUILD_SUMMARY'
-          import hashlib, json, os, pathlib
+          import hashlib, json, os, pathlib, tarfile
           artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/frontend-production.tar.gz'
           source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
           log = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/production-frontend-build.log'
+          proof_raw = artifact.with_name('pyodide-bundle-test-summary.json').read_bytes()
+          proof = json.loads(proof_raw)
+          assert proof.get('schema') == 'abit.orch21.pyodide-bundle-tests.v1'
+          assert proof.get('source_commit') == os.environ['BUILD_SOURCEVERSION']
+          assert proof.get('azure_run_id') == int(os.environ['BUILD_BUILDID'])
+          assert proof.get('azure_agent_id') == int(os.environ['AGENT_ID']) == 258
+          assert proof.get('tests') == 27 and proof.get('passed') is True
+          assert proof.get('production_acceptance_proven') is False
+          assert proof['log_sha256'] == hashlib.sha256(
+              (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/pyodide-bundle.log').read_bytes()).hexdigest()
+          assert all(proof.get(key) == 0 for key in ('failed', 'cancelled', 'skipped', 'todo'))
+          paths = {'scripts/prepare-pyodide.js', 'scripts/pyodide-bundle.mjs',
+                   'scripts/tests/test_pyodide_bundle.mjs', 'static/pyodide/pyodide-lock.json'}
+          assert set(proof.get('source_sha256', {})) == paths
+          assert all(hashlib.sha256((source / path).read_bytes()).hexdigest() == proof['source_sha256'][path]
+                     for path in paths), 'Full build changed Pyodide tested source or tracked lock'
+          lock_sha256 = proof['source_sha256']['static/pyodide/pyodide-lock.json']
+          assert hashlib.sha256((source / 'build/pyodide/pyodide-lock.json').read_bytes()).hexdigest() == lock_sha256
+          assert os.environ.get('USE_SLIM') == 'false'
+          with tarfile.open(artifact, 'r:gz') as archive:
+              matches = [item for item in archive.getmembers()
+                         if item.name.removeprefix('./') == 'pyodide/pyodide-lock.json']
+              assert len(matches) == 1 and matches[0].isfile(), 'Candidate archive lacks one regular Pyodide lock'
+              assert matches[0].size == (source / 'static/pyodide/pyodide-lock.json').stat().st_size
+              with archive.extractfile(matches[0]) as lock_file:
+                  assert hashlib.sha256(lock_file.read(matches[0].size + 1)).hexdigest() == lock_sha256
           summary = {
               'schema': 'abit.orch21.frontend-production-build.v1',
               'source_commit': os.environ['BUILD_SOURCEVERSION'],
               'azure_run_id': int(os.environ['BUILD_BUILDID']),
               'azure_agent_id': int(os.environ['AGENT_ID']),
+              'pyodide_build_mode': 'full', 'pyodide_lock_unchanged': True,
+              'pyodide_lock_sha256': lock_sha256,
+              'pyodide_bundle_test_summary_sha256': hashlib.sha256(proof_raw).hexdigest(),
               'build_succeeded': True, 'artifact_sha256': hashlib.sha256(artifact.read_bytes()).hexdigest(),
               'artifact_bytes': artifact.stat().st_size,
               'index_sha256': hashlib.sha256((source / 'build/index.html').read_bytes()).hexdigest(),
@@ -941,11 +1041,47 @@ jobs:
           ABIT_PYTHON: $(ABIT_PYTHON)
           NODE_OPTIONS: --max-old-space-size=6144
           APP_BUILD_HASH: $(Build.SourceVersion)
+          USE_SLIM: 'false'
         timeoutInMinutes: 35
       # Detailed test output remains in Azure run logs. Publish only aggregate and identity data.
       - bash: |
           set -euo pipefail
           mkdir -p "$(Build.ArtifactStagingDirectory)/orch21"
+          test "$(git -c gc.auto=0 -c maintenance.auto=false rev-parse HEAD)" = "$(Build.SourceVersion)"
+          test -z "$(git -c gc.auto=0 -c maintenance.auto=false status --porcelain=v1 --untracked-files=all)"
+          "$ABIT_PYTHON" - <<'PYODIDE_FINAL_ARTIFACT_GUARD'
+          import hashlib, json, os, pathlib
+          source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21'
+          raw = (artifact / 'pyodide-bundle-test-summary.json').read_bytes()
+          proof = json.loads(raw)
+          build = json.loads((artifact / 'frontend-build-summary.json').read_bytes())
+          assert proof.get('schema') == 'abit.orch21.pyodide-bundle-tests.v1'
+          for value in (proof, build):
+              assert value.get('source_commit') == os.environ['BUILD_SOURCEVERSION']
+              assert value.get('azure_run_id') == int(os.environ['BUILD_BUILDID'])
+              assert value.get('azure_agent_id') == int(os.environ['AGENT_ID']) == 258
+              assert value.get('production_acceptance_proven') is False
+          assert proof.get('passed') is True and proof.get('tests') == 27
+          assert all(proof.get(key) == 0 for key in ('failed', 'cancelled', 'skipped', 'todo'))
+          paths = {'scripts/prepare-pyodide.js', 'scripts/pyodide-bundle.mjs',
+                   'scripts/tests/test_pyodide_bundle.mjs', 'static/pyodide/pyodide-lock.json'}
+          assert set(proof.get('source_sha256', {})) == paths
+          assert all(hashlib.sha256((source / path).read_bytes()).hexdigest() == proof['source_sha256'][path]
+                     for path in paths), 'Final artifact source differs from Pyodide fixture attestation'
+          assert proof['log_sha256'] == hashlib.sha256(
+              (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/pyodide-bundle.log').read_bytes()).hexdigest()
+          assert build.get('build_succeeded') is True
+          assert build.get('pyodide_build_mode') == 'full' and build.get('pyodide_lock_unchanged') is True
+          assert build.get('pyodide_bundle_test_summary_sha256') == hashlib.sha256(raw).hexdigest()
+          lock_sha256 = proof['source_sha256']['static/pyodide/pyodide-lock.json']
+          assert build.get('pyodide_lock_sha256') == lock_sha256
+          assert hashlib.sha256((source / 'build/pyodide/pyodide-lock.json').read_bytes()).hexdigest() == lock_sha256
+          candidate = artifact / 'frontend-production.tar.gz'
+          assert candidate.stat().st_size == build['artifact_bytes']
+          with candidate.open('rb') as candidate_file:
+              assert hashlib.file_digest(candidate_file, 'sha256').hexdigest() == build['artifact_sha256']
+          PYODIDE_FINAL_ARTIFACT_GUARD
           git rev-parse HEAD > "$(Build.ArtifactStagingDirectory)/orch21/commit.txt"
           printf '%s\n' "$(Build.BuildId)" > "$(Build.ArtifactStagingDirectory)/orch21/azure-build-id.txt"
           printf '%s\n' "$(Agent.Id)" > "$(Build.ArtifactStagingDirectory)/orch21/azure-agent-id.txt"
@@ -953,6 +1089,8 @@ jobs:
           tar -C "$(Build.ArtifactStagingDirectory)" -czf "$(Build.ArtifactStagingDirectory)/orch21-evidence.tar.gz" orch21
           sha256sum "$(Build.ArtifactStagingDirectory)/orch21-evidence.tar.gz" > "$(Build.ArtifactStagingDirectory)/orch21-evidence.sha256"
         displayName: Stage exact-SHA run identity
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
       - publish: $(Build.ArtifactStagingDirectory)
         artifact: orch21-exact-sha-test-evidence
         displayName: Publish exact-SHA logs and digest-bound artifact

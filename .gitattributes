@@ -55,3 +55,4 @@ deployment/assignment-trigger-context-20261117/core.patch -whitespace
 static/static/favicon.svg text eol=crlf
 static/static/site.webmanifest text eol=crlf
 static/static/user-import.csv text eol=crlf
+static/opensearch.xml text eol=crlf

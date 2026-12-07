@@ -128,6 +128,20 @@ jobs:
         timeoutInMinutes: 5
       - bash: |
           set -euo pipefail
+          mkdir -p "$STATIC_DIR" "$DATA_DIR" "$(Agent.TempDirectory)/orch21-logs"
+          "$ABIT_PYTHON" -B -m unittest -v test_pm_blocker_routing \
+            2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/pm-start-recovery-smoke.log"
+        displayName: Verify original PM start recovery before the full suite
+        workingDirectory: $(Build.SourcesDirectory)/backend
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+          PYTHONPATH: $(Build.SourcesDirectory)/backend/tests:$(Build.SourcesDirectory)/backend
+          WEBUI_SECRET_KEY: ORCH21-AZURE-TEST-ONLY-2026-11-30
+          STATIC_DIR: $(Agent.TempDirectory)/orch21-pm-start-smoke/static
+          DATA_DIR: $(Agent.TempDirectory)/orch21-pm-start-smoke/data
+        timeoutInMinutes: 5
+      - bash: |
+          set -euo pipefail
           mkdir -p "$(Agent.TempDirectory)/orch21-logs" "$(Build.ArtifactStagingDirectory)/orch21"
           npm ci --force 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/npm-ci.log"
           # Capture advisories only; never run npm audit fix or accept these reports as release approval.
@@ -411,8 +425,8 @@ jobs:
           artifact.mkdir(parents=True, exist_ok=True)
           (artifact / 'backend-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
           print(json.dumps({k: summary[k] for k in ('commit','modules','tests','failures','blocked_namespace_canaries')}))
-          assert not summary['failures'] and summary['tests'] >= 1503
-          required_module_counts = {'test_agentic_canary_policy': 18, 'test_automation_activity_readback': 8, 'test_automation_attachments': 16}
+          assert not summary['failures'] and summary['tests'] >= 1506
+          required_module_counts = {'test_agentic_canary_policy': 18, 'test_automation_activity_readback': 8, 'test_automation_attachments': 16, 'test_pm_blocker_routing': 11}
           by_module = {item['module']: item for item in results}
           assert all(name in by_module and (by_module[name]['tests'] or 0) >= minimum
                      and by_module[name]['skipped'] == 0

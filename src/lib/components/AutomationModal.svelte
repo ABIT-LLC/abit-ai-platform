@@ -13,8 +13,13 @@
 	import DestinationDropdown from '$lib/components/automations/DestinationDropdown.svelte';
 	import { getFolders } from '$lib/apis/folders';
 	import { getChannels } from '$lib/apis/channels';
-	import { channels, folders, models, user } from '$lib/stores';
+	import { channels, config, folders, models, user } from '$lib/stores';
 	import { automationMutationBlockReason } from '$lib/utils/automations/mapActions';
+	import {
+		automationAttachmentBlockReason,
+		automationDataForAttachmentCapability,
+		supportsAutomationAttachments
+	} from '$lib/utils/automations/presentation';
 
 	import {
 		createAutomation,
@@ -33,6 +38,20 @@
 	let attachments: AutomationAttachment[] = [];
 	let attachmentsBlocked = false;
 	let attachmentInput: AutomationAttachments;
+	let attachmentPanelMounted = false;
+	$: attachmentSupport = supportsAutomationAttachments(
+		$config?.features?.supports_automation_attachments
+	);
+	// Retain selected/pending items across capability changes while this modal
+	// stays open. An unsupported initial response must not start file loading.
+	$: if (!show) attachmentPanelMounted = false;
+	else if (attachmentSupport) attachmentPanelMounted = true;
+	$: attachmentCapabilityBlock = automationAttachmentBlockReason(
+		$config?.features?.supports_automation_attachments,
+		(automation ?? cloneFrom)?.data.attachments,
+		attachments,
+		attachmentsBlocked
+	);
 	let initVersion = 0;
 	let name = '';
 	let prompt = '';
@@ -58,6 +77,15 @@
 
 	// Schedule dropdown ref
 	let scheduleDropdown: ScheduleDropdown;
+
+	const addAttachmentFiles = (files: File[]) => {
+		if (!supportsAutomationAttachments($config?.features?.supports_automation_attachments)) {
+			toast.error($i18n.t('File attachments are not available on this server.'));
+			return;
+		}
+		if (loading || saveUnconfirmed || mutationBlock) return;
+		attachmentInput?.addFiles(files);
+	};
 
 	const submitHandler = async () => {
 		if (loading || attachmentsBlocked || saveUnconfirmed || mutationBlock) return;
@@ -88,16 +116,20 @@
 				folder_id: target_type === 'channel' ? null : folder_id || null,
 				meta: automation?.meta ?? undefined,
 				attempt_limit,
-				data: {
-					...(automation?.data ?? cloneFrom?.data ?? {}),
-					fallback_model_id: fallback_model_id.trim() || null,
-					continue_previous_chat,
-					attachments: attachments.map(({ id }) => ({ id })),
-					prompt: prompt.trim(),
-					model_id: model_id.trim(),
-					rrule: scheduleDropdown.buildRrule(),
-					target: target_type === 'channel' ? { type: 'channel', channel_id } : { type: 'chat' }
-				},
+				data: automationDataForAttachmentCapability(
+					{
+						...(automation?.data ?? cloneFrom?.data ?? {}),
+						fallback_model_id: fallback_model_id.trim() || null,
+						continue_previous_chat,
+						prompt: prompt.trim(),
+						model_id: model_id.trim(),
+						rrule: scheduleDropdown.buildRrule(),
+						target: target_type === 'channel' ? { type: 'channel', channel_id } : { type: 'chat' }
+					},
+					attachments,
+					$config?.features?.supports_automation_attachments,
+					attachmentsBlocked
+				),
 				is_active
 			};
 
@@ -130,9 +162,17 @@
 
 	const init = async () => {
 		const version = ++initVersion;
-		attachments = (automation?.data.attachments ?? cloneFrom?.data.attachments ?? []).map(
-			({ id }) => ({ id })
-		);
+		const savedAttachments = (automation ?? cloneFrom)?.data.attachments;
+		// Keep the untouched source data for the preservation guard, even if a
+		// malformed older response cannot supply renderable attachment IDs.
+		attachments = Array.isArray(savedAttachments)
+			? savedAttachments
+					.filter(
+						(attachment) =>
+							attachment && typeof attachment.id === 'string' && attachment.id.length > 0
+					)
+					.map(({ id }) => ({ id }))
+			: [];
 		attachmentsBlocked = false;
 		await tick();
 		if (!foldersLoaded && ($folders ?? []).length === 0) {
@@ -252,7 +292,7 @@
 				on:drop={(event) => {
 					if (event.dataTransfer?.files?.length) {
 						event.preventDefault();
-						attachmentInput?.addFiles(Array.from(event.dataTransfer.files));
+						addAttachmentFiles(Array.from(event.dataTransfer.files));
 					}
 				}}
 				on:paste={(event) => {
@@ -262,7 +302,7 @@
 						.filter((file): file is File => file !== null);
 					if (files.length) {
 						if (!event.clipboardData?.getData('text/plain')) event.preventDefault();
-						attachmentInput?.addFiles(files);
+						addAttachmentFiles(files);
 					}
 				}}
 				rows={8}
@@ -270,13 +310,23 @@
 			></textarea>
 		</div>
 
-		{#if show}
-			<AutomationAttachments
-				bind:this={attachmentInput}
-				bind:attachments
-				bind:blocked={attachmentsBlocked}
-				disabled={loading}
-			/>
+		{#if show && attachmentPanelMounted}
+			<div hidden={!attachmentSupport}>
+				<AutomationAttachments
+					bind:this={attachmentInput}
+					bind:attachments
+					bind:blocked={attachmentsBlocked}
+					disabled={loading || saveUnconfirmed || !!mutationBlock || !attachmentSupport}
+				/>
+			</div>
+		{/if}
+		{#if attachmentCapabilityBlock}
+			<p
+				role="alert"
+				class="mx-5 mb-3 rounded-lg bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-950 dark:text-amber-100"
+			>
+				{$i18n.t(attachmentCapabilityBlock)}
+			</p>
 		{/if}
 
 		<div class="space-y-3 px-5 pb-3 text-xs text-gray-700 dark:text-gray-300">
@@ -371,7 +421,11 @@
 						: ''}"
 					on:click={submitHandler}
 					type="button"
-					disabled={loading || attachmentsBlocked || saveUnconfirmed || !!mutationBlock}
+					disabled={loading ||
+						attachmentsBlocked ||
+						saveUnconfirmed ||
+						!!mutationBlock ||
+						!!attachmentCapabilityBlock}
 				>
 					{automation ? $i18n.t('Save') : $i18n.t('Create')}
 					{#if loading}

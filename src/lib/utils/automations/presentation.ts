@@ -1,4 +1,9 @@
-import type { AutomationResponse, AutomationRunModel } from '$lib/apis/automations';
+import type {
+	AutomationAttachment,
+	AutomationData,
+	AutomationResponse,
+	AutomationRunModel
+} from '$lib/apis/automations';
 
 export type RunPresentation = {
 	label: string;
@@ -112,4 +117,57 @@ export const automationRunHref = (run: AutomationRunModel): string | null => {
 	if (/^channel:[a-z0-9_-]{1,128}$/i.test(id))
 		return '/channels/' + encodeURIComponent(id.slice(8));
 	return /^[a-z0-9_-]{1,128}$/i.test(id) ? '/c/' + encodeURIComponent(id) : null;
+};
+
+// This is a capability of the responding backend, not an app-version guess or
+// a permission grant. Old or unloaded /api/config responses must stay text-only.
+export const supportsAutomationAttachments = (capability: unknown): boolean => capability === true;
+
+export const automationAttachmentBlockReason = (
+	capability: unknown,
+	savedAttachments: unknown,
+	selectedAttachments: readonly AutomationAttachment[],
+	pendingAttachments: boolean
+): string | null => {
+	const malformedSavedAttachments =
+		savedAttachments != null &&
+		(!Array.isArray(savedAttachments) ||
+			savedAttachments.some(
+				(attachment) =>
+					!attachment ||
+					typeof attachment !== 'object' ||
+					Array.isArray(attachment) ||
+					typeof attachment.id !== 'string' ||
+					!attachment.id
+			));
+	if (malformedSavedAttachments) {
+		return 'Saved attachment details could not be read. Saving is paused to preserve them.';
+	}
+	if (supportsAutomationAttachments(capability)) return null;
+	const hasSavedAttachments =
+		savedAttachments != null && (!Array.isArray(savedAttachments) || savedAttachments.length > 0);
+	return hasSavedAttachments || selectedAttachments.length > 0 || pendingAttachments
+		? 'This server does not support automation attachments. Saving is paused to preserve the existing or selected files.'
+		: null;
+};
+
+export const automationDataForAttachmentCapability = (
+	data: AutomationData,
+	selectedAttachments: readonly AutomationAttachment[],
+	capability: unknown,
+	pendingAttachments = false
+): AutomationData => {
+	const blocked = automationAttachmentBlockReason(
+		capability,
+		data.attachments,
+		selectedAttachments,
+		pendingAttachments
+	);
+	if (blocked) throw new Error(blocked);
+	// Omit the property entirely for older servers: they do not validate or run
+	// attachments. Never strip nonempty saved/clone/draft data to enable a save.
+	const { attachments: _savedAttachments, ...textData } = data;
+	return supportsAutomationAttachments(capability)
+		? { ...textData, attachments: selectedAttachments.map(({ id }) => ({ id })) }
+		: textData;
 };

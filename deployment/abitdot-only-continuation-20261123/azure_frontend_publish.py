@@ -85,7 +85,7 @@ FRONTEND_SUITES = {
     "src/lib/apis/telegram/index.test.ts": 3,
     "src/lib/utils/automations/groupByFolder.test.ts": 5,
     "src/lib/utils/automations/mapActions.test.ts": 20,
-    "src/lib/utils/automations/presentation.test.ts": 6,
+    "src/lib/utils/automations/presentation.test.ts": 14,
     "src/lib/utils/developer.test.ts": 24,
     "src/lib/utils/projectConnector.test.ts": 8,
 }

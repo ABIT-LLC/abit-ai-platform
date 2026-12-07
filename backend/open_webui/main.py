@@ -2322,6 +2322,16 @@ async def stop_tasks_by_chat_id_endpoint(request: Request, chat_id: str, user=De
 
 @app.get('/api/config')
 async def get_app_config(request: Request):
+    """Read frontend settings and capabilities of this running backend.
+
+    Authenticated responses advertise ``features.supports_automation_attachments``
+    only when this backend validates attachment references on save and resolves
+    them on both chat and channel runs. Clients must require the literal boolean
+    true before uploading or submitting automation attachments. Missing or false
+    means text-only requests must omit ``data.attachments``; nonempty saved,
+    cloned or selected attachments must hold the save instead of being discarded.
+    This capability does not grant file access or automation execution permission.
+    """
     user = None
     token = None
 
@@ -2455,6 +2465,7 @@ async def get_app_config(request: Request):
                     'enable_channels': config.get('channels.enable'),
                     'enable_calendar': config.get('calendar.enable'),
                     'enable_automations': config.get('automations.enable'),
+                    'supports_automation_attachments': True,
                     'enable_notes': config.get('notes.enable'),
                     'enable_context_compaction': config.get('chat.context_compaction.enable'),
                     'enable_tool_permissions': config.get('chat.tool_permissions.enable'),

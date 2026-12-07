@@ -24,6 +24,58 @@ The three critical audit entries do not, by themselves, establish a critical vul
 
 **Security acceptance remains false.** The original reports must remain unchanged. New package pins, a generated lock or a successful maintenance job are not a deployment or a successful full release verification.
 
+## Installed-graph readback — Azure 11092
+
+[Run 11092](https://dev.azure.com/abit-consulting/Common/_build/results?buildId=11092&view=results)
+used exact source `b3478ac71974c1537426dfb95b501565c4f4a29b` on agent 258.
+It finished failed at **2026-12-07 20:09:20.519609 UTC**. Its 27 Pyodide
+fixtures passed, dependency installation and both original audit captures
+completed, and document-parser fixtures reported **5 passed / 1 failed /
+0 skipped**. API verification, downstream suites and the production build were
+not executed. It produced no qualified release artifact.
+
+The actual installed graph has **59 full entries** (3 critical, 24 high,
+29 moderate, 3 low) and **33 omit-dev entries** (0 critical, 21 high,
+9 moderate, 3 low). Compared with 11086, only the `@xmldom/xmldom`,
+`prosemirror-view` and `xlsx` entries disappeared; no entry was added.
+Mermaid is the sole changed retained entry: all five direct advisories are
+absent, while its inherited KaTeX warning remains. Every other retained entry
+matches the original report. Counts describe package entries, not distinct
+exploits.
+
+Actual package metadata confirms one instance of each of the eight selected
+versions. The new Mermaid architecture alignment map uses `Map`; the identified
+XY range loop is removed and radar ticks are bounded at 32. Its exported core
+and 65 chunks retain the reviewed sanitizer boundaries, and authored application
+sanitization is unchanged. This installed-source review identified **no new
+reachable blocker**. KaTeX 0.16.45 still reads inherited options; the scoped
+writer-removal workaround remains the disposition, not a KaTeX patch or a claim
+that every possible pollution source is absent.
+
+The failed ODS fixture exposed a real compatibility change. The previous live
+SheetJS 0.18.5 reader accepted an archive without `styles.xml`; the actual 0.20.3
+CommonJS and browser entries require that part. The source repair preserves the
+patched parser and adds only an in-memory empty-style compatibility path after
+its exact missing-styles error and canonical ODS checks. The original styleless
+fixture is retained, with further compatibility and error-boundary cases.
+No dependency, vendor source or archive bytes are replaced by this adapter.
+Its execution still requires a new exact-source Azure run.
+
+Original evidence in the preservation directory listed below remains unchanged:
+
+- `ORCH21_AZURE_FULL_RELEASE_11092_READBACK_20261207.json` — SHA256
+  `2294198513bf689c185977408dd92554a344d4ee4bb62f0f1fad73b0453eb3c4`.
+- `ORCH21_AZURE_11092_DEPENDENCY_SECURITY_DISPOSITION_20261207.json` — SHA256
+  `de473f5224d554e05bf345249344b91027c9182b0dda952369caf338f5208f27`.
+- `ORCH21_ODS_PARSER_COMPATIBILITY_11092_20261207.json` — SHA256
+  `34d756dd8b603fec7b6273364a99fd7e483dc663c8c01bf23abb87f2b9ff910d`.
+
+**Release security acceptance remains pending.** A successful full run must
+bind the fresh installed graph and compatibility results to its actual built
+archive and source maps, including the browser resolution of Mammoth/xmldom,
+SheetJS, ProseMirror and Mermaid. CI success, publication and authenticated
+browser acceptance remain separate outcomes.
+
 ## Original evidence
 
 Azure definition 191, run **11086**, agent **258**, npm **11.19.1**, Node **24.22.2**, source **761dbff360ee3a45821231cc10fce1c9c86fdc97**.
@@ -95,7 +147,7 @@ This explains the six additions as metadata for already pinned bundled bytes. No
 
 The pure `reviewed_bundle_record(node, record, packages)` predicate is shared with full advisory capture so that a generic external-origin or `inBundle` exception is unnecessary. It has no filesystem, environment, process or network effects.
 
-## Grouped findings
+## Grouped findings — original 11086 graph
 
 | Locked packages | Release assessment | Evidence and limitation |
 |---|---|---|

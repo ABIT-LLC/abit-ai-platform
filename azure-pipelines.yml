@@ -277,7 +277,7 @@ jobs:
           root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
           raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/browser-document-parsers.log').read_bytes()
           output = raw.decode('utf-8')
-          expected = 6
+          expected = 15
           counts = {}
           for field in ('tests', 'suites', 'pass', 'fail', 'cancelled', 'skipped', 'todo'):
               matches = re.findall(r'^# ' + field + r' (\d+)$', output, re.M)
@@ -299,7 +299,8 @@ jobs:
               assert [key for key in lock['packages'] if key == node or key.endswith('/' + node)] == [node]
               assert lock['packages'][node]['version'] == version
               assert json.loads((root / node / 'package.json').read_bytes())['version'] == version
-          paths = ('package.json', 'package-lock.json', 'scripts/tests/test_document_parser_compatibility.cjs')
+          paths = ('package.json', 'package-lock.json', 'scripts/tests/test_document_parser_compatibility.cjs',
+                   'src/lib/utils/readSpreadsheet.js', 'src/lib/utils/index.ts')
           summary = {
               'schema': 'abit.orch21.browser-document-parsers.v1',
               'source_commit': os.environ['BUILD_SOURCEVERSION'],

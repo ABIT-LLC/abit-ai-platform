@@ -5,6 +5,7 @@ import DOMPurify, { type UponSanitizeAttributeHookEvent } from 'dompurify';
 import { WEBUI_BASE_URL } from '$lib/constants';
 import type { FileNavOpenRequest } from '$lib/stores';
 import { normalizeDocumentTargetPage } from '$lib/utils/documentPreview';
+import { readSpreadsheet } from '$lib/utils/readSpreadsheet.js';
 
 import dayjs from 'dayjs';
 import relativeTime from 'dayjs/plugin/relativeTime';
@@ -1956,7 +1957,7 @@ export const extractContentFromFile = async (file: File) => {
 
 	async function extractOdsText(file: File) {
 		const [arrayBuffer, XLSX] = await Promise.all([file.arrayBuffer(), import('xlsx')]);
-		const workbook = XLSX.read(arrayBuffer, { type: 'array' });
+		const workbook = readSpreadsheet(XLSX, arrayBuffer, { type: 'array' });
 
 		return workbook.SheetNames.map((name) =>
 			XLSX.utils.sheet_to_csv(workbook.Sheets[name], { FS: '\t' }).trim()

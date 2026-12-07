@@ -308,6 +308,60 @@ jobs:
         timeoutInMinutes: 10
       - bash: |
           set -euo pipefail
+          test "$(Agent.Id)" = 258
+          test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
+          namespace_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          test "$(git -C "$namespace_source" rev-parse HEAD)" = "$(Build.SourceVersion)"
+          test -z "$(git -C "$namespace_source" status --porcelain=v1 --untracked-files=all)"
+          cmp scripts/run_agentic_namespace_canaries.py "$namespace_source/scripts/run_agentic_namespace_canaries.py"
+          # Use the existing readable checkout at the identical immutable commit;
+          # no Azure agent credential directory or permission needs to be exposed.
+          # Dedicated test-only service; the five production v2 units are untouched.
+          # Keep original test-only diagnostics in Azure even when the gate fails.
+          namespace_exit=0
+          sudo -n systemd-run --quiet --wait --pipe --collect \
+            --unit="abit-agov-ci-namespace-$(Build.BuildId).service" \
+            --property=Type=exec --property=User=mcpdev --property=Group=mcpdev \
+            --property=Delegate=yes --property=DelegateSubgroup=controller \
+            --property=AppArmorProfile=chatgpt --property=NoNewPrivileges=yes \
+            --property=PrivateTmp=yes --property=ProtectSystem=strict \
+            --property="InaccessiblePaths=/srv/abit-dev-linux/abit-ai/data /etc/abit-ai /srv/abit-dev-linux/abit-ai/releases /srv/abit-dev-linux/abit-ai/deployment -/srv/abit-dev-linux/abit-ai/config -/srv/abit-dev-linux/abit-ai/final-snapshot /srv/abit-dev-linux/.config /srv/abit-dev-linux/relay-runtime" \
+            --property=ProtectHome=yes --property=UMask=0077 \
+            --property=MemoryMax=2G --property=MemorySwapMax=0 \
+            --property=TasksMax=160 --property=RuntimeMaxSec=600 \
+            /srv/abit-dev-linux/abit-ai/venv/bin/python -I -B \
+            "$namespace_source/scripts/run_agentic_namespace_canaries.py" \
+            --source-root "$namespace_source" --expected-commit "$(Build.SourceVersion)" \
+            --azure-run-id "$(Build.BuildId)" --azure-agent-id "$(Agent.Id)" \
+            > "$(Build.ArtifactStagingDirectory)/orch21/native-namespace-summary.json" \
+            2> "$(Agent.TempDirectory)/orch21-logs/native-namespace.log" || namespace_exit=$?
+          if test "$namespace_exit" -ne 0; then
+            cat "$(Agent.TempDirectory)/orch21-logs/native-namespace.log" || true
+            if test -s "$(Build.ArtifactStagingDirectory)/orch21/native-namespace-summary.json"; then
+              cat "$(Build.ArtifactStagingDirectory)/orch21/native-namespace-summary.json" || true
+            fi
+            exit "$namespace_exit"
+          fi
+          cat "$(Agent.TempDirectory)/orch21-logs/native-namespace.log"
+          "$ABIT_PYTHON" - <<'NATIVE_NAMESPACE_SUMMARY'
+          import json, os, pathlib
+          path = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/native-namespace-summary.json'
+          value = json.loads(path.read_bytes())
+          assert value['source_commit'] == os.environ['BUILD_SOURCEVERSION']
+          assert value['azure_run_id'] == int(os.environ['BUILD_BUILDID'])
+          assert value['azure_agent_id'] == 258 and value['service_uid'] == 999 and value['service_gid'] == 988
+          assert value['tests'] == 2 and value['failed'] == value['skipped'] == 0
+          assert value['passed'] is value['network_isolation_passed'] is value['attachment_isolation_passed'] is True
+          assert value['production_data_used'] is value['provider_request_performed'] is False
+          assert value['production_paths_masked'] is True
+          print(json.dumps(value))
+          NATIVE_NAMESPACE_SUMMARY
+        displayName: Verify actual delegated network and attachment isolation
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 15
+      - bash: |
+          set -euo pipefail
           mkdir -p "$(Agent.TempDirectory)/orch21-logs" "$(Build.ArtifactStagingDirectory)/orch21"
           npm ci --force 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/npm-ci.log"
           # Capture advisories only; never run npm audit fix or accept these reports as release approval.
@@ -526,6 +580,104 @@ jobs:
         env:
           ONNXRUNTIME_NODE_INSTALL_CUDA: skip
           ABIT_PYTHON: $(ABIT_PYTHON)
+      - bash: |
+          set -euo pipefail
+          "$ABIT_PYTHON" - <<'FRONTEND_RESOURCE_CHECK'
+          import pathlib, shutil
+          gib = 1024**3
+          meminfo = dict(line.split(':', 1) for line in pathlib.Path('/proc/meminfo').read_text().splitlines())
+          available = int(meminfo['MemAvailable'].strip().split()[0]) * 1024
+          assert shutil.disk_usage('/').free >= 45 * gib, 'full-build disk headroom is below the workspace guard'
+          assert shutil.disk_usage('/dev/shm').free >= 8 * gib, 'frontend build tmpfs headroom is insufficient'
+          assert available >= 8 * gib, 'frontend build memory headroom is insufficient'
+          print({'memory_available': available, 'root_free': shutil.disk_usage('/').free,
+                 'tmpfs_free': shutil.disk_usage('/dev/shm').free})
+          FRONTEND_RESOURCE_CHECK
+          test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          "$ABIT_PYTHON" - <<'PYODIDE_PREBUILD_GUARD'
+          import hashlib, json, os, pathlib
+          source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21'
+          value = json.loads((artifact / 'pyodide-bundle-test-summary.json').read_bytes())
+          paths = {'scripts/prepare-pyodide.js', 'scripts/pyodide-bundle.mjs',
+                   'scripts/tests/test_pyodide_bundle.mjs', 'static/pyodide/pyodide-lock.json'}
+          assert value.get('schema') == 'abit.orch21.pyodide-bundle-tests.v1'
+          assert value.get('source_commit') == os.environ['BUILD_SOURCEVERSION']
+          assert value.get('azure_run_id') == int(os.environ['BUILD_BUILDID'])
+          assert value.get('azure_agent_id') == int(os.environ['AGENT_ID']) == 258
+          assert value.get('tests') == 27 and value.get('passed') is True
+          assert all(value.get(key) == 0 for key in ('failed', 'cancelled', 'skipped', 'todo'))
+          assert value.get('production_acceptance_proven') is False
+          assert set(value.get('source_sha256', {})) == paths
+          assert all(hashlib.sha256((source / path).read_bytes()).hexdigest() == value['source_sha256'][path]
+                     for path in paths), 'Pyodide tested source or checked-in lock changed'
+          assert value['log_sha256'] == hashlib.sha256(
+              (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/pyodide-bundle.log').read_bytes()).hexdigest()
+          assert os.environ.get('USE_SLIM') == 'false', 'Production candidate must retain full offline Python'
+          PYODIDE_PREBUILD_GUARD
+          npm run build 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/production-frontend-build.log"
+          test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test -f build/index.html
+          tar -C build -czf "$(Build.ArtifactStagingDirectory)/orch21/frontend-production.tar.gz" .
+          "$ABIT_PYTHON" - <<'FRONTEND_BUILD_SUMMARY'
+          import hashlib, json, os, pathlib, tarfile
+          artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/frontend-production.tar.gz'
+          source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          log = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/production-frontend-build.log'
+          proof_raw = artifact.with_name('pyodide-bundle-test-summary.json').read_bytes()
+          proof = json.loads(proof_raw)
+          assert proof.get('schema') == 'abit.orch21.pyodide-bundle-tests.v1'
+          assert proof.get('source_commit') == os.environ['BUILD_SOURCEVERSION']
+          assert proof.get('azure_run_id') == int(os.environ['BUILD_BUILDID'])
+          assert proof.get('azure_agent_id') == int(os.environ['AGENT_ID']) == 258
+          assert proof.get('tests') == 27 and proof.get('passed') is True
+          assert proof.get('production_acceptance_proven') is False
+          assert proof['log_sha256'] == hashlib.sha256(
+              (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/pyodide-bundle.log').read_bytes()).hexdigest()
+          assert all(proof.get(key) == 0 for key in ('failed', 'cancelled', 'skipped', 'todo'))
+          paths = {'scripts/prepare-pyodide.js', 'scripts/pyodide-bundle.mjs',
+                   'scripts/tests/test_pyodide_bundle.mjs', 'static/pyodide/pyodide-lock.json'}
+          assert set(proof.get('source_sha256', {})) == paths
+          assert all(hashlib.sha256((source / path).read_bytes()).hexdigest() == proof['source_sha256'][path]
+                     for path in paths), 'Full build changed Pyodide tested source or tracked lock'
+          lock_sha256 = proof['source_sha256']['static/pyodide/pyodide-lock.json']
+          assert hashlib.sha256((source / 'build/pyodide/pyodide-lock.json').read_bytes()).hexdigest() == lock_sha256
+          assert os.environ.get('USE_SLIM') == 'false'
+          with tarfile.open(artifact, 'r:gz') as archive:
+              matches = [item for item in archive.getmembers()
+                         if item.name.removeprefix('./') == 'pyodide/pyodide-lock.json']
+              assert len(matches) == 1 and matches[0].isfile(), 'Candidate archive lacks one regular Pyodide lock'
+              assert matches[0].size == (source / 'static/pyodide/pyodide-lock.json').stat().st_size
+              with archive.extractfile(matches[0]) as lock_file:
+                  assert hashlib.sha256(lock_file.read(matches[0].size + 1)).hexdigest() == lock_sha256
+          summary = {
+              'schema': 'abit.orch21.frontend-production-build.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'pyodide_build_mode': 'full', 'pyodide_lock_unchanged': True,
+              'pyodide_lock_sha256': lock_sha256,
+              'pyodide_bundle_test_summary_sha256': hashlib.sha256(proof_raw).hexdigest(),
+              'build_succeeded': True, 'artifact_sha256': hashlib.sha256(artifact.read_bytes()).hexdigest(),
+              'artifact_bytes': artifact.stat().st_size,
+              'index_sha256': hashlib.sha256((source / 'build/index.html').read_bytes()).hexdigest(),
+              'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest(),
+              'live_customization_parity_verified': False,
+              'frontend_deployed': False, 'production_acceptance_proven': False,
+          }
+          artifact.with_name('frontend-build-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          FRONTEND_BUILD_SUMMARY
+        displayName: Build exact-source frontend candidate and record publication limits
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+          NODE_OPTIONS: --max-old-space-size=6144
+          APP_BUILD_HASH: $(Build.SourceVersion)
+          USE_SLIM: 'false'
+        timeoutInMinutes: 35
+      # Detailed test output remains in Azure run logs. Publish only aggregate and identity data.
       - bash: |
           set -euo pipefail
           mkdir -p "$(Agent.TempDirectory)/orch21-logs" "$(Build.ArtifactStagingDirectory)/orch21"
@@ -988,148 +1140,6 @@ jobs:
         displayName: Verify frontend, Relay, release controller and signed ERP staging
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)
-      - bash: |
-          set -euo pipefail
-          test "$(Agent.Id)" = 258
-          test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
-          namespace_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
-          test "$(git -C "$namespace_source" rev-parse HEAD)" = "$(Build.SourceVersion)"
-          test -z "$(git -C "$namespace_source" status --porcelain=v1 --untracked-files=all)"
-          cmp scripts/run_agentic_namespace_canaries.py "$namespace_source/scripts/run_agentic_namespace_canaries.py"
-          # Use the existing readable checkout at the identical immutable commit;
-          # no Azure agent credential directory or permission needs to be exposed.
-          # Dedicated test-only service; the five production v2 units are untouched.
-          sudo -n systemd-run --quiet --wait --pipe --collect \
-            --unit="abit-agov-ci-namespace-$(Build.BuildId).service" \
-            --property=Type=exec --property=User=mcpdev --property=Group=mcpdev \
-            --property=Delegate=yes --property=DelegateSubgroup=controller \
-            --property=AppArmorProfile=chatgpt --property=NoNewPrivileges=yes \
-            --property=PrivateTmp=yes --property=ProtectSystem=strict \
-            --property="InaccessiblePaths=/srv/abit-dev-linux/abit-ai/data /etc/abit-ai /srv/abit-dev-linux/abit-ai/releases /srv/abit-dev-linux/abit-ai/deployment -/srv/abit-dev-linux/abit-ai/config -/srv/abit-dev-linux/abit-ai/final-snapshot /srv/abit-dev-linux/.config /srv/abit-dev-linux/relay-runtime" \
-            --property=ProtectHome=yes --property=UMask=0077 \
-            --property=MemoryMax=2G --property=MemorySwapMax=0 \
-            --property=TasksMax=160 --property=RuntimeMaxSec=600 \
-            /srv/abit-dev-linux/abit-ai/venv/bin/python -I -B \
-            "$namespace_source/scripts/run_agentic_namespace_canaries.py" \
-            --source-root "$namespace_source" --expected-commit "$(Build.SourceVersion)" \
-            --azure-run-id "$(Build.BuildId)" --azure-agent-id "$(Agent.Id)" \
-            > "$(Build.ArtifactStagingDirectory)/orch21/native-namespace-summary.json" \
-            2> "$(Agent.TempDirectory)/orch21-logs/native-namespace.log"
-          "$ABIT_PYTHON" - <<'NATIVE_NAMESPACE_SUMMARY'
-          import json, os, pathlib
-          path = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/native-namespace-summary.json'
-          value = json.loads(path.read_bytes())
-          assert value['source_commit'] == os.environ['BUILD_SOURCEVERSION']
-          assert value['azure_run_id'] == int(os.environ['BUILD_BUILDID'])
-          assert value['azure_agent_id'] == 258 and value['service_uid'] == 999 and value['service_gid'] == 988
-          assert value['tests'] == 2 and value['failed'] == value['skipped'] == 0
-          assert value['passed'] is value['network_isolation_passed'] is value['attachment_isolation_passed'] is True
-          assert value['production_data_used'] is value['provider_request_performed'] is False
-          assert value['production_paths_masked'] is True
-          print(json.dumps(value))
-          NATIVE_NAMESPACE_SUMMARY
-        displayName: Verify actual delegated network and attachment isolation
-        env:
-          ABIT_PYTHON: $(ABIT_PYTHON)
-        timeoutInMinutes: 15
-      - bash: |
-          set -euo pipefail
-          "$ABIT_PYTHON" - <<'FRONTEND_RESOURCE_CHECK'
-          import pathlib, shutil
-          gib = 1024**3
-          meminfo = dict(line.split(':', 1) for line in pathlib.Path('/proc/meminfo').read_text().splitlines())
-          available = int(meminfo['MemAvailable'].strip().split()[0]) * 1024
-          assert shutil.disk_usage('/').free >= 45 * gib, 'full-build disk headroom is below the workspace guard'
-          assert shutil.disk_usage('/dev/shm').free >= 8 * gib, 'frontend build tmpfs headroom is insufficient'
-          assert available >= 8 * gib, 'frontend build memory headroom is insufficient'
-          print({'memory_available': available, 'root_free': shutil.disk_usage('/').free,
-                 'tmpfs_free': shutil.disk_usage('/dev/shm').free})
-          FRONTEND_RESOURCE_CHECK
-          test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
-          test -z "$(git status --porcelain=v1 --untracked-files=all)"
-          "$ABIT_PYTHON" - <<'PYODIDE_PREBUILD_GUARD'
-          import hashlib, json, os, pathlib
-          source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
-          artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21'
-          value = json.loads((artifact / 'pyodide-bundle-test-summary.json').read_bytes())
-          paths = {'scripts/prepare-pyodide.js', 'scripts/pyodide-bundle.mjs',
-                   'scripts/tests/test_pyodide_bundle.mjs', 'static/pyodide/pyodide-lock.json'}
-          assert value.get('schema') == 'abit.orch21.pyodide-bundle-tests.v1'
-          assert value.get('source_commit') == os.environ['BUILD_SOURCEVERSION']
-          assert value.get('azure_run_id') == int(os.environ['BUILD_BUILDID'])
-          assert value.get('azure_agent_id') == int(os.environ['AGENT_ID']) == 258
-          assert value.get('tests') == 27 and value.get('passed') is True
-          assert all(value.get(key) == 0 for key in ('failed', 'cancelled', 'skipped', 'todo'))
-          assert value.get('production_acceptance_proven') is False
-          assert set(value.get('source_sha256', {})) == paths
-          assert all(hashlib.sha256((source / path).read_bytes()).hexdigest() == value['source_sha256'][path]
-                     for path in paths), 'Pyodide tested source or checked-in lock changed'
-          assert value['log_sha256'] == hashlib.sha256(
-              (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/pyodide-bundle.log').read_bytes()).hexdigest()
-          assert os.environ.get('USE_SLIM') == 'false', 'Production candidate must retain full offline Python'
-          PYODIDE_PREBUILD_GUARD
-          npm run build 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/production-frontend-build.log"
-          test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
-          test -z "$(git status --porcelain=v1 --untracked-files=all)"
-          test -f build/index.html
-          tar -C build -czf "$(Build.ArtifactStagingDirectory)/orch21/frontend-production.tar.gz" .
-          "$ABIT_PYTHON" - <<'FRONTEND_BUILD_SUMMARY'
-          import hashlib, json, os, pathlib, tarfile
-          artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/frontend-production.tar.gz'
-          source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
-          log = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/production-frontend-build.log'
-          proof_raw = artifact.with_name('pyodide-bundle-test-summary.json').read_bytes()
-          proof = json.loads(proof_raw)
-          assert proof.get('schema') == 'abit.orch21.pyodide-bundle-tests.v1'
-          assert proof.get('source_commit') == os.environ['BUILD_SOURCEVERSION']
-          assert proof.get('azure_run_id') == int(os.environ['BUILD_BUILDID'])
-          assert proof.get('azure_agent_id') == int(os.environ['AGENT_ID']) == 258
-          assert proof.get('tests') == 27 and proof.get('passed') is True
-          assert proof.get('production_acceptance_proven') is False
-          assert proof['log_sha256'] == hashlib.sha256(
-              (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/pyodide-bundle.log').read_bytes()).hexdigest()
-          assert all(proof.get(key) == 0 for key in ('failed', 'cancelled', 'skipped', 'todo'))
-          paths = {'scripts/prepare-pyodide.js', 'scripts/pyodide-bundle.mjs',
-                   'scripts/tests/test_pyodide_bundle.mjs', 'static/pyodide/pyodide-lock.json'}
-          assert set(proof.get('source_sha256', {})) == paths
-          assert all(hashlib.sha256((source / path).read_bytes()).hexdigest() == proof['source_sha256'][path]
-                     for path in paths), 'Full build changed Pyodide tested source or tracked lock'
-          lock_sha256 = proof['source_sha256']['static/pyodide/pyodide-lock.json']
-          assert hashlib.sha256((source / 'build/pyodide/pyodide-lock.json').read_bytes()).hexdigest() == lock_sha256
-          assert os.environ.get('USE_SLIM') == 'false'
-          with tarfile.open(artifact, 'r:gz') as archive:
-              matches = [item for item in archive.getmembers()
-                         if item.name.removeprefix('./') == 'pyodide/pyodide-lock.json']
-              assert len(matches) == 1 and matches[0].isfile(), 'Candidate archive lacks one regular Pyodide lock'
-              assert matches[0].size == (source / 'static/pyodide/pyodide-lock.json').stat().st_size
-              with archive.extractfile(matches[0]) as lock_file:
-                  assert hashlib.sha256(lock_file.read(matches[0].size + 1)).hexdigest() == lock_sha256
-          summary = {
-              'schema': 'abit.orch21.frontend-production-build.v1',
-              'source_commit': os.environ['BUILD_SOURCEVERSION'],
-              'azure_run_id': int(os.environ['BUILD_BUILDID']),
-              'azure_agent_id': int(os.environ['AGENT_ID']),
-              'pyodide_build_mode': 'full', 'pyodide_lock_unchanged': True,
-              'pyodide_lock_sha256': lock_sha256,
-              'pyodide_bundle_test_summary_sha256': hashlib.sha256(proof_raw).hexdigest(),
-              'build_succeeded': True, 'artifact_sha256': hashlib.sha256(artifact.read_bytes()).hexdigest(),
-              'artifact_bytes': artifact.stat().st_size,
-              'index_sha256': hashlib.sha256((source / 'build/index.html').read_bytes()).hexdigest(),
-              'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest(),
-              'live_customization_parity_verified': False,
-              'frontend_deployed': False, 'production_acceptance_proven': False,
-          }
-          artifact.with_name('frontend-build-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-          print(json.dumps(summary))
-          FRONTEND_BUILD_SUMMARY
-        displayName: Build exact-source frontend candidate and record publication limits
-        env:
-          ABIT_PYTHON: $(ABIT_PYTHON)
-          NODE_OPTIONS: --max-old-space-size=6144
-          APP_BUILD_HASH: $(Build.SourceVersion)
-          USE_SLIM: 'false'
-        timeoutInMinutes: 35
-      # Detailed test output remains in Azure run logs. Publish only aggregate and identity data.
       - bash: |
           set -euo pipefail
           mkdir -p "$(Build.ArtifactStagingDirectory)/orch21"

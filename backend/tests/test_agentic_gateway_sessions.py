@@ -1263,8 +1263,9 @@ try:
 except OSError: result['git_read_only']=True
 print(json.dumps(result))'''
             )
+            (root / 'src' / 'isolation_probe.py').write_text(code)
             profile = {
-                'tests': {'isolation': ['/usr/bin/python3', '-c', code]},
+                'tests': {'isolation': ['/usr/bin/python3', '/workspace/src/isolation_probe.py']},
                 'test_paths': ['src'],
                 'allowed_paths': ['src'],
             }

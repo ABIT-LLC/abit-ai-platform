@@ -325,6 +325,13 @@ def _resume(row, packet, gate, path, children, kind, *, delivery_config=None):
         if kind == 'delivery'
         else 'Required dependency completion was read back; verify THIS parent acceptance independently, do not infer completion from dependencies.'
     )
+    if kind in {'repair', 'action'}:
+        context = canonical({
+            'instruction': 'Continue the parent from the published blocker. Review the verified repair evidence '
+                           'and complete the remaining parent work against its original acceptance criteria.',
+            'completed_repair_task_ids': children,
+            'blocker_review_invocation_id': row['invocation_id'],
+        })
     architecture = _architecture_source(row, path) if target == 'project_manager' else None
     if target == 'project_manager' and not architecture:
         from open_webui.utils.agentic_blocker_review import origin

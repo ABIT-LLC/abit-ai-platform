@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import os
+import socket
 from pathlib import Path
 import time
 from unittest.mock import AsyncMock, Mock, patch
@@ -1234,35 +1235,54 @@ class Gateway(Fixture):
         (root / 'src').mkdir()
         (root / 'src' / 'feature.py').write_text('value = 1\n')
         (root / 'src' / '.env').write_text('SECRET_SENTINEL=not_for_the_test\n')
-        code = '''import json,os,socket
+        # This test owns the only endpoint it probes; no production port is used.
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+            listener.bind(('127.0.0.1', 0))
+            listener.listen(1)
+            listener.settimeout(2)
+            control_port = listener.getsockname()[1]
+            # Prove reachability before a child connection failure can count as isolation.
+            with socket.create_connection(('127.0.0.1', control_port), timeout=2):
+                with listener.accept()[0]:
+                    pass
+            parent_netns = os.readlink('/proc/self/ns/net')
+            self.assertRegex(parent_netns, r'^net:\[\d+\]$')
+            code = (
+                f"control_port = {control_port}\n"
+                f"parent_netns = {parent_netns!r}\n"
+                '''import json,os,socket
 result={'host_hidden':not os.path.exists('/srv/abit-dev-linux'),'credential_hidden':not os.path.exists('/workspace/src/.env')}
+result['network_namespace_isolated']=os.readlink('/proc/self/ns/net') != parent_netns
 try:
- socket.create_connection(('127.0.0.1',8810),timeout=0.2)
- result['network_denied']=False
+ with socket.create_connection(('127.0.0.1',control_port),timeout=0.5):
+  result['network_denied']=False
 except OSError: result['network_denied']=True
 try:
  open('/workspace/.git/probe','w').write('forbidden')
  result['git_read_only']=False
 except OSError: result['git_read_only']=True
 print(json.dumps(result))'''
-        profile = {
-            'tests': {'isolation': ['/usr/bin/python3', '-c', code]},
-            'test_paths': ['src'],
-            'allowed_paths': ['src'],
-        }
-        with patch.object(self.ops, '_workspace', return_value=(root, profile)):
-            result = await self.ops.repository_test({'test_id': 'isolation'}, row=row, packet=self.packet(), config={})
-            self.assertEqual(result['exit_code'], 0, result['stderr'])
-            self.assertEqual(
-                json.loads(result['stdout']),
-                {'host_hidden': True, 'network_denied': True, 'git_read_only': True, 'credential_hidden': True},
             )
-            with self.assertRaises(ValueError):
-                await self.ops.repository_test(
-                    {'test_id': 'isolation', 'command': '/bin/sh'}, row=row, packet=self.packet(), config={}
+            (root / 'src' / 'isolation_probe.py').write_text(code)
+            profile = {
+                'tests': {'isolation': ['/usr/bin/python3', '/workspace/src/isolation_probe.py']},
+                'test_paths': ['src'],
+                'allowed_paths': ['src'],
+            }
+            with patch.object(self.ops, '_workspace', return_value=(root, profile)):
+                result = await self.ops.repository_test({'test_id': 'isolation'}, row=row, packet=self.packet(), config={})
+                self.assertEqual(result['exit_code'], 0, result['stderr'])
+                self.assertEqual(
+                    json.loads(result['stdout']),
+                    {'host_hidden': True, 'network_denied': True, 'git_read_only': True,
+                     'credential_hidden': True, 'network_namespace_isolated': True},
                 )
-            with self.assertRaises(ValueError):
-                await self.ops.repository_test({'test_id': 'unregistered'}, row=row, packet=self.packet(), config={})
+                with self.assertRaises(ValueError):
+                    await self.ops.repository_test(
+                        {'test_id': 'isolation', 'command': '/bin/sh'}, row=row, packet=self.packet(), config={}
+                    )
+                with self.assertRaises(ValueError):
+                    await self.ops.repository_test({'test_id': 'unregistered'}, row=row, packet=self.packet(), config={})
         self.assertFalse((root / '.git/probe').exists())
 
     async def test_pure_preflight_rejection_is_audited_and_replayed_without_execution(self):

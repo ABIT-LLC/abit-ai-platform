@@ -6,11 +6,15 @@ descendants are writable. No caller-selected cgroup, PID or limit is accepted.
 
 from contextlib import asynccontextmanager
 import asyncio
+import errno
+import time
 import os
 from pathlib import Path
 import secrets
 
 from open_webui.utils.agentic_tool_gateway import CapabilityUnavailable, _open_dir
+
+_HIGH_MEMORY = asyncio.Semaphore(1)
 
 
 def _delegation():
@@ -34,27 +38,59 @@ def _delegation():
 
 
 @asynccontextmanager
-async def budget():
-    root = _delegation()
-    group = root / ('job-' + secrets.token_hex(16))
-    group.mkdir(mode=0o700)
+async def budget(*, memory_bytes=536870912, processes=64):
+    if (type(memory_bytes) is not int
+        or memory_bytes not in {536870912, 1073741824, 1610612736, 2147483648, 3221225472, 4294967296}
+        or type(processes) is not int or not 64 <= processes <= 128):
+        raise CapabilityUnavailable('Repository resource budget is outside operator bounds')
+    leased = False
+    group = None
     try:
-        (group / 'memory.max').write_text('536870912')
+        if memory_bytes > 536870912:
+            await _HIGH_MEMORY.acquire()
+            leased = True
+            try:
+                fields = next(line.split() for line in Path('/proc/meminfo').read_text().splitlines()
+                              if line.startswith('MemAvailable:'))
+                if len(fields) != 3 or fields[2] != 'kB':
+                    raise ValueError('Invalid measured memory units')
+                available = int(fields[1]) * 1024
+            except (OSError, ValueError, StopIteration) as error:
+                raise CapabilityUnavailable('Measured memory for the registered test budget is unavailable') from error
+            if available < memory_bytes + 1073741824:
+                raise CapabilityUnavailable('Insufficient measured memory for the registered test budget')
+        root = _delegation()
+        candidate = root / ('job-' + secrets.token_hex(16))
+        candidate.mkdir(mode=0o700)
+        group = candidate
+        (group / 'memory.max').write_text(str(memory_bytes))
         (group / 'memory.swap.max').write_text('0')
-        (group / 'pids.max').write_text('64')
-        if (group / 'memory.max').read_text().strip() != '536870912' or (
-            group / 'pids.max'
-        ).read_text().strip() != '64':
+        (group / 'pids.max').write_text(str(processes))
+        if ((group / 'memory.max').read_text().strip() != str(memory_bytes)
+            or (group / 'memory.swap.max').read_text().strip() != '0'
+            or (group / 'pids.max').read_text().strip() != str(processes)):
             raise CapabilityUnavailable('Repository test resource budget did not verify')
         # A fresh fixed launcher joins before exec, avoiding Python preexec_fn
         # in the multithreaded application. This path never comes from a model.
         yield str(group / 'cgroup.procs')
     finally:
-        if group.exists():
-            # Kill descendants even if a test detached or the HTTP caller left.
-            (group / 'cgroup.kill').write_text('1')
-            for _ in range(100):
-                if not (group / 'cgroup.procs').read_text().strip():
-                    break
-                await asyncio.sleep(0.01)
-            group.rmdir()
+        try:
+            if group is not None and group.exists():
+                # Kill only this freshly created group's descendants. The
+                # high-memory lease covers execution and bounded cleanup.
+                (group / 'cgroup.kill').write_text('1')
+                deadline = time.monotonic() + 5
+                while True:
+                    if not (group / 'cgroup.procs').read_text().strip():
+                        try:
+                            group.rmdir()
+                            break
+                        except OSError as error:
+                            if error.errno not in {errno.EBUSY, errno.ENOTEMPTY}:
+                                raise
+                    if time.monotonic() >= deadline:
+                        raise CapabilityUnavailable('Owned test cgroup cleanup did not finish')
+                    await asyncio.sleep(0.02)
+        finally:
+            if leased:
+                _HIGH_MEMORY.release()

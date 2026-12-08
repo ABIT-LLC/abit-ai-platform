@@ -344,5 +344,59 @@ class AttachmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.ns["_record_run"].call_args.args[1], "error")
 
 
+class AttachmentCapabilityTests(unittest.IsolatedAsyncioTestCase):
+    async def app_config(self, authenticated):
+        # Execute only the real endpoint body against inert dependencies. No app
+        # startup, live configuration, scheduler, database or provider is loaded.
+        flags = (
+            "ENABLE_ADMIN_ANALYTICS ENABLE_ADMIN_CHAT_ACCESS ENABLE_ADMIN_EXPORT "
+            "ENABLE_EASTER_EGGS ENABLE_ONEDRIVE_BUSINESS ENABLE_ONEDRIVE_PERSONAL "
+            "ENABLE_PLUGINS ENABLE_PUBLIC_ACTIVE_USERS_COUNT ENABLE_PYODIDE_FILE_PERSISTENCE "
+            "ENABLE_SIGNUP_PASSWORD_CONFIRMATION ENABLE_VERSION_UPDATE_CHECK "
+            "ENABLE_WEBSOCKET_SUPPORT USE_SLIM WEBUI_AUTH_TRUSTED_EMAIL_HEADER"
+        ).split()
+        empty_settings = (
+            "GOOGLE_DRIVE_API_KEY GOOGLE_DRIVE_CLIENT_ID IFRAME_CSP "
+            "ONEDRIVE_CLIENT_ID_BUSINESS ONEDRIVE_CLIENT_ID_PERSONAL "
+            "ONEDRIVE_SHAREPOINT_TENANT_ID ONEDRIVE_SHAREPOINT_URL"
+        ).split()
+        owner = SimpleNamespace(id="fixture-owner", role="user")
+        ns = dict(globals())
+        ns.update(dict.fromkeys(flags, False))
+        ns.update(dict.fromkeys(empty_settings, ""))
+        ns.update(
+            VERSION="fixture", DEFAULT_LOCALE="en", WEBUI_AUTH=True,
+            WEBSOCKET_HEARTBEAT_INTERVAL=None, OAUTH_PROVIDERS={},
+            log=logging.getLogger("attachment-capability-fixture"),
+            app=SimpleNamespace(state=SimpleNamespace(
+                WEBUI_NAME="Fixture", LICENSE_METADATA=None,
+            )),
+            Users=SimpleNamespace(
+                get_user_by_id=AsyncMock(return_value=owner),
+                has_users=AsyncMock(return_value=True),
+                get_num_users=AsyncMock(return_value=1),
+            ),
+            Config=SimpleNamespace(get_many=AsyncMock(return_value={
+                "automations.enable": False, "oauth.enable": False,
+            })),
+            decode_token=lambda token: {"id": owner.id},
+            get_http_authorization_cred=lambda header: None,
+        )
+        source_exec("main.py", ns, {"get_app_config"})
+        request = SimpleNamespace(
+            headers={}, cookies={"token": "fixture-only-token"} if authenticated else {},
+        )
+        return await ns["get_app_config"](request)
+
+    async def test_authenticated_config_advertises_attachment_support_without_granting_permission(self):
+        result = await self.app_config(True)
+        self.assertIs(result["features"]["supports_automation_attachments"], True)
+        self.assertIs(result["features"]["enable_automations"], False)
+
+    async def test_public_config_does_not_advertise_authenticated_attachment_capability(self):
+        result = await self.app_config(False)
+        self.assertNotIn("supports_automation_attachments", result["features"])
+
+
 if __name__ == "__main__":
     unittest.main()

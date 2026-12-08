@@ -1,0 +1,13 @@
+/* ABiT AI sidebar-collapse fix, 2026-11-07: do not retain a desktop sidebar shell when closed. */
+@media (min-width: 768px) {
+  [role="navigation"][data-state="false"][aria-hidden="true"].fixed {
+    width: 0 !important;
+    min-width: 0 !important;
+    max-width: 0 !important;
+    flex-basis: 0 !important;
+    border-inline: 0 !important;
+    box-shadow: none !important;
+    overflow: hidden !important;
+    pointer-events: none !important;
+  }
+}

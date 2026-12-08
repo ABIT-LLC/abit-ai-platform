@@ -201,6 +201,20 @@ async def context(args, *, row, packet, config, **kwargs):
         'attachment.present': {'file_id': '<declared private File ID>', 'page': 1, 'text_offset': 0},
     }
     available = registry(row['target_role'])
+    from open_webui.utils import agentic_canary_policy as canary
+    permit = canary.check_gateway(row, packet, registry=available)
+    if permit is not None:
+        return {
+            **model_contracts(row['target_role'], packet=packet),
+            'result_contract_guidance': canary.guidance(),
+            'invocation_id': row['invocation_id'], 'run_id': row['automation_run_id'],
+            'work_packet': packet, 'work_packet_digest': packet_digest(packet),
+            'work_packet_sha256': digest(packet), 'handoff_context': row['context'],
+            'handoff_context_digest': digest(row['context']),
+            'operations': {name: {'arguments': examples[name], 'read_only': True}
+                           for name in canary.READ_OPERATIONS},
+            'pm_phase_guidance': canary.guidance(), 'workflow': canary.guidance(),
+        }
     catalog = {
         name: {'arguments': examples.get(name, examples['artifact.write']), 'read_only': operation.read_only}
         for name, operation in available.items()
@@ -615,6 +629,7 @@ async def repository_mkdir(args, *, row, packet, config, **kwargs):
     exact(args, ('path',))
     root, profile = _workspace(row, packet, config)
     path = _path(args, profile)
+    _mutable_path(path, profile)
     fd = _open_dir(root)
     try:
         for part in path.parts:
@@ -747,6 +762,9 @@ async def repository_test(args, *, row, packet, config, gateway_call_id=None, **
         or any(not isinstance(x, str) or len(x) > 500 or '\x00' in x for x in command)
     ):
         raise CapabilityUnavailable('Only server-registered acceptance test commands may run')
+    from open_webui.utils.agentic_test_resources import limits, sandbox_argv
+
+    resource = limits(profile)
     binary = Path('/usr/bin/bwrap')
     if not binary.is_file():
         raise CapabilityUnavailable('The approved repository test sandbox is not installed')
@@ -756,47 +774,15 @@ async def repository_test(args, *, row, packet, config, gateway_call_id=None, **
 
     before = snapshot_workspace(row, packet, config)['sha256']
     snapshot, manifest = _test_snapshot(root, profile)
-    argv = [
-        '/usr/bin/prlimit',
-        '--cpu=25',
-        '--as=1073741824',
-        '--nofile=128',
-        '--fsize=16777216',
-        '--',
-        str(binary),
-        '--unshare-all',
-        '--die-with-parent',
-        '--new-session',
-        '--clearenv',
-        '--setenv',
-        'PATH',
-        '/usr/bin:/bin',
-        '--setenv',
-        'LANG',
-        'C.UTF-8',
-        '--setenv',
-        'HOME',
-        '/tmp',
-        '--tmpfs',
-        '/',
-        '--proc',
-        '/proc',
-        '--dev',
-        '/dev',
-        '--tmpfs',
-        '/tmp',
-    ]
-    for path in ('/usr', '/bin', '/lib', '/lib64'):
-        if Path(path).exists():
-            argv += ['--ro-bind', path, path]
-    argv += ['--bind', str(snapshot), '/workspace', '--chdir', '/workspace', '--', *command]
     try:
+        argv = sandbox_argv(snapshot, command, resource)
         if snapshot_workspace(row, packet, config)['sha256'] != before:
             raise ValueError('Repository source changed while preparing its sanitized test inputs')
         from open_webui.utils.agentic_sandbox_budget import budget
 
-        async with budget() as join:
-            result = await bounded_process(argv, root, join_budget=join)
+        async with budget(memory_bytes=resource['memory_mb'] * 1024 * 1024,
+                          processes=resource['processes']) as join:
+            result = await bounded_process(argv, root, seconds=resource['wall_seconds'], join_budget=join)
     finally:
         shutil.rmtree(snapshot)
     result['test_id'] = args['test_id']

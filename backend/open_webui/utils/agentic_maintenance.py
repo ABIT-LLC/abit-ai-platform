@@ -609,7 +609,9 @@ def recover_governed_start(invocation_id, governance_db, *, db_path=None):
         start._identity(row, event)
         if start.digest(event) != entry['event_sha256'] or not entry['receipt_json']:
             raise ValueError('Original start journal hash or receipt changed')
-        receipt = start._receipt(entry, json.loads(entry['receipt_json']))
+        receipt = start._receipt(
+            entry, json.loads(entry['receipt_json']), row=row, connection=governance_db
+        )
         if start.canonical(receipt) != entry['receipt_json']:
             raise ValueError('Original receipt is not its canonical immutable value')
         proof = {

@@ -94,11 +94,13 @@ none are overwritten or silently skipped as accepted. This protects branding
 and the existing static mount while making any further compatibility work
 reviewable.
 
-Before building, pipeline 191 rematerializes exactly five fixed tracked assets
-through Git according to their declared CRLF attributes. It preserves the HEAD,
-tree and index entries, verifies source-pinned working-file hashes, and checks
-the same bytes in the generated build and unique regular archive members.
-The build summary records fixed_asset_sha256; no generated file is rewritten.
+Before building, pipeline 191 obtains exactly five fixed tracked assets through
+Git worktree filters according to their declared CRLF attributes. It verifies all
+five source-pinned hashes before materializing those CI working files, avoiding
+Git checkout stat-cache skips while preserving their ownership and permissions.
+HEAD, tree and index entries remain unchanged. The same bytes are checked in the
+generated build and unique regular archive members. The build summary records
+fixed_asset_sha256; no generated file is rewritten.
 
 Main and worker source maps use the stable historical open-webui-custom/
 namespace for relative node_modules/ source labels. Application paths, mapping

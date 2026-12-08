@@ -651,7 +651,21 @@ jobs:
                          for i in range(1, len(parts) + 1))
               assert stat.S_ISREG((source / relative).lstat().st_mode)
 
-          git('checkout-index', '--force', '--', *paths)
+          # Stat-matching entries can skip checkout-index even with --force.
+          materialized = {
+              relative: git('cat-file', '--filters', 'HEAD:' + relative)
+              for relative in paths
+          }
+          assert {
+              relative: hashlib.sha256(raw).hexdigest()
+              for relative, raw in materialized.items()
+          } == fixed, 'Git-filtered asset bytes differ before materialization'
+          for relative, raw in materialized.items():
+              fd = os.open(source / relative, os.O_WRONLY | os.O_NOFOLLOW)
+              with os.fdopen(fd, 'wb') as output:
+                  assert stat.S_ISREG(os.fstat(output.fileno()).st_mode)
+                  output.write(raw)
+                  output.truncate()
 
           check_attributes()
           assert git('rev-parse', 'HEAD', 'HEAD^{tree}') == head_tree

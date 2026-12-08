@@ -98,9 +98,13 @@ Before building, pipeline 191 obtains exactly five fixed tracked assets through
 Git worktree filters according to their declared CRLF attributes. It verifies all
 five source-pinned hashes before materializing those CI working files, avoiding
 Git checkout stat-cache skips while preserving their ownership and permissions.
-HEAD, tree and index entries remain unchanged. The same bytes are checked in the
-generated build and unique regular archive members. The build summary records
-fixed_asset_sha256; no generated file is rewritten.
+Each materialized file must clean-convert to its original HEAD blob before a
+five-path info-only index update rematches cached file metadata. A configured
+executable post-index-change hook holds the operation. HEAD, tree and every
+staged path/mode/blob entry must remain identical, with empty Git status. The
+same bytes are checked in the generated build and unique regular archive
+members. The build summary records fixed_asset_sha256; no generated file is
+rewritten.
 
 Main and worker source maps use the stable historical open-webui-custom/
 namespace for relative node_modules/ source labels. Application paths, mapping

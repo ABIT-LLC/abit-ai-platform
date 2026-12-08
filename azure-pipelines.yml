@@ -641,8 +641,10 @@ jobs:
           index_before = git('ls-files', '--stage', '-z')
           check_attributes()
 
+          original_blobs = {}
           for relative in paths:
               blob = git('rev-parse', 'HEAD:' + relative).decode().strip()
+              original_blobs[relative] = blob
               assert git('ls-files', '--stage', '--', relative).decode().rstrip('\n') == (
                   f'100644 {blob} 0\t{relative}'
               ), 'Fixed asset index entry differs from HEAD'
@@ -674,6 +676,21 @@ jobs:
               relative: hashlib.sha256((source / relative).read_bytes()).hexdigest()
               for relative in paths
           } == fixed, 'Fixed asset working bytes differ from preserved CRLF bytes'
+          for relative in paths:
+              assert git('hash-object', '--path=' + relative, '--', relative).decode().strip() == (
+                  original_blobs[relative]
+              ), 'Materialized asset does not clean-convert to its original HEAD blob'
+          hook = pathlib.Path(git('rev-parse', '--path-format=absolute', '--git-path',
+                                  'hooks/post-index-change').decode().strip())
+          assert not os.access(hook, os.X_OK), 'Configured post-index-change hook requires review'
+          # Rematch cached raw sizes only after proving every canonical blob is unchanged.
+          git('update-index', '--info-only', '--', *paths)
+          assert git('rev-parse', 'HEAD', 'HEAD^{tree}') == head_tree
+          assert git('ls-files', '--stage', '-z') == index_before
+          assert {
+              relative: hashlib.sha256((source / relative).read_bytes()).hexdigest()
+              for relative in paths
+          } == fixed, 'Fixed asset bytes changed during index metadata rematch'
           assert not git('status', '--porcelain=v1', '--untracked-files=all').strip()
           print(json.dumps({'fixed_asset_sha256': fixed}, sort_keys=True))
           FIXED_ASSET_SOURCE_GUARD

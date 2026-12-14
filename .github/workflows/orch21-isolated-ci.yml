@@ -1,0 +1,43 @@
+name: ORCH-21 isolated frontend CI
+
+on:
+  push:
+    branches: [ci/orch21-github-actions]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
+        with:
+          node-version: '22'
+      - name: Check source identity
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Install locked dependencies
+        env:
+          ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+        run: npm ci --force
+      - name: Verify frontend and API contracts
+        run: |
+          node --test scripts/tests/test_pyodide_bundle.mjs
+          npm run api:verify
+          npm run test:frontend -- --run src
+      - name: Build and record exact-source evidence
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+          USE_SLIM: 'false'
+        run: |
+          npm run build
+          test -s build/index.html
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          tar -C build -czf "$RUNNER_TEMP/frontend-production.tar.gz" .
+          archive_digest="$(sha256sum "$RUNNER_TEMP/frontend-production.tar.gz" | cut -d ' ' -f 1)"
+          printf 'Source commit: `%s`\n\nFrontend archive SHA-256: `%s`\n\nCI only. No artifact publication or deployment.\n' "$GITHUB_SHA" "$archive_digest" >> "$GITHUB_STEP_SUMMARY"

@@ -21,6 +21,15 @@ jobs:
           node-version: '22'
       - name: Check source identity
         run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.11'
+      - name: Install pinned API test dependencies
+        run: |
+          node scripts/check-api.mjs --requirements > "$RUNNER_TEMP/api-test-requirements.txt"
+          python -m venv "$RUNNER_TEMP/orch21-api-venv"
+          "$RUNNER_TEMP/orch21-api-venv/bin/python" -m pip install -r "$RUNNER_TEMP/api-test-requirements.txt"
+          printf 'ABIT_PYTHON=%s\n' "$RUNNER_TEMP/orch21-api-venv/bin/python" >> "$GITHUB_ENV"
       - name: Install locked dependencies
         env:
           ONNXRUNTIME_NODE_INSTALL_CUDA: skip

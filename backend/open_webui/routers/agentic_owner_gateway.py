@@ -470,7 +470,13 @@ def _signed_v2_event_ack(body: dict, binding: dict, secret: str, *, duplicate: b
 
 @router.post('/events/v2', tags=['Agentic ERP route'], status_code=202)
 async def receive_erp_event_v2(request: Request):
-    """Persist one exact signed ERP event; no model or worker starts here."""
+    """Persist an exact signed ERP event under the current owner-route canary permit.
+
+    Enrollment atomically binds its first native opt-in event after matching the
+    signed transition and fresh native baseline. Execution binds only the first
+    exact adopted Task Start. An absent, expired or changed permit holds new
+    intent. Original same-ID acknowledgements remain recoverable without replay.
+    """
     from open_webui.utils import agentic_governance as ledger
     from open_webui.utils.agentic_bridge import canonical, digest, verify_event
 
@@ -530,7 +536,24 @@ async def receive_erp_event_v2(request: Request):
                 or len(canonical(body).encode('utf-8')) > 200_000):
             raise ValueError('ERP v2 event route or immutable body differs')
         verify_event(body, dict(request.headers), trust['secret'])
-        _, created = ledger.receive_v2_event(body)
+        # A retained same-ID receipt is observable even after permit expiry or
+        # phase replacement. New IDs require native GET readbacks before pinning.
+        with ledger.connect() as db:
+            prior = db.execute('SELECT 1 FROM governance_inbox WHERE event_id=?',
+                               (body['event_id'],)).fetchone()
+        if prior is not None:
+            _, created = ledger.receive_v2_event(body)
+        else:
+            from open_webui.utils import agentic_canary_policy as canary
+            from open_webui.utils.agentic_bridge import ERPBridge
+            config = _config()
+            bridge = ERPBridge(config)
+            try:
+                async with canary.ingress_readback(
+                        body, bridge=bridge, project_gate=_gate, config=config):
+                    _, created = ledger.receive_v2_event(body)
+            finally:
+                await bridge.close()
         if created:
             app = getattr(request, 'app', None)
             worker = getattr(getattr(app, 'state', None), 'owner_route_worker', None)
@@ -538,7 +561,10 @@ async def receive_erp_event_v2(request: Request):
                 worker.wake()
     except HTTPException:
         raise
-    except (ValueError, KeyError, TypeError):
+    except (ValueError, KeyError, TypeError) as error:
+        from open_webui.utils.agentic_canary_policy import CanaryHeld
+        if isinstance(error, CanaryHeld):
+            raise HTTPException(503, {'code': error.code, 'message': 'Owner v2 canary admission is held'}) from None
         raise HTTPException(409, 'Exact signed ERP v2 event or route is unavailable') from None
     return _signed_v2_event_ack(body, binding, trust['secret'], duplicate=not created)
 

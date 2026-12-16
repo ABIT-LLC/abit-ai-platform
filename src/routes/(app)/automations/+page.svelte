@@ -25,6 +25,8 @@
 	import AutomationModal from '$lib/components/AutomationModal.svelte';
 	import AutomationListHeaderActions from '$lib/components/automations/AutomationListHeaderActions.svelte';
 	import AutomationMenu from '$lib/components/automations/AutomationMenu.svelte';
+	import AutomationContextMap from '$lib/components/automations/AutomationContextMap.svelte';
+	import AutomationDailyActivity from '$lib/components/automations/AutomationDailyActivity.svelte';
 	import DeleteConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
@@ -52,6 +54,7 @@
 	const automationsLayout: any = getContext('automationsLayout');
 
 	let loaded = false;
+	let governanceView: 'map' | 'manage' = 'map';
 	let automations: AutomationResponse[] | null = null;
 	let total: number | null = null;
 	let loading = false;
@@ -281,6 +284,7 @@
 		folder_id: automation.folder_id,
 		data: automation.data,
 		meta: automation.meta ?? undefined,
+		attempt_limit: automation.attempt_limit ?? 0,
 		is_active: automation.is_active
 	});
 
@@ -477,314 +481,359 @@
 	}}
 />
 
-<div class="h-full overflow-y-auto px-2.5 pb-1">
-	{#if loaded}
-		<div class="space-y-1">
-			<div class="flex h-8 flex-1 items-center w-full gap-2">
-				<div class="flex min-w-0 flex-1 items-center">
-					<div class="self-center ml-1 mr-3">
-						<Search className="size-3.5" />
-					</div>
-					<input
-						class="w-full text-sm py-1 rounded-r-xl outline-hidden bg-transparent"
-						bind:value={query}
-						on:input={handleSearchInput}
-						aria-label={$i18n.t('Search Automations')}
-						placeholder={$i18n.t('Search Automations')}
-						maxlength="500"
-					/>
-
-					{#if query}
-						<div class="self-center pl-1.5 translate-y-[0.5px] rounded-l-xl bg-transparent">
-							<button
-								class="p-0.5 rounded-full transition"
-								aria-label={$i18n.t('Clear search')}
-								on:click={() => {
-									query = '';
-									handleSearchInput();
-								}}
-							>
-								<XMark className="size-3" strokeWidth="2" />
-							</button>
-						</div>
-					{/if}
-				</div>
-
-				<div
-					class="flex max-w-[55%] shrink-0 overflow-x-auto scrollbar-none"
-					on:wheel={(e) => {
-						if (e.deltaY !== 0) {
-							e.preventDefault();
-							e.currentTarget.scrollLeft += e.deltaY;
-						}
-					}}
-				>
-					<div
-						class="flex w-fit gap-0.5 text-center text-sm rounded-full bg-transparent whitespace-nowrap"
-					>
-						<Select
-							bind:value={statusFilter}
-							align="end"
-							items={[
-								{ value: 'all', label: $i18n.t('All') },
-								{ value: 'active', label: $i18n.t('Active') },
-								{ value: 'paused', label: $i18n.t('Paused') }
-							]}
-							onChange={() => {
-								page = 1;
-							}}
-							triggerClass="relative h-8 w-full flex items-center gap-0.5 px-1.5 py-1.5 bg-transparent rounded-xl text-[0.8125rem] font-normal text-gray-700 transition dark:text-gray-200"
-						>
-							<svelte:fragment slot="trigger" let:selectedLabel>
-								<span
-									class="inline-flex h-input w-full outline-hidden bg-transparent truncate placeholder-gray-400 focus:outline-hidden"
-								>
-									{selectedLabel}
-								</span>
-								<ChevronDown className="size-3.5" strokeWidth="2.5" />
-							</svelte:fragment>
-
-							<svelte:fragment slot="item" let:item let:selected>
-								{item.label}
-								<div class="ml-auto {selected ? '' : 'invisible'}">
-									<Check />
+<div class="flex h-full min-h-0 flex-col">
+	<div class="flex shrink-0 gap-1 px-3 py-2" aria-label="Agentic Governance view">
+		<button
+			type="button"
+			class={'rounded-lg px-3 py-1.5 text-sm hover:bg-gray-100 dark:hover:bg-gray-800 ' +
+				(governanceView === 'map' ? 'bg-gray-100 dark:bg-gray-800' : '')}
+			aria-pressed={governanceView === 'map'}
+			on:click={() => {
+				governanceView = 'map';
+			}}>Agent map</button
+		>
+		<button
+			type="button"
+			class={'rounded-lg px-3 py-1.5 text-sm hover:bg-gray-100 dark:hover:bg-gray-800 ' +
+				(governanceView === 'manage' ? 'bg-gray-100 dark:bg-gray-800' : '')}
+			aria-pressed={governanceView === 'manage'}
+			on:click={() => {
+				governanceView = 'manage';
+			}}>Manage agents</button
+		>
+	</div>
+	<div class="min-h-0 flex-1 overflow-y-auto">
+		{#if loaded && governanceView === 'map'}
+			{#key $user?.id}
+				<AutomationDailyActivity />
+				<AutomationContextMap ownerId={$user?.id ?? ''} />
+			{/key}
+		{:else}
+			<div class="h-full overflow-y-auto px-2.5 pb-1">
+				{#if loaded}
+					<div class="space-y-1">
+						<div class="flex h-8 flex-1 items-center w-full gap-2">
+							<div class="flex min-w-0 flex-1 items-center">
+								<div class="self-center ml-1 mr-3">
+									<Search className="size-3.5" />
 								</div>
-							</svelte:fragment>
-						</Select>
-
-						<Dropdown align="end">
-							<Tooltip content={$i18n.t('Actions')}>
-								<button
-									class="flex h-8 items-center gap-1.5 rounded-xl bg-transparent px-1.5 text-[0.8125rem] font-normal text-gray-700 transition dark:text-gray-200"
-									type="button"
-								>
-									<span>{$i18n.t('Actions')}</span>
-									<ChevronDown className="size-3" strokeWidth="2.5" />
-								</button>
-							</Tooltip>
-
-							<div slot="content">
-								<DropdownMenu className="w-[10.625rem] shadow-sm">
-									<button
-										class="select-none flex h-[1.6875rem] w-full cursor-pointer items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem]"
-										type="button"
-										on:click={() => bulkToggleHandler(true)}
-									>
-										<CheckCircle className="size-3.5" />
-										{$i18n.t('Enable All')}
-									</button>
-									<button
-										class="select-none flex h-[1.6875rem] w-full cursor-pointer items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem]"
-										type="button"
-										on:click={() => bulkToggleHandler(false)}
-									>
-										<Minus className="size-3.5" />
-										{$i18n.t('Disable All')}
-									</button>
-								</DropdownMenu>
-							</div>
-						</Dropdown>
-					</div>
-				</div>
-			</div>
-
-			{#if automations === null || loading}
-				<div class="flex min-h-[calc(100dvh-13rem)] w-full items-center justify-center">
-					<Spinner className="size-5" />
-				</div>
-			{:else if (automations ?? []).length === 0}
-				<div class="flex min-h-[calc(100dvh-13rem)] w-full flex-col items-center justify-center">
-					<div class="max-w-sm text-center text-gray-900 dark:text-gray-100">
-						<div class="mb-1.5 text-sm">
-							{query ? $i18n.t('No results found') : $i18n.t('No automations found')}
-						</div>
-						<div class="text-center text-xs leading-5 text-gray-500">
-							{query
-								? $i18n.t('Try adjusting your search or filter to find what you are looking for.')
-								: $i18n.t('Create scheduled prompts that run automatically on a recurring basis.')}
-						</div>
-					</div>
-				</div>
-			{:else}
-				<div class="my-1 space-y-2">
-					{#each automationGroups as group (group.key)}
-						<section aria-label={group.name}>
-							<button
-								type="button"
-								class="flex min-h-9 w-full items-center gap-2 rounded-xl px-2 py-1 text-left hover:bg-gray-100 dark:hover:bg-gray-800/50"
-								aria-expanded={!collapsedFolderKeys.has(group.key)}
-								on:click={() => toggleFolderGroup(group.key)}
-							>
-								<ChevronDown
-									className={`size-3.5 shrink-0 transition-transform ${collapsedFolderKeys.has(group.key) ? '-rotate-90' : ''}`}
+								<input
+									class="w-full text-sm py-1 rounded-r-xl outline-hidden bg-transparent"
+									bind:value={query}
+									on:input={handleSearchInput}
+									aria-label={$i18n.t('Search Automations')}
+									placeholder={$i18n.t('Search Automations')}
+									maxlength="500"
 								/>
-								<FolderIcon className="size-4 shrink-0 text-gray-500" />
-								<span
-									class="min-w-0 flex-1 truncate text-[0.8125rem] font-semibold text-gray-800 dark:text-gray-200"
-								>
-									{group.name}
-								</span>
-								<span class="shrink-0 text-xs tabular-nums text-gray-500 dark:text-gray-400">
-									{group.items.length}
-								</span>
-							</button>
-							{#if !collapsedFolderKeys.has(group.key)}
-								<div class="grid gap-y-0.5 pl-4">
-									{#each group.items as automation (automation.id)}
-										<div
-											role="button"
-											tabindex="0"
-											aria-label={$i18n.t('Open automation')}
-											class="group flex min-h-8 w-full cursor-pointer items-center gap-2 overflow-hidden rounded-xl px-2 py-1 text-left"
+
+								{#if query}
+									<div class="self-center pl-1.5 translate-y-[0.5px] rounded-l-xl bg-transparent">
+										<button
+											class="p-0.5 rounded-full transition"
+											aria-label={$i18n.t('Clear search')}
 											on:click={() => {
-												goto(`/automations/${automation.id}`);
-											}}
-											on:keydown={(e) => {
-												if (e.key === 'Enter' || e.key === ' ') {
-													e.preventDefault();
-													goto(`/automations/${automation.id}`);
-												}
+												query = '';
+												handleSearchInput();
 											}}
 										>
-											<div class="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
-												<div class="flex min-w-0 flex-1 flex-col overflow-hidden">
-													<div class="flex min-w-0 items-center gap-2 overflow-hidden">
-														<div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-															<Tooltip
-																content={automation.name}
-																className="min-w-0"
-																placement="top-start"
-															>
-																<div
-																	class="truncate text-[0.8125rem] leading-5 text-gray-800 group-hover:underline dark:text-gray-200"
-																>
-																	{automation.name}
-																</div>
-															</Tooltip>
+											<XMark className="size-3" strokeWidth="2" />
+										</button>
+									</div>
+								{/if}
+							</div>
 
+							<div
+								class="flex max-w-[55%] shrink-0 overflow-x-auto scrollbar-none"
+								on:wheel={(e) => {
+									if (e.deltaY !== 0) {
+										e.preventDefault();
+										e.currentTarget.scrollLeft += e.deltaY;
+									}
+								}}
+							>
+								<div
+									class="flex w-fit gap-0.5 text-center text-sm rounded-full bg-transparent whitespace-nowrap"
+								>
+									<Select
+										bind:value={statusFilter}
+										align="end"
+										items={[
+											{ value: 'all', label: $i18n.t('All') },
+											{ value: 'active', label: $i18n.t('Active') },
+											{ value: 'paused', label: $i18n.t('Paused') }
+										]}
+										onChange={() => {
+											page = 1;
+										}}
+										triggerClass="relative h-8 w-full flex items-center gap-0.5 px-1.5 py-1.5 bg-transparent rounded-xl text-[0.8125rem] font-normal text-gray-700 transition dark:text-gray-200"
+									>
+										<svelte:fragment slot="trigger" let:selectedLabel>
+											<span
+												class="inline-flex h-input w-full outline-hidden bg-transparent truncate placeholder-gray-400 focus:outline-hidden"
+											>
+												{selectedLabel}
+											</span>
+											<ChevronDown className="size-3.5" strokeWidth="2.5" />
+										</svelte:fragment>
+
+										<svelte:fragment slot="item" let:item let:selected>
+											{item.label}
+											<div class="ml-auto {selected ? '' : 'invisible'}">
+												<Check />
+											</div>
+										</svelte:fragment>
+									</Select>
+
+									<Dropdown align="end">
+										<Tooltip content={$i18n.t('Actions')}>
+											<button
+												class="flex h-8 items-center gap-1.5 rounded-xl bg-transparent px-1.5 text-[0.8125rem] font-normal text-gray-700 transition dark:text-gray-200"
+												type="button"
+											>
+												<span>{$i18n.t('Actions')}</span>
+												<ChevronDown className="size-3" strokeWidth="2.5" />
+											</button>
+										</Tooltip>
+
+										<div slot="content">
+											<DropdownMenu className="w-[10.625rem] shadow-sm">
+												<button
+													class="select-none flex h-[1.6875rem] w-full cursor-pointer items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem]"
+													type="button"
+													on:click={() => bulkToggleHandler(true)}
+												>
+													<CheckCircle className="size-3.5" />
+													{$i18n.t('Enable All')}
+												</button>
+												<button
+													class="select-none flex h-[1.6875rem] w-full cursor-pointer items-center gap-2 rounded-xl bg-transparent px-2 text-[0.8125rem]"
+													type="button"
+													on:click={() => bulkToggleHandler(false)}
+												>
+													<Minus className="size-3.5" />
+													{$i18n.t('Disable All')}
+												</button>
+											</DropdownMenu>
+										</div>
+									</Dropdown>
+								</div>
+							</div>
+						</div>
+
+						{#if automations === null || loading}
+							<div class="flex min-h-[calc(100dvh-13rem)] w-full items-center justify-center">
+								<Spinner className="size-5" />
+							</div>
+						{:else if (automations ?? []).length === 0}
+							<div
+								class="flex min-h-[calc(100dvh-13rem)] w-full flex-col items-center justify-center"
+							>
+								<div class="max-w-sm text-center text-gray-900 dark:text-gray-100">
+									<div class="mb-1.5 text-sm">
+										{query ? $i18n.t('No results found') : $i18n.t('No automations found')}
+									</div>
+									<div class="text-center text-xs leading-5 text-gray-500">
+										{query
+											? $i18n.t(
+													'Try adjusting your search or filter to find what you are looking for.'
+												)
+											: $i18n.t(
+													'Create scheduled prompts that run automatically on a recurring basis.'
+												)}
+									</div>
+								</div>
+							</div>
+						{:else}
+							<div class="my-1 space-y-2">
+								{#each automationGroups as group (group.key)}
+									<section aria-label={group.name}>
+										<button
+											type="button"
+											class="flex min-h-9 w-full items-center gap-2 rounded-xl px-2 py-1 text-left hover:bg-gray-100 dark:hover:bg-gray-800/50"
+											aria-expanded={!collapsedFolderKeys.has(group.key)}
+											on:click={() => toggleFolderGroup(group.key)}
+										>
+											<ChevronDown
+												className={`size-3.5 shrink-0 transition-transform ${collapsedFolderKeys.has(group.key) ? '-rotate-90' : ''}`}
+											/>
+											<FolderIcon className="size-4 shrink-0 text-gray-500" />
+											<span
+												class="min-w-0 flex-1 truncate text-[0.8125rem] font-semibold text-gray-800 dark:text-gray-200"
+											>
+												{group.name}
+											</span>
+											<span class="shrink-0 text-xs tabular-nums text-gray-500 dark:text-gray-400">
+												{group.items.length}
+											</span>
+										</button>
+										{#if !collapsedFolderKeys.has(group.key)}
+											<div class="grid gap-y-0.5 pl-4">
+												{#each group.items as automation (automation.id)}
+													<div
+														role="button"
+														tabindex="0"
+														aria-label={$i18n.t('Open automation')}
+														class="group flex min-h-8 w-full cursor-pointer items-center gap-2 overflow-hidden rounded-xl px-2 py-1 text-left"
+														on:click={() => {
+															goto(`/automations/${automation.id}`);
+														}}
+														on:keydown={(e) => {
+															if (e.key === 'Enter' || e.key === ' ') {
+																e.preventDefault();
+																goto(`/automations/${automation.id}`);
+															}
+														}}
+													>
+														<div class="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
+															<div class="flex min-w-0 flex-1 flex-col overflow-hidden">
+																<div class="flex min-w-0 items-center gap-2 overflow-hidden">
+																	<div
+																		class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden"
+																	>
+																		<Tooltip
+																			content={automation.name}
+																			className="min-w-0"
+																			placement="top-start"
+																		>
+																			<div
+																				class="truncate text-[0.8125rem] leading-5 text-gray-800 group-hover:underline dark:text-gray-200"
+																			>
+																				{automation.name}
+																			</div>
+																		</Tooltip>
+
+																		<Tooltip
+																			content={automation.last_run_at
+																				? dayjs(automation.last_run_at / 1000000).format('LLLL')
+																				: $i18n.t('Never')}
+																		>
+																			<div
+																				class="shrink-0 truncate text-[0.6875rem] leading-5 text-gray-400 dark:text-gray-600"
+																			>
+																				{formatLastRun(automation)}
+																			</div>
+																		</Tooltip>
+																	</div>
+																</div>
+															</div>
+														</div>
+
+														<div
+															class="hidden max-w-56 shrink-0 self-center truncate text-right text-[0.6875rem] leading-5 text-gray-500 dark:text-gray-500 md:block"
+														>
 															<Tooltip
-																content={automation.last_run_at
-																	? dayjs(automation.last_run_at / 1000000).format('LLLL')
-																	: $i18n.t('Never')}
+																content={`${formatRRule(automation.data.rrule)} · ${formatDestination(automation)}`}
+																className="min-w-0"
 															>
-																<div
-																	class="shrink-0 truncate text-[0.6875rem] leading-5 text-gray-400 dark:text-gray-600"
-																>
-																	{formatLastRun(automation)}
+																<div class="truncate">
+																	{formatRRule(automation.data.rrule)} · {formatDestination(
+																		automation
+																	)}
 																</div>
 															</Tooltip>
 														</div>
-													</div>
-												</div>
-											</div>
 
-											<div
-												class="hidden max-w-56 shrink-0 self-center truncate text-right text-[0.6875rem] leading-5 text-gray-500 dark:text-gray-500 md:block"
-											>
-												<Tooltip
-													content={`${formatRRule(automation.data.rrule)} · ${formatDestination(automation)}`}
-													className="min-w-0"
-												>
-													<div class="truncate">
-														{formatRRule(automation.data.rrule)} · {formatDestination(automation)}
-													</div>
-												</Tooltip>
-											</div>
+														<div class="flex shrink-0 flex-row items-center self-center">
+															{#if shiftKey}
+																<Tooltip content={$i18n.t('Delete')}>
+																	<button
+																		class="flex size-6 items-center justify-center rounded-lg text-gray-400 transition dark:text-gray-500"
+																		type="button"
+																		aria-label={$i18n.t('Delete')}
+																		on:click={(e) => {
+																			e.preventDefault();
+																			e.stopPropagation();
+																			deleteHandler(automation);
+																		}}
+																	>
+																		<GarbageBin className="size-4" />
+																	</button>
+																</Tooltip>
+															{:else}
+																<div
+																	class="flex shrink-0 flex-row items-center gap-1.5 self-center"
+																>
+																	<AutomationMenu
+																		show={openAutomationMenuId === automation.id}
+																		editHandler={() => {
+																			goto(`/automations/${automation.id}`);
+																		}}
+																		cloneHandler={() => {
+																			cloneHandler(automation);
+																		}}
+																		runHandler={() => {
+																			runNowHandler(automation);
+																		}}
+																		deleteHandler={() => {
+																			deleteTarget = automation;
+																			showDeleteConfirm = true;
+																		}}
+																		onClose={() => {
+																			openAutomationMenuId = null;
+																		}}
+																	>
+																		<button
+																			class="flex size-6 items-center justify-center rounded-lg text-gray-400 transition dark:text-gray-500"
+																			type="button"
+																			aria-label={$i18n.t('Automation Menu')}
+																			on:click={(e) => {
+																				e.preventDefault();
+																				e.stopPropagation();
+																				openAutomationMenuId =
+																					openAutomationMenuId === automation.id
+																						? null
+																						: automation.id;
+																			}}
+																		>
+																			<EllipsisHorizontal className="size-4" />
+																		</button>
+																	</AutomationMenu>
 
-											<div class="flex shrink-0 flex-row items-center self-center">
-												{#if shiftKey}
-													<Tooltip content={$i18n.t('Delete')}>
-														<button
-															class="flex size-6 items-center justify-center rounded-lg text-gray-400 transition dark:text-gray-500"
-															type="button"
-															aria-label={$i18n.t('Delete')}
-															on:click={(e) => {
-																e.preventDefault();
-																e.stopPropagation();
-																deleteHandler(automation);
-															}}
-														>
-															<GarbageBin className="size-4" />
-														</button>
-													</Tooltip>
-												{:else}
-													<div class="flex shrink-0 flex-row items-center gap-1.5 self-center">
-														<AutomationMenu
-															show={openAutomationMenuId === automation.id}
-															editHandler={() => {
-																goto(`/automations/${automation.id}`);
-															}}
-															cloneHandler={() => {
-																cloneHandler(automation);
-															}}
-															runHandler={() => {
-																runNowHandler(automation);
-															}}
-															deleteHandler={() => {
-																deleteTarget = automation;
-																showDeleteConfirm = true;
-															}}
-															onClose={() => {
-																openAutomationMenuId = null;
-															}}
-														>
-															<button
-																class="flex size-6 items-center justify-center rounded-lg text-gray-400 transition dark:text-gray-500"
-																type="button"
-																aria-label={$i18n.t('Automation Menu')}
-																on:click={(e) => {
-																	e.preventDefault();
-																	e.stopPropagation();
-																	openAutomationMenuId =
-																		openAutomationMenuId === automation.id ? null : automation.id;
-																}}
-															>
-																<EllipsisHorizontal className="size-4" />
-															</button>
-														</AutomationMenu>
-
-														<button
-															class="flex h-6 items-center"
-															type="button"
-															on:click={(e) => {
-																e.stopPropagation();
-																e.preventDefault();
-															}}
-														>
-															<Tooltip
-																content={automation.is_active
-																	? $i18n.t('Enabled')
-																	: $i18n.t('Disabled')}
-															>
-																<Switch
-																	bind:state={automation.is_active}
-																	on:change={() => {
-																		toggleHandler(automation);
-																	}}
-																/>
-															</Tooltip>
-														</button>
+																	<button
+																		class="flex h-6 items-center"
+																		type="button"
+																		on:click={(e) => {
+																			e.stopPropagation();
+																			e.preventDefault();
+																		}}
+																	>
+																		<Tooltip
+																			content={automation.is_active
+																				? $i18n.t('Enabled')
+																				: $i18n.t('Disabled')}
+																		>
+																			<Switch
+																				bind:state={automation.is_active}
+																				on:change={() => {
+																					toggleHandler(automation);
+																				}}
+																			/>
+																		</Tooltip>
+																	</button>
+																</div>
+															{/if}
+														</div>
 													</div>
-												{/if}
+												{/each}
 											</div>
-										</div>
-									{/each}
+										{/if}
+									</section>
+								{/each}
+							</div>
+
+							{#if (total ?? 0) > 30}
+								<div class="flex justify-center mt-4 mb-2">
+									<Pagination bind:page count={total ?? 0} perPage={30} />
 								</div>
 							{/if}
-						</section>
-					{/each}
-				</div>
-
-				{#if (total ?? 0) > 30}
-					<div class="flex justify-center mt-4 mb-2">
-						<Pagination bind:page count={total ?? 0} perPage={30} />
+						{/if}
+					</div>
+				{:else}
+					<div class="w-full h-full flex justify-center items-center">
+						<Spinner className="size-5" />
 					</div>
 				{/if}
-			{/if}
-		</div>
-	{:else}
-		<div class="w-full h-full flex justify-center items-center">
-			<Spinner className="size-5" />
-		</div>
-	{/if}
+			</div>
+		{/if}
+	</div>
 </div>

@@ -14,6 +14,19 @@ async def process_event(
 ):
     if isinstance(event, str):
         event = json.loads(event)
+    from open_webui.utils import agentic_canary_policy as canary
+    permit = canary.require_policy() if canary.is_private() else None
+    if permit is not None:
+        with ledger.connect(db_path) as db:
+            canary.check_event(event, db, permit=permit)
+            canary._signed_event(db, permit)
+    if permit is not None:
+        bridge = bridge_factory(config)
+        try:
+            await canary.read_event_context(permit, event, bridge=bridge,
+                                            project_gate=project_gate, config=config)
+        finally:
+            await bridge.close()
     project = event['project']
     payload = event.get('payload') or {}
     kind = event['type']
@@ -63,6 +76,14 @@ async def process_event(
         finally:await bridge.close()
     mode = ledger.project_control(project, db_path=db_path)
     if kind == 'project.changed' or (kind == 'project.control' and action == 'start' and not task):
+        if permit is not None:
+            if permit.phase != 'enrollment' or str(gate['revision']) != event['revision']:
+                raise canary.CanaryHeld('enrollment_project_revision_changed')
+            await provision(project)
+            # The signed enrollment purpose permits only the native roster.
+            # Architecture anchors, Task creation and scans require another release.
+            ack()
+            return
         # Enroll before asking ERP to create/reuse its SRS architecture anchor.
         # Human Pause/Stop survives opt-in, SRS edits and registry reconciliation.
         await provision(project)
@@ -184,7 +205,8 @@ async def process_event(
                         await dispatch(row['invocation_id'])
             finally:
                 await bridge.close()
-    await scan(project)
+    if permit is None:
+        await scan(project)
     ack()
 
 

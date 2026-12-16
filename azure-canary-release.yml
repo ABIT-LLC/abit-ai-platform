@@ -1,0 +1,67 @@
+# Manual bounded canary only. Inputs must already exist as signed private artifacts.
+trigger: none
+pr: none
+parameters:
+  - name: expectedCommit
+    type: string
+  - name: releaseId
+    type: string
+  - name: manifestSha256
+    type: string
+  - name: action
+    type: string
+    default: preflight
+    values:
+      - prepare
+      - preflight
+      - enroll
+      - execute
+      - accept
+      - rollback
+pool:
+  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+  demands:
+    - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+jobs:
+  - job: signed_canary_phase
+    timeoutInMinutes: 70
+    steps:
+      - checkout: self
+        clean: true
+        fetchDepth: 1
+        persistCredentials: false
+      - bash: |
+          set -euo pipefail
+          umask 077
+          test "$(id -un)" = 'jimran@abitcons.com'
+          test "$(Agent.Id)" = 258
+          [[ "$CANARY_EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$CANARY_RELEASE_ID" =~ ^[A-Za-z0-9_.-]{8,100}$ ]]
+          [[ "$CANARY_MANIFEST_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          test "$(Build.SourceVersion)" = "$CANARY_EXPECTED_COMMIT"
+          test "$(git rev-parse HEAD)" = "$CANARY_EXPECTED_COMMIT"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          canary_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          test "$(git -C "$canary_source" rev-parse HEAD)" = "$CANARY_EXPECTED_COMMIT"
+          test -z "$(git -C "$canary_source" status --porcelain=v1 --untracked-files=all)"
+          cmp deployment/abitdot-only-continuation-20261123/azure_canary_phase.py \
+            "$canary_source/deployment/abitdot-only-continuation-20261123/azure_canary_phase.py"
+          sudo -n /srv/abit-dev-linux/abit-ai/venv/bin/python -B \
+            "$canary_source/deployment/abitdot-only-continuation-20261123/azure_canary_phase.py" \
+            --expected-commit "$CANARY_EXPECTED_COMMIT" \
+            --release-id "$CANARY_RELEASE_ID" \
+            --manifest-sha256 "$CANARY_MANIFEST_SHA256" \
+            --action "$CANARY_ACTION" \
+            --azure-run-id "$(Build.BuildId)" --azure-agent-id "$(Agent.Id)" \
+            --ci-source "$(Build.SourcesDirectory)" \
+            --artifact-dir "$(Build.ArtifactStagingDirectory)"
+        displayName: Run one approved canary phase without replay
+        env:
+          CANARY_EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+          CANARY_RELEASE_ID: ${{ parameters.releaseId }}
+          CANARY_MANIFEST_SHA256: ${{ parameters.manifestSha256 }}
+          CANARY_ACTION: ${{ parameters.action }}
+      - publish: $(Build.ArtifactStagingDirectory)
+        artifact: orch21-signed-canary-evidence
+        displayName: Preserve original canary intents and readbacks
+        condition: always()

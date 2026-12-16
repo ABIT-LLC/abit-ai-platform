@@ -1,5 +1,40 @@
 # ABIT product changes
 
+## Current Linux authority — verified 2026-12-07 UTC
+
+- Use ABIT-DEV-LINUX (`abit-dev-linux`) through its Chat MCP connector as
+  `jimran@abitcons.com`. Do not use Work Mode or Dev-02 for this application.
+- Continue in the existing source checkout
+  `/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128`. Check the current
+  branch, commit, working changes and active writers before editing; preserve
+  unrelated work. Do not create another source folder or worktree.
+- The ABiT Git remote is `abit-origin`, pointing to
+  `https://github.com/ABIT-LLC/abit-ai-platform.git`. Integrate reviewed changes
+  into `abit-origin/main` using the current task branch. The old Windows
+  `abit-projects` instruction is historical and does not select this checkout's
+  working branch. Do not push ABiT changes to upstream Open WebUI.
+- Production is `/srv/abit-dev-linux/abit-ai`, served by `abit-ai.service` at
+  `127.0.0.1:8888` and published at `https://abit.ai`. The observed runtime is
+  Open WebUI 0.11.4; `current` points to `releases/20261031-live-0.11.4`.
+  Source and installed runtime may differ. Compare and preserve valid live-only
+  changes; do not copy the whole backend or replace live data.
+- Preserve `/srv/abit-dev-linux/abit-ai/data`, including `webui.db`, applicable
+  WAL/SHM files, uploads and vector data, plus the existing private `config`
+  files. Use the established current-data backup and release procedure before
+  any deployment or restart.
+- Dev-02 was retired as the application writer at the Linux cutover. Its old
+  data is not the current production database. Do not start its application,
+  tunnel or old database as a recovery fallback. Windows migration and rollback
+  notes are archival; any reverse migration needs explicit scope and current
+  Linux data reconciliation.
+- Use Azure DevOps Pipelines for all builds, tests, artifacts and deployments.
+  Run the required checks below through the existing approved Azure pipeline;
+  do not substitute GitHub Actions or another runner. A passing pipeline or
+  HTTP health check alone does not prove governance execution acceptance.
+
+See `deployment/linux/abit-ai/README.md` for current runtime facts and the
+clearly separated historical migration record.
+
 ## API maintenance is required for every product change
 
 Every ABIT.AI feature change must keep the supported API and the in-application

@@ -7,6 +7,12 @@ trigger:
       - main
 pr: none
 parameters:
+  - name: maintenanceAction
+    type: string
+    default: verify
+    values:
+      - verify
+      - browser_dependency_lock
   - name: expectedCommit
     type: string
     default: AUTO_SOURCE_VERSION
@@ -27,8 +33,10 @@ variables:
   TMPDIR: $(Agent.TempDirectory)
   npm_config_cache: $(Agent.TempDirectory)/npm-cache
   XDG_CACHE_HOME: $(Agent.TempDirectory)/xdg-cache
+  CYPRESS_CACHE_FOLDER: $(Agent.TempDirectory)/cypress-cache
 jobs:
   - job: exact_sha_tests
+    condition: and(succeeded(), eq('${{ parameters.maintenanceAction }}', 'verify'))
     timeoutInMinutes: 120
     steps:
       - checkout: self
@@ -70,8 +78,479 @@ jobs:
           ABIT_PYTHON: $(ABIT_PYTHON)
       - bash: |
           set -euo pipefail
+          test "$(Agent.Id)" = 258
+          mkdir -p "$(Agent.TempDirectory)/orch21-logs" "$(Build.ArtifactStagingDirectory)/orch21"
+          node --test --test-reporter=tap scripts/tests/test_pyodide_bundle.mjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/pyodide-bundle.log"
+          "$ABIT_PYTHON" - <<'PYODIDE_BUNDLE_TEST_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/pyodide-bundle.log').read_bytes()
+          text = raw.decode()
+          expected = 27
+          counts = {}
+          for field in ('tests', 'suites', 'pass', 'fail', 'cancelled', 'skipped', 'todo'):
+              matches = re.findall(r'^# ' + field + r' (\d+)$', text, re.M)
+              assert len(matches) == 1, 'Pyodide TAP summary missing or ambiguous: ' + field
+              counts[field] = int(matches[0])
+          assert counts['tests'] == counts['pass'] == expected
+          assert all(counts[field] == 0 for field in ('suites', 'fail', 'cancelled', 'skipped', 'todo'))
+          records = re.findall(r'^ok (\d+) - (.+)$', text, re.M)
+          assert [int(number) for number, _ in records] == list(range(1, expected + 1)), 'Pyodide original test records incomplete'
+          assert len({name for _, name in records}) == expected, 'Pyodide test names are ambiguous'
+          assert re.findall(r'^1\.\.(\d+)$', text, re.M) == [str(expected)], 'Pyodide TAP plan differs'
+          paths = [
+              'scripts/prepare-pyodide.js',
+              'scripts/pyodide-bundle.mjs',
+              'scripts/tests/test_pyodide_bundle.mjs',
+              'static/pyodide/pyodide-lock.json',
+          ]
+          assert all((root / path).is_file() and not (root / path).is_symlink() for path in paths)
+          summary = {
+              'schema': 'abit.orch21.pyodide-bundle-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'tests': expected, 'passed': True, 'failed': 0, 'cancelled': 0,
+              'skipped': 0, 'todo': 0, 'test_names': [name for _, name in records],
+              'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
+                                for path in paths},
+              'scope': 'Offline bundling fixtures; production acceptance is not established.',
+              'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/pyodide-bundle-test-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          PYODIDE_BUNDLE_TEST_SUMMARY
+        displayName: Verify deterministic Pyodide bundling with offline fixtures
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 5
+      - bash: |
+          set -euo pipefail
+          mkdir -p "$STATIC_DIR" "$DATA_DIR" "$(Agent.TempDirectory)/orch21-logs"
+          "$ABIT_PYTHON" -B -m unittest -v test_pm_blocker_routing \
+            2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/pm-start-recovery-smoke.log"
+        displayName: Verify original PM start recovery before the full suite
+        workingDirectory: $(Build.SourcesDirectory)/backend
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+          PYTHONPATH: $(Build.SourcesDirectory)/backend/tests:$(Build.SourcesDirectory)/backend
+          WEBUI_SECRET_KEY: ORCH21-AZURE-TEST-ONLY-2026-11-30
+          STATIC_DIR: $(Agent.TempDirectory)/orch21-pm-start-smoke/static
+          DATA_DIR: $(Agent.TempDirectory)/orch21-pm-start-smoke/data
+        timeoutInMinutes: 5
+      - bash: |
+          set -euo pipefail
+          PYTHONDONTWRITEBYTECODE=1 "$ABIT_PYTHON" -B -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_azure_core_backup.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/core-backup-boundary.log"
+          "$ABIT_PYTHON" - <<'CORE_BACKUP_BOUNDARY_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          log = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/core-backup-boundary.log'
+          raw = log.read_bytes()
+          text = raw.decode()
+          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
+          assert len(counts) == 1 and int(counts[0]) == 19, 'Core backup boundary test inventory differs'
+          assert re.search(r'^OK$', text, re.M), 'Core backup boundary tests did not pass'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
+          paths = [
+              'azure-core-backup.yml',
+              'deployment/abitdot-only-continuation-20261123/azure_core_backup.py',
+              'deployment/abitdot-only-continuation-20261123/test_azure_core_backup.py',
+              'deployment/abitdot-only-continuation-20261123/v2_operator_transport.py',
+          ]
+          summary = {
+              'schema': 'abit.orch21.core-backup-boundary-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_build_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'tests': int(counts[0]), 'passed': True, 'failed': 0, 'skipped': 0,
+              'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in paths},
+              'production_data_used': False, 'live_backup_performed': False,
+              'deployment_performed': False, 'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/core-backup-boundary-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          CORE_BACKUP_BOUNDARY_SUMMARY
+        displayName: Verify private Core backup boundaries with isolated fixtures
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 10
+      - bash: |
+          set -euo pipefail
+          fixture_root="$(mktemp -d "$(Agent.TempDirectory)/orch21-relay-edge-fixtures.XXXXXXXX")"
+          mkdir -p "$fixture_root/data" "$fixture_root/static"
+          DATA_DIR="$fixture_root/data" STATIC_DIR="$fixture_root/static" \
+            WEBUI_SECRET_KEY=ORCH21-AZURE-RELAY-EDGE-FIXTURE-ONLY \
+            PYTHONDONTWRITEBYTECODE=1 "$ABIT_PYTHON" -B -m unittest discover \
+              -s deployment/abitdot-only-continuation-20261123 \
+              -p test_v2_relay_edge_preparation.py -v \
+            2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/relay-edge-preparation.log"
+          "$ABIT_PYTHON" - <<'RELAY_EDGE_PREPARATION_SUMMARY'
+          import ast, hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/relay-edge-preparation.log').read_bytes()
+          text = raw.decode()
+          expected_count = 32
+          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
+          assert len(counts) == 1 and int(counts[0]) == expected_count, 'Relay/Edge preparation test inventory differs'
+          assert re.search(r'^OK$', text, re.M), 'Relay/Edge preparation tests did not pass'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
+          observed_tests = re.findall(
+              r'^(test_[A-Za-z0-9_]+) \(test_v2_relay_edge_preparation\.([A-Za-z0-9_]+)\.[A-Za-z0-9_]+\)',
+              text, re.M
+          )
+          assert len(observed_tests) == len(set(observed_tests)) == expected_count, 'Relay/Edge original test results are incomplete'
+          controller_path = root / 'deployment/abitdot-only-continuation-20261123/release_controller.py'
+          source_nodes = [node.value for node in ast.parse(controller_path.read_text()).body
+                          if isinstance(node, ast.Assign)
+                          and any(isinstance(target, ast.Name) and target.id == 'V2_SOURCE_PATHS'
+                                  for target in node.targets)]
+          assert len(source_nodes) == 1, 'V2 source inventory is ambiguous'
+          source_inventory = ast.literal_eval(source_nodes[0])
+          assert type(source_inventory) is dict and len(source_inventory) == 60, 'V2 source inventory differs'
+          for label, relative in source_inventory.items():
+              assert isinstance(label, str) and isinstance(relative, str)
+              source_path = root / relative
+              assert source_path.resolve().is_relative_to(root.resolve()) and source_path.is_file()
+          paths = [
+              'azure-pipelines.yml',
+              'azure-canary-release.yml',
+              'deployment/abitdot-only-continuation-20261123/azure_canary_phase.py',
+              'deployment/abitdot-only-continuation-20261123/release_controller.py',
+              'deployment/abitdot-only-continuation-20261123/v2_operator_transport.py',
+              'deployment/abitdot-only-continuation-20261123/v2_preparation.py',
+              'deployment/linux/abit-ai/agentic-gateway/relay-send-boundary-v2-live.patch',
+              'deployment/linux/abit-ai/agentic-gateway/gateway-v2-live.patch',
+              'deployment/abitdot-only-continuation-20261123/v2_relay_edge_preparation.py',
+              'deployment/abitdot-only-continuation-20261123/test_v2_relay_edge_preparation.py',
+          ]
+          summary = {
+              'schema': 'abit.orch21.relay-edge-preparation-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_build_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'test_module': 'test_v2_relay_edge_preparation',
+              'tests': int(counts[0]), 'passed': True, 'failed': 0, 'skipped': 0,
+              'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
+                                for path in paths},
+              'v2_source_inventory': {
+                  label: {'path': relative, 'sha256': hashlib.sha256((root / relative).read_bytes()).hexdigest()}
+                  for label, relative in sorted(source_inventory.items())
+              },
+              'production_data_used': False, 'relay_edge_prepared': False,
+              'deployment_performed': False, 'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/relay-edge-preparation-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          RELAY_EDGE_PREPARATION_SUMMARY
+        displayName: Verify Relay and Edge preparation with isolated fixtures
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 10
+      - bash: |
+          set -euo pipefail
+          fixture_root="$(mktemp -d "$(Agent.TempDirectory)/orch21-frontend-publisher-fixtures.XXXXXXXX")"
+          mkdir -p "$fixture_root/data" "$fixture_root/static"
+          DATA_DIR="$fixture_root/data" STATIC_DIR="$fixture_root/static" \
+            WEBUI_SECRET_KEY=ORCH21-AZURE-FRONTEND-PUBLISHER-FIXTURE-ONLY \
+            PYTHONDONTWRITEBYTECODE=1 "$ABIT_PYTHON" -B -m unittest discover \
+              -s deployment/abitdot-only-continuation-20261123 \
+              -p test_azure_frontend_publish.py -v \
+            2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend-publisher-boundary.log"
+          "$ABIT_PYTHON" - <<'FRONTEND_PUBLISHER_BOUNDARY_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/frontend-publisher-boundary.log').read_bytes()
+          text = raw.decode()
+          expected_count = 39
+          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
+          assert len(counts) == 1 and int(counts[0]) == expected_count, 'Frontend publisher test inventory differs'
+          assert re.search(r'^OK$', text, re.M), 'Frontend publisher boundary tests did not pass'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
+          observed_tests = re.findall(
+              r'^(test_[A-Za-z0-9_]+) \(test_azure_frontend_publish\.([A-Za-z0-9_]+)\.[A-Za-z0-9_]+\)',
+              text, re.M
+          )
+          assert len(observed_tests) == len(set(observed_tests)) == expected_count, 'Frontend publisher original test results are incomplete'
+          paths = [
+              'azure-pipelines.yml',
+              'azure-frontend-publish.yml',
+              'deployment/abitdot-only-continuation-20261123/azure_frontend_publish.py',
+              'deployment/abitdot-only-continuation-20261123/test_azure_frontend_publish.py',
+              'deployment/abitdot-only-continuation-20261123/azure_core_backup.py',
+              'deployment/abitdot-only-continuation-20261123/frontend-publish-contract.md',
+          ]
+          summary = {
+              'schema': 'abit.orch21.frontend-publisher-boundary-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'test_module': 'test_azure_frontend_publish',
+              'tests': int(counts[0]), 'passed': True, 'failed': 0, 'skipped': 0,
+              'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
+                                for path in paths},
+              'production_data_used': False, 'frontend_published': False,
+              'browser_acceptance_proven': False, 'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/frontend-publisher-boundary-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          FRONTEND_PUBLISHER_BOUNDARY_SUMMARY
+        displayName: Verify frontend publication boundaries with isolated fixtures
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 10
+      - bash: |
+          set -euo pipefail
+          test "$(Agent.Id)" = 258
+          test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
+          namespace_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          test "$(git -C "$namespace_source" rev-parse HEAD)" = "$(Build.SourceVersion)"
+          test -z "$(git -C "$namespace_source" status --porcelain=v1 --untracked-files=all)"
+          cmp scripts/run_agentic_namespace_canaries.py "$namespace_source/scripts/run_agentic_namespace_canaries.py"
+          # Use the existing readable checkout at the identical immutable commit;
+          # no Azure agent credential directory or permission needs to be exposed.
+          # Dedicated test-only service; the five production v2 units are untouched.
+          # Keep original test-only diagnostics in Azure even when the gate fails.
+          namespace_exit=0
+          sudo -n systemd-run --quiet --wait --pipe --collect \
+            --unit="abit-agov-ci-namespace-$(Build.BuildId).service" \
+            --property=Type=exec --property=User=mcpdev --property=Group=mcpdev \
+            --property=Delegate=yes --property=DelegateSubgroup=controller \
+            --property=AppArmorProfile=chatgpt --property=NoNewPrivileges=yes \
+            --property=PrivateTmp=yes --property=ProtectSystem=strict \
+            --property="InaccessiblePaths=/srv/abit-dev-linux/abit-ai/data /etc/abit-ai /srv/abit-dev-linux/abit-ai/releases /srv/abit-dev-linux/abit-ai/deployment -/srv/abit-dev-linux/abit-ai/config -/srv/abit-dev-linux/abit-ai/final-snapshot /srv/abit-dev-linux/.config /srv/abit-dev-linux/relay-runtime" \
+            --property=ProtectHome=yes --property=UMask=0077 \
+            --property=MemoryMax=2G --property=MemorySwapMax=0 \
+            --property=TasksMax=160 --property=RuntimeMaxSec=600 \
+            /srv/abit-dev-linux/abit-ai/venv/bin/python -I -B \
+            "$namespace_source/scripts/run_agentic_namespace_canaries.py" \
+            --source-root "$namespace_source" --expected-commit "$(Build.SourceVersion)" \
+            --azure-run-id "$(Build.BuildId)" --azure-agent-id "$(Agent.Id)" \
+            > "$(Build.ArtifactStagingDirectory)/orch21/native-namespace-summary.json" \
+            2> "$(Agent.TempDirectory)/orch21-logs/native-namespace.log" || namespace_exit=$?
+          if test "$namespace_exit" -ne 0; then
+            cat "$(Agent.TempDirectory)/orch21-logs/native-namespace.log" || true
+            if test -s "$(Build.ArtifactStagingDirectory)/orch21/native-namespace-summary.json"; then
+              cat "$(Build.ArtifactStagingDirectory)/orch21/native-namespace-summary.json" || true
+            fi
+            exit "$namespace_exit"
+          fi
+          cat "$(Agent.TempDirectory)/orch21-logs/native-namespace.log"
+          "$ABIT_PYTHON" - <<'NATIVE_NAMESPACE_SUMMARY'
+          import json, os, pathlib
+          path = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/native-namespace-summary.json'
+          value = json.loads(path.read_bytes())
+          assert value['source_commit'] == os.environ['BUILD_SOURCEVERSION']
+          assert value['azure_run_id'] == int(os.environ['BUILD_BUILDID'])
+          assert value['azure_agent_id'] == 258 and value['service_uid'] == 999 and value['service_gid'] == 988
+          assert value['tests'] == 2 and value['failed'] == value['skipped'] == 0
+          assert value['passed'] is value['network_isolation_passed'] is value['attachment_isolation_passed'] is True
+          assert value['production_data_used'] is value['provider_request_performed'] is False
+          assert value['production_paths_masked'] is True
+          print(json.dumps(value))
+          NATIVE_NAMESPACE_SUMMARY
+        displayName: Verify actual delegated network and attachment isolation
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+        timeoutInMinutes: 15
+      - bash: |
+          set -euo pipefail
           mkdir -p "$(Agent.TempDirectory)/orch21-logs" "$(Build.ArtifactStagingDirectory)/orch21"
           npm ci --force 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/npm-ci.log"
+          # Capture advisories only; never run npm audit fix or accept these reports as release approval.
+          # npm audit exit behavior: https://docs.npmjs.com/cli/v11/commands/npm-audit/#exit-code
+          "$ABIT_PYTHON" - <<'NPM_ADVISORY_CAPTURE'
+          import hashlib, importlib.util, json, os, pathlib, re, resource, subprocess, urllib.parse
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          spec = importlib.util.spec_from_file_location('browser_dependency_lock', root / 'scripts/prepare_browser_dependency_lock.py')
+          bundle_guard = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(bundle_guard)
+          reviewed_bundle_record = bundle_guard.reviewed_bundle_record
+          logs = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs'
+          artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21'
+          assert logs.is_dir() and artifact.is_dir()
+          limit = 16 * 1024**2
+          manifests = {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+                       for name in ('package.json', 'package-lock.json')}
+          lock = json.loads((root / 'package-lock.json').read_text())
+          reviewed_vendor = {
+              'node': 'node_modules/xlsx', 'version': '0.20.3',
+              'resolved': 'https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz',
+              'integrity': 'sha512-oLDq3jw7AcLqKWH2AhCpVTZl8mf6X2YReP+Neh0SJUzV/BdZYjth94tG5toiMB1PPrYtxOCfaoUCkvtuH+3AJA==',
+              'archive_sha256': '8dc73fc3b00203e72d176e85b50938627c7b086e607c682e8d3c22c02bb99fe8',
+              'acquisition_azure_run_id': 11091,
+          }
+          public_names = set()
+          for node, item in lock['packages'].items():
+              if not node:
+                  continue
+              assert not item.get('link'), 'npm advisory capture requires public registry packages'
+              resolved = urllib.parse.urlsplit(item.get('resolved', ''))
+              approved_bundle = reviewed_bundle_record(node, item, lock['packages'])
+              approved_vendor = node == reviewed_vendor['node'] and all(
+                  item.get(field) == reviewed_vendor[field] for field in ('version', 'resolved', 'integrity'))
+              assert approved_bundle or 'inBundle' not in item, 'Unexpected bundled dependency'
+              assert approved_bundle or (resolved.scheme == 'https'
+                      and (resolved.hostname == 'registry.npmjs.org' or approved_vendor)
+                      and not resolved.username and not resolved.password
+                      and not resolved.query and not resolved.fragment), 'Unexpected dependency registry'
+              public_names.add(node.rsplit('node_modules/', 1)[-1])
+              if isinstance(item.get('name'), str):
+                  public_names.add(item['name'])
+          version = subprocess.check_output(['npm', '--version'], cwd=root, text=True, timeout=10).strip()
+          assert re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', version), 'Unexpected npm version output'
+          levels = ('info', 'low', 'moderate', 'high', 'critical')
+          def pairs(items):
+              result = {}
+              for key, value in items:
+                  if key in result:
+                      raise ValueError('Duplicate advisory JSON key')
+                  result[key] = value
+              return result
+          def invalid_constant(_):
+              raise ValueError('Non-finite advisory JSON value')
+          def validate(report, code):
+              assert type(report) is dict and set(report) == {'auditReportVersion', 'vulnerabilities', 'metadata'}, 'Invalid npm audit envelope'
+              assert type(report['auditReportVersion']) is int and report['auditReportVersion'] == 2, 'Unsupported npm audit report'
+              vulnerabilities = report['vulnerabilities']
+              metadata = report['metadata']
+              assert type(vulnerabilities) is dict and type(metadata) is dict
+              counts = metadata.get('vulnerabilities')
+              dependencies = metadata.get('dependencies')
+              assert type(counts) is dict and set(counts) == set(levels) | {'total'}, 'Invalid advisory counts'
+              assert all(type(value) is int and value >= 0 for value in counts.values())
+              assert counts['total'] == sum(counts[level] for level in levels) == len(vulnerabilities)
+              assert type(dependencies) is dict and {'prod', 'dev', 'total'} <= set(dependencies)
+              assert all(type(value) is int and value >= 0 for value in dependencies.values())
+              observed = dict.fromkeys(levels, 0)
+              for name, item in vulnerabilities.items():
+                  assert name in public_names and type(item) is dict and item.get('name') == name
+                  assert item.get('severity') in levels and type(item.get('isDirect')) is bool
+                  assert isinstance(item.get('range'), str) and item['range']
+                  assert type(item.get('nodes')) is list and item['nodes']
+                  assert all(isinstance(node, str) and node in lock['packages'] for node in item['nodes'])
+                  assert type(item.get('effects')) is list and all(effect in public_names for effect in item['effects'])
+                  assert type(item.get('via')) is list and item['via']
+                  for via in item['via']:
+                      if isinstance(via, str):
+                          assert via in public_names
+                          continue
+                      assert type(via) is dict and via.get('name') in public_names
+                      assert type(via.get('source')) is int and via['source'] > 0
+                      assert via.get('severity') in levels and isinstance(via.get('title'), str)
+                      assert isinstance(via.get('range'), str)
+                      url = urllib.parse.urlsplit(via.get('url', ''))
+                      assert (url.scheme == 'https' and url.hostname in {'github.com', 'www.npmjs.com', 'npmjs.com'}
+                              and not url.username and not url.password), 'Unexpected advisory URL'
+                  fix = item.get('fixAvailable')
+                  assert type(fix) is bool or (type(fix) is dict and fix.get('name') in public_names
+                      and isinstance(fix.get('version'), str) and type(fix.get('isSemVerMajor')) is bool)
+                  observed[item['severity']] += 1
+              assert all(observed[level] == counts[level] for level in levels)
+              assert code == (1 if counts['total'] else 0), 'npm exit code differs from complete audit result'
+              return counts
+          def bound_output():
+              resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+          captures = {}
+          for scope, selection in (
+              ('all', ['--include=prod', '--include=dev', '--include=optional', '--include=peer']),
+              ('runtime', ['--omit=dev', '--include=prod', '--include=optional', '--include=peer']),
+          ):
+              name = 'npm-audit-' + scope + '.json'
+              output = logs / name
+              # Keep diagnostic stderr outside the public artifact log tree.
+              error = logs.parent / ('orch21-npm-audit-' + scope + '.stderr.log')
+              command = ['npm', 'audit', '--json', '--audit-level=info',
+                         '--registry=https://registry.npmjs.org', '--ignore-scripts',
+                         '--fetch-retries=0', '--fetch-timeout=60000', *selection]
+              with output.open('xb') as stdout, error.open('xb') as stderr:
+                  os.fchmod(stdout.fileno(), 0o600)
+                  os.fchmod(stderr.fileno(), 0o600)
+                  try:
+                      result = subprocess.run(command, cwd=root, stdout=stdout, stderr=stderr,
+                                              timeout=180, preexec_fn=bound_output, check=False)
+                  except subprocess.TimeoutExpired:
+                      raise RuntimeError('npm advisory capture timed out; no security acceptance') from None
+              assert result.returncode in (0, 1), 'npm advisory command failed'
+              assert 0 < output.stat().st_size <= limit and error.stat().st_size <= limit
+              raw = output.read_bytes()
+              report = json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid_constant)
+              counts = validate(report, result.returncode)
+              with (artifact / name).open('xb') as target:
+                  target.write(raw)
+              captures[scope] = {'file': name, 'sha256': hashlib.sha256(raw).hexdigest(),
+                                 'bytes': len(raw), 'exit_code': result.returncode, 'command': command,
+                                 'vulnerabilities': counts, 'dependencies': report['metadata']['dependencies']}
+          assert manifests == {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
+                               for name in manifests}, 'Dependency manifests changed during advisory capture'
+          summary = {
+              'schema': 'abit.orch21.npm-advisory-capture.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']), 'npm_version': version,
+              'capture_verified': True, 'reports': captures, 'manifest_sha256': manifests,
+              'registry': 'https://registry.npmjs.org', 'reviewed_vendor_input': reviewed_vendor,
+              'advisory_triage_completed': False,
+              'runtime_reachability_established': False, 'dependency_fixes_applied': False,
+              'release_security_acceptance': False, 'production_acceptance_proven': False,
+              'interpretation': 'Untriaged public-package advisories; capture success is not security or production acceptance.',
+          }
+          (artifact / 'npm-advisory-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          NPM_ADVISORY_CAPTURE
+          node --test --test-reporter=tap scripts/tests/test_document_parser_compatibility.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/browser-document-parsers.log"
+          "$ABIT_PYTHON" - <<'BROWSER_DOCUMENT_PARSER_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/browser-document-parsers.log').read_bytes()
+          output = raw.decode('utf-8')
+          expected = 15
+          counts = {}
+          for field in ('tests', 'suites', 'pass', 'fail', 'cancelled', 'skipped', 'todo'):
+              matches = re.findall(r'^# ' + field + r' (\d+)$', output, re.M)
+              assert len(matches) == 1, 'Document parser TAP summary missing or ambiguous: ' + field
+              counts[field] = int(matches[0])
+          assert counts['tests'] == counts['pass'] == expected
+          assert all(counts[field] == 0 for field in ('suites', 'fail', 'cancelled', 'skipped', 'todo'))
+          records = re.findall(r'^ok (\d+) - (.+)$', output, re.M)
+          assert [int(number) for number, _ in records] == list(range(1, expected + 1))
+          assert len({name for _, name in records}) == expected
+          assert re.findall(r'^1\.\.(\d+)$', output, re.M) == [str(expected)]
+          lock = json.loads((root / 'package-lock.json').read_bytes())
+          versions = {'xlsx': '0.20.3', 'prosemirror-view': '1.42.3',
+                      'prosemirror-model': '1.25.8', '@xmldom/xmldom': '0.8.15',
+                      'mermaid': '11.16.1', '@mermaid-js/parser': '1.2.0',
+                      'cytoscape': '3.33.3', 'katex': '0.16.45'}
+          for name, version in versions.items():
+              node = 'node_modules/' + name
+              assert [key for key in lock['packages'] if key == node or key.endswith('/' + node)] == [node]
+              assert lock['packages'][node]['version'] == version
+              assert json.loads((root / node / 'package.json').read_bytes())['version'] == version
+          paths = ('package.json', 'package-lock.json', 'scripts/tests/test_document_parser_compatibility.cjs',
+                   'src/lib/utils/readSpreadsheet.js', 'src/lib/utils/index.ts')
+          summary = {
+              'schema': 'abit.orch21.browser-document-parsers.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'tests': expected, 'passed': True, 'failed': 0, 'cancelled': 0, 'skipped': 0, 'todo': 0,
+              'test_names': [name for _, name in records], 'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in paths},
+              'installed_versions': versions,
+              'scope': 'Synthetic XLSX/ODS/CSV and shared DOCX parser compatibility; browser UI acceptance remains separate.',
+              'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/browser-document-parser-test-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          BROWSER_DOCUMENT_PARSER_SUMMARY
           npm run api:verify 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/api-verify.log"
           npm run api:verify:integration 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/api-integration.log"
           node --test --test-reporter=tap scripts/test_agentic_gateway_transports.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/gateway-transport.log"
@@ -103,11 +582,235 @@ jobs:
           ABIT_PYTHON: $(ABIT_PYTHON)
       - bash: |
           set -euo pipefail
+          "$ABIT_PYTHON" - <<'FRONTEND_RESOURCE_CHECK'
+          import pathlib, shutil
+          gib = 1024**3
+          meminfo = dict(line.split(':', 1) for line in pathlib.Path('/proc/meminfo').read_text().splitlines())
+          available = int(meminfo['MemAvailable'].strip().split()[0]) * 1024
+          assert shutil.disk_usage('/').free >= 45 * gib, 'full-build disk headroom is below the workspace guard'
+          assert shutil.disk_usage('/dev/shm').free >= 8 * gib, 'frontend build tmpfs headroom is insufficient'
+          assert available >= 8 * gib, 'frontend build memory headroom is insufficient'
+          print({'memory_available': available, 'root_free': shutil.disk_usage('/').free,
+                 'tmpfs_free': shutil.disk_usage('/dev/shm').free})
+          FRONTEND_RESOURCE_CHECK
+          test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          "$ABIT_PYTHON" - <<'FIXED_ASSET_SOURCE_GUARD'
+          import hashlib, json, os, pathlib, re, stat, subprocess
+
+          source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY']).resolve()
+          assert pathlib.Path.cwd().resolve() == source
+          paths = (
+              'static/assets/emojis/1f921.svg',
+              'static/opensearch.xml',
+              'static/static/favicon.svg',
+              'static/static/site.webmanifest',
+              'static/static/user-import.csv',
+          )
+          fixed = json.loads(os.environ['ORCH21_FIXED_ASSET_SHA256'])
+          assert isinstance(fixed, dict) and set(fixed) == set(paths)
+          assert all(isinstance(value, str) and re.fullmatch(r'[0-9a-f]{64}', value)
+                     for value in fixed.values())
+
+          def git(*args):
+              return subprocess.check_output(
+                  ['git', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', *args],
+                  cwd=source,
+              )
+
+          def check_attributes():
+              wanted = {
+                  'text': 'set', 'eol': 'crlf',
+                  'filter': 'unspecified', 'working-tree-encoding': 'unspecified',
+              }
+              fields = git('check-attr', '-z', *wanted, '--', *paths).decode().split('\0')
+              assert fields.pop() == ''
+              assert len(fields) == len(paths) * len(wanted) * 3
+              actual = {
+                  (fields[i], fields[i + 1]): fields[i + 2]
+                  for i in range(0, len(fields), 3)
+              }
+              assert actual == {
+                  (path, attribute): value
+                  for path in paths for attribute, value in wanted.items()
+              }, 'Fixed asset checkout attributes differ'
+
+          assert not git('status', '--porcelain=v1', '--untracked-files=all').strip()
+          head_tree = git('rev-parse', 'HEAD', 'HEAD^{tree}')
+          assert head_tree.splitlines()[0].decode() == os.environ['BUILD_SOURCEVERSION']
+          index_before = git('ls-files', '--stage', '-z')
+          check_attributes()
+
+          original_blobs = {}
+          for relative in paths:
+              blob = git('rev-parse', 'HEAD:' + relative).decode().strip()
+              original_blobs[relative] = blob
+              assert git('ls-files', '--stage', '--', relative).decode().rstrip('\n') == (
+                  f'100644 {blob} 0\t{relative}'
+              ), 'Fixed asset index entry differs from HEAD'
+              parts = pathlib.PurePosixPath(relative).parts
+              assert all(not source.joinpath(*parts[:i]).is_symlink()
+                         for i in range(1, len(parts) + 1))
+              assert stat.S_ISREG((source / relative).lstat().st_mode)
+
+          # Stat-matching entries can skip checkout-index even with --force.
+          materialized = {
+              relative: git('cat-file', '--filters', 'HEAD:' + relative)
+              for relative in paths
+          }
+          assert {
+              relative: hashlib.sha256(raw).hexdigest()
+              for relative, raw in materialized.items()
+          } == fixed, 'Git-filtered asset bytes differ before materialization'
+          for relative, raw in materialized.items():
+              fd = os.open(source / relative, os.O_WRONLY | os.O_NOFOLLOW)
+              with os.fdopen(fd, 'wb') as output:
+                  assert stat.S_ISREG(os.fstat(output.fileno()).st_mode)
+                  output.write(raw)
+                  output.truncate()
+
+          check_attributes()
+          assert git('rev-parse', 'HEAD', 'HEAD^{tree}') == head_tree
+          assert git('ls-files', '--stage', '-z') == index_before
+          assert {
+              relative: hashlib.sha256((source / relative).read_bytes()).hexdigest()
+              for relative in paths
+          } == fixed, 'Fixed asset working bytes differ from preserved CRLF bytes'
+          for relative in paths:
+              assert git('hash-object', '--path=' + relative, '--', relative).decode().strip() == (
+                  original_blobs[relative]
+              ), 'Materialized asset does not clean-convert to its original HEAD blob'
+          hook = pathlib.Path(git('rev-parse', '--path-format=absolute', '--git-path',
+                                  'hooks/post-index-change').decode().strip())
+          assert not os.access(hook, os.X_OK), 'Configured post-index-change hook requires review'
+          # Rematch cached raw sizes only after proving every canonical blob is unchanged.
+          git('update-index', '--info-only', '--', *paths)
+          assert git('rev-parse', 'HEAD', 'HEAD^{tree}') == head_tree
+          assert git('ls-files', '--stage', '-z') == index_before
+          assert {
+              relative: hashlib.sha256((source / relative).read_bytes()).hexdigest()
+              for relative in paths
+          } == fixed, 'Fixed asset bytes changed during index metadata rematch'
+          assert not git('status', '--porcelain=v1', '--untracked-files=all').strip()
+          print(json.dumps({'fixed_asset_sha256': fixed}, sort_keys=True))
+          FIXED_ASSET_SOURCE_GUARD
+          "$ABIT_PYTHON" - <<'PYODIDE_PREBUILD_GUARD'
+          import hashlib, json, os, pathlib
+          source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21'
+          value = json.loads((artifact / 'pyodide-bundle-test-summary.json').read_bytes())
+          paths = {'scripts/prepare-pyodide.js', 'scripts/pyodide-bundle.mjs',
+                   'scripts/tests/test_pyodide_bundle.mjs', 'static/pyodide/pyodide-lock.json'}
+          assert value.get('schema') == 'abit.orch21.pyodide-bundle-tests.v1'
+          assert value.get('source_commit') == os.environ['BUILD_SOURCEVERSION']
+          assert value.get('azure_run_id') == int(os.environ['BUILD_BUILDID'])
+          assert value.get('azure_agent_id') == int(os.environ['AGENT_ID']) == 258
+          assert value.get('tests') == 27 and value.get('passed') is True
+          assert all(value.get(key) == 0 for key in ('failed', 'cancelled', 'skipped', 'todo'))
+          assert value.get('production_acceptance_proven') is False
+          assert set(value.get('source_sha256', {})) == paths
+          assert all(hashlib.sha256((source / path).read_bytes()).hexdigest() == value['source_sha256'][path]
+                     for path in paths), 'Pyodide tested source or checked-in lock changed'
+          assert value['log_sha256'] == hashlib.sha256(
+              (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/pyodide-bundle.log').read_bytes()).hexdigest()
+          assert os.environ.get('USE_SLIM') == 'false', 'Production candidate must retain full offline Python'
+          PYODIDE_PREBUILD_GUARD
+          npm run build 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/production-frontend-build.log"
+          test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          test -f build/index.html
+          tar -C build -czf "$(Build.ArtifactStagingDirectory)/orch21/frontend-production.tar.gz" .
+          "$ABIT_PYTHON" - <<'FRONTEND_BUILD_SUMMARY'
+          import hashlib, json, os, pathlib, tarfile
+          artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/frontend-production.tar.gz'
+          source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          log = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/production-frontend-build.log'
+          fixed = json.loads(os.environ['ORCH21_FIXED_ASSET_SHA256'])
+          proof_raw = artifact.with_name('pyodide-bundle-test-summary.json').read_bytes()
+          proof = json.loads(proof_raw)
+          assert proof.get('schema') == 'abit.orch21.pyodide-bundle-tests.v1'
+          assert proof.get('source_commit') == os.environ['BUILD_SOURCEVERSION']
+          assert proof.get('azure_run_id') == int(os.environ['BUILD_BUILDID'])
+          assert proof.get('azure_agent_id') == int(os.environ['AGENT_ID']) == 258
+          assert proof.get('tests') == 27 and proof.get('passed') is True
+          assert proof.get('production_acceptance_proven') is False
+          assert proof['log_sha256'] == hashlib.sha256(
+              (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/pyodide-bundle.log').read_bytes()).hexdigest()
+          assert all(proof.get(key) == 0 for key in ('failed', 'cancelled', 'skipped', 'todo'))
+          paths = {'scripts/prepare-pyodide.js', 'scripts/pyodide-bundle.mjs',
+                   'scripts/tests/test_pyodide_bundle.mjs', 'static/pyodide/pyodide-lock.json'}
+          assert set(proof.get('source_sha256', {})) == paths
+          assert all(hashlib.sha256((source / path).read_bytes()).hexdigest() == proof['source_sha256'][path]
+                     for path in paths), 'Full build changed Pyodide tested source or tracked lock'
+          lock_sha256 = proof['source_sha256']['static/pyodide/pyodide-lock.json']
+          assert hashlib.sha256((source / 'build/pyodide/pyodide-lock.json').read_bytes()).hexdigest() == lock_sha256
+          assert os.environ.get('USE_SLIM') == 'false'
+          with tarfile.open(artifact, 'r:gz') as archive:
+              matches = [item for item in archive.getmembers()
+                         if item.name.removeprefix('./') == 'pyodide/pyodide-lock.json']
+              assert len(matches) == 1 and matches[0].isfile(), 'Candidate archive lacks one regular Pyodide lock'
+              assert matches[0].size == (source / 'static/pyodide/pyodide-lock.json').stat().st_size
+              with archive.extractfile(matches[0]) as lock_file:
+                  assert hashlib.sha256(lock_file.read(matches[0].size + 1)).hexdigest() == lock_sha256
+              for relative, expected_sha256 in fixed.items():
+                  asset = relative.removeprefix('static/')
+                  source_bytes = (source / relative).read_bytes()
+                  assert hashlib.sha256(source_bytes).hexdigest() == expected_sha256
+                  assert hashlib.sha256(
+                      (source / 'build' / asset).read_bytes()
+                  ).hexdigest() == expected_sha256
+                  matches = [
+                      item for item in archive.getmembers()
+                      if item.name.removeprefix('./') == asset
+                  ]
+                  assert len(matches) == 1 and matches[0].isfile()
+                  assert matches[0].size == len(source_bytes)
+                  with archive.extractfile(matches[0]) as asset_file:
+                      assert hashlib.sha256(
+                          asset_file.read(len(source_bytes) + 1)
+                      ).hexdigest() == expected_sha256
+          summary = {
+              'schema': 'abit.orch21.frontend-production-build.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_run_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'pyodide_build_mode': 'full', 'pyodide_lock_unchanged': True,
+              'pyodide_lock_sha256': lock_sha256,
+              'fixed_asset_sha256': fixed,
+              'pyodide_bundle_test_summary_sha256': hashlib.sha256(proof_raw).hexdigest(),
+              'build_succeeded': True, 'artifact_sha256': hashlib.sha256(artifact.read_bytes()).hexdigest(),
+              'artifact_bytes': artifact.stat().st_size,
+              'index_sha256': hashlib.sha256((source / 'build/index.html').read_bytes()).hexdigest(),
+              'log_sha256': hashlib.sha256(log.read_bytes()).hexdigest(),
+              'live_customization_parity_verified': False,
+              'frontend_deployed': False, 'production_acceptance_proven': False,
+          }
+          artifact.with_name('frontend-build-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          FRONTEND_BUILD_SUMMARY
+        displayName: Build exact-source frontend candidate and record publication limits
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+          NODE_OPTIONS: --max-old-space-size=6144
+          APP_BUILD_HASH: $(Build.SourceVersion)
+          USE_SLIM: 'false'
+          ORCH21_FIXED_ASSET_SHA256: >-
+            {
+              "static/assets/emojis/1f921.svg": "5d99831e9ffd306c01225c90d40dd4593da3427801745749a6be72b7fee499dc",
+              "static/opensearch.xml": "26676acbacb53e48f39dc84e96517893c9f283257f3a7e6749d45ef97dbc1042",
+              "static/static/favicon.svg": "687e94e0ea24615d46375b903e6801535d52329249ba96ef0dd28eeb2de5e68d",
+              "static/static/site.webmanifest": "898fae2876b6822f4e3bddf3906f54ededd9190eab193e5822b1930891649be1",
+              "static/static/user-import.csv": "313d81fa54cc9abe0d278eaa9128a84a25ffb91793e2f23cba22f1c4c54534dd"
+            }
+        timeoutInMinutes: 35
+      # Detailed test output remains in Azure run logs. Publish only aggregate and identity data.
+      - bash: |
+          set -euo pipefail
           mkdir -p "$(Agent.TempDirectory)/orch21-logs" "$(Build.ArtifactStagingDirectory)/orch21"
           "$ABIT_PYTHON" scripts/run_agentic_governance_tests.py \
             --output-dir "$(Agent.TempDirectory)/orch21-logs/governance-modules" \
             --expected-commit "$(Build.SourceVersion)" \
-            --expected-modules 68 --expected-tests 1084 \
+            --expected-modules 69 --expected-tests 1145 \
             2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/governance.log"
           cp "$(Agent.TempDirectory)/orch21-logs/governance-modules/summary.json" \
             "$(Build.ArtifactStagingDirectory)/orch21/governance-summary.json"
@@ -125,7 +828,7 @@ jobs:
           temp = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-module-static'
           out.mkdir(parents=True, exist_ok=True)
           modules = sorted(t.stem for t in tests.glob('test_*.py'))
-          assert len(modules) == 106, f'unexpected backend module count: {len(modules)}'
+          assert len(modules) == 108, f'unexpected backend module count: {len(modules)}'
           results = []
           for module in modules:
               env = os.environ.copy()
@@ -166,13 +869,18 @@ jobs:
           artifact.mkdir(parents=True, exist_ok=True)
           (artifact / 'backend-summary.json').write_text(json.dumps(summary, indent=2) + '\n')
           print(json.dumps({k: summary[k] for k in ('commit','modules','tests','failures','blocked_namespace_canaries')}))
-          assert not summary['failures'] and summary['tests'] >= 1313
+          assert not summary['failures'] and summary['tests'] >= 1506
+          required_module_counts = {'test_agentic_canary_policy': 18, 'test_automation_activity_readback': 8, 'test_automation_attachments': 16, 'test_pm_blocker_routing': 11}
+          by_module = {item['module']: item for item in results}
+          assert all(name in by_module and (by_module[name]['tests'] or 0) >= minimum
+                     and by_module[name]['skipped'] == 0
+                     for name, minimum in required_module_counts.items()), 'Required backend regression module is incomplete'
           assert set(summary['blocked_namespace_canaries']).issubset({
               'test_actual_namespace_parser_text_pdf_image',
               'test_actual_test_namespace_denies_host_files_network_and_git_mutation',
           })
           PYCODE
-        displayName: Verify all 106 backend modules with isolated static fixtures
+        displayName: Verify all 108 backend modules with isolated static fixtures
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)
         timeoutInMinutes: 60
@@ -317,9 +1025,175 @@ jobs:
         timeoutInMinutes: 20
       - bash: |
           set -euo pipefail
-          npm run test:frontend -- --run 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend.log"
-          node --test deployment/windows/aibit-relay/tests/*.test.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/relay.log"
+          # Limit Vitest to source suites; the four CJS fixtures use node:test.
+          npm run test:frontend -- --run src --reporter=default --reporter=json --outputFile="$(Agent.TempDirectory)/orch21-logs/frontend-results.json" 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/frontend.log"
+          node --test --test-reporter=tap deployment/windows/aibit-relay/tests/*.test.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/relay.log"
+          node --test --test-reporter=tap deployment/erp-task-sidebar-controls-20261112/tests/task_sidebar.test.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erp-sidebar.log"
+          node --test --test-reporter=tap scripts/tests/test_agent_run_link.cjs 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/agent-run.log"
+          "$ABIT_PYTHON" - <<'FRONTEND_TEST_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY']).resolve()
+          logs = pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs'
+          report_raw = (logs / 'frontend-results.json').read_bytes()
+          report = json.loads(report_raw)
+          required = {
+              'src/developer/session.test.ts': 13,
+              'src/lib/apis/telegram/index.test.ts': 3,
+              'src/lib/utils/automations/groupByFolder.test.ts': 5,
+              'src/lib/utils/automations/mapActions.test.ts': 20,
+              'src/lib/utils/automations/presentation.test.ts': 14,
+              'src/lib/utils/developer.test.ts': 24,
+              'src/lib/utils/projectConnector.test.ts': 8,
+          }
+          source_suites = sorted(
+              str(path.relative_to(root)) for path in (root / 'src').rglob('*')
+              if path.is_file() and re.search(r'\.(?:test|spec)\.[cm]?[jt]sx?$', path.name)
+          )
+          assert source_suites == sorted(required), 'Frontend source suite inventory differs'
+          assert report.get('success') is True, 'Vitest did not report success'
+          results = report.get('testResults')
+          assert isinstance(results, list) and len(results) == len(required), 'Frontend result suites missing'
+          counts = {}
+          for result in results:
+              name = pathlib.Path(result['name'])
+              assert name.is_absolute(), 'Frontend result path is not absolute'
+              relative = name.resolve().relative_to(root).as_posix()
+              assert relative in required and relative not in counts, 'Unexpected or duplicate frontend result suite'
+              assert result.get('status') == 'passed' and not result.get('message'), 'Frontend suite failed'
+              assertions = result.get('assertionResults')
+              assert isinstance(assertions, list) and len(assertions) >= required[relative], 'Frontend assertion count is below its required minimum'
+              # Vitest 1.6 counts some skipped assertions as passed in numPassedTests.
+              # Require the individual assertion states, not merely aggregate counters.
+              assert all(item.get('status') == 'passed' and not item.get('failureMessages')
+                         for item in assertions), 'Frontend assertion failed, skipped or was not executed'
+              counts[relative] = len(assertions)
+          assert set(counts) == set(required), 'Required frontend suite did not run'
+          total = sum(counts.values())
+          assert total >= sum(required.values()) == 87, 'Frontend test inventory is incomplete'
+          assert report.get('numTotalTests') == report.get('numPassedTests') == total
+          for key in ('numFailedTests', 'numPendingTests', 'numTodoTests',
+                      'numFailedTestSuites', 'numPendingTestSuites'):
+              assert report.get(key) == 0, f'Non-passing frontend result count: {key}'
+          assert report.get('numPassedTestSuites') == report.get('numTotalTestSuites')
+          assert report['numTotalTestSuites'] >= len(required)
+          native_suites = {
+              'relay': {
+                  'paths': [
+                      'deployment/windows/aibit-relay/tests/aibit_dot_feed.test.cjs',
+                      'deployment/windows/aibit-relay/tests/aibit_dot_feed_binding.test.cjs',
+                      'deployment/windows/aibit-relay/tests/chat_thread_tabs.test.cjs',
+                  ],
+                  'minimum_tests': 77,
+              },
+              'erp-sidebar': {
+                  'paths': ['deployment/erp-task-sidebar-controls-20261112/tests/task_sidebar.test.cjs'],
+                  'minimum_tests': 3,
+              },
+              'agent-run': {
+                  'paths': ['scripts/tests/test_agent_run_link.cjs'],
+                  'minimum_tests': 5,
+              },
+          }
+          assert sorted(str(path.relative_to(root)) for path in
+                        (root / 'deployment/windows/aibit-relay/tests').glob('*.test.cjs')) == native_suites['relay']['paths']
+          native_results = {}
+          for label, spec in native_suites.items():
+              raw = (logs / (label + '.log')).read_bytes()
+              text = raw.decode()
+              fields = {}
+              for field in ('tests', 'pass', 'fail', 'cancelled', 'skipped', 'todo'):
+                  values = re.findall(r'^# ' + field + r' (\d+)$', text, re.M)
+                  assert len(values) == 1, f'Native {label} {field} summary missing or ambiguous'
+                  fields[field] = int(values[0])
+              assert fields['tests'] >= spec['minimum_tests'] and fields['pass'] == fields['tests']
+              assert all(fields[field] == 0 for field in ('fail', 'cancelled', 'skipped', 'todo'))
+              native_results[label] = {**fields, 'source_paths': spec['paths'],
+                                       'log_sha256': hashlib.sha256(raw).hexdigest()}
+          implementation_paths = [
+              'vite.config.ts',
+              'src/developer/session.ts',
+              'static/agent-run.html',
+              'static/agent-run.js',
+              'src/lib/apis/developer/index.ts',
+              'src/lib/apis/telegram/index.ts',
+              'src/lib/apis/automations/index.ts',
+              'src/lib/utils/automations/groupByFolder.ts',
+              'src/lib/utils/automations/mapActions.ts',
+              'src/lib/utils/automations/presentation.ts',
+              'src/lib/utils/developer.ts',
+              'src/lib/utils/projectConnector.ts',
+          ]
+          source_paths = sorted(set(required) | set(implementation_paths) |
+                                {path for spec in native_suites.values() for path in spec['paths']})
+          summary = {
+              'schema': 'abit.orch21.frontend-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_build_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'source_suites': len(counts), 'tests': total,
+              'test_counts_by_source': counts, 'minimum_tests_by_source': required,
+              'passed': True, 'failed': 0, 'skipped': 0, 'pending': 0, 'todo': 0,
+              'vitest_json_sha256': hashlib.sha256(report_raw).hexdigest(),
+              'log_sha256': hashlib.sha256((logs / 'frontend.log').read_bytes()).hexdigest(),
+              'native_suites': native_results,
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest()
+                                for path in source_paths},
+              'frontend_deployed': False, 'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21/frontend-test-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          FRONTEND_TEST_SUMMARY
           "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_release_controller.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/release-controller.log"
+          "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p test_azure_canary_phase.py -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/azure-canary-phase.log"
+          "$ABIT_PYTHON" - <<'CANARY_RELEASE_SUMMARY'
+          import hashlib, json, os, pathlib, re
+          root = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs' / 'azure-canary-phase.log').read_bytes()
+          text = raw.decode()
+          counts = re.findall(r'^Ran (\d+) tests? in ', text, re.M)
+          assert len(counts) == 1 and int(counts[0]) >= 19, 'Azure canary boundary tests missing'
+          assert re.search(r'^OK$', text, re.M), 'Azure canary boundary tests failed'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', text, re.M)
+          controller_raw = (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/release-controller.log').read_bytes()
+          controller_text = controller_raw.decode()
+          controller_counts = re.findall(r'^Ran (\d+) tests? in ', controller_text, re.M)
+          assert len(controller_counts) == 1 and int(controller_counts[0]) >= 122, 'Release preparation/controller tests missing'
+          assert re.search(r'^OK$', controller_text, re.M), 'Release controller tests failed'
+          assert not re.search(r'^(FAILED|ERROR:|FAIL:)| \.\.\. skipped ', controller_text, re.M)
+          paths = [
+              'azure-canary-release.yml',
+              'deployment/abitdot-only-continuation-20261123/azure_canary_phase.py',
+              'deployment/abitdot-only-continuation-20261123/test_azure_canary_phase.py',
+              'deployment/abitdot-only-continuation-20261123/completed_erp_baseline.py',
+              'deployment/abitdot-only-continuation-20261123/v2_canary_release.py',
+              'deployment/abitdot-only-continuation-20261123/v2_preparation.py',
+              'scripts/run_agentic_namespace_canaries.py',
+              'src/lib/utils/projectConnector.ts',
+              'src/lib/utils/projectConnector.test.ts',
+              'deployment/abitdot-only-continuation-20261123/release_controller.py',
+              'deployment/abitdot-only-continuation-20261123/test_release_controller.py',
+              'deployment/abitdot-only-continuation-20261123/v2_operator_transport.py',
+              'backend/open_webui/utils/agentic_canary_policy.py',
+              'backend/tests/test_agentic_canary_policy.py',
+              'deployment/linux/abit-ai/run-owner-worker-v2.py',
+          ]
+          summary = {
+              'schema': 'abit.orch21.canary-release-tests.v1',
+              'source_commit': os.environ['BUILD_SOURCEVERSION'],
+              'azure_build_id': int(os.environ['BUILD_BUILDID']),
+              'azure_agent_id': int(os.environ['AGENT_ID']),
+              'boundary_tests': int(counts[0]), 'controller_tests': int(controller_counts[0]),
+              'controller_log_sha256': hashlib.sha256(controller_raw).hexdigest(), 'passed': True,
+              'failed': 0, 'skipped': 0, 'log_sha256': hashlib.sha256(raw).hexdigest(),
+              'source_sha256': {path: hashlib.sha256((root / path).read_bytes()).hexdigest() for path in paths},
+              'runtime_canary_tests': {'module': 'test_agentic_canary_policy', 'minimum_tests': 18},
+              'production_acceptance_proven': False,
+          }
+          target = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21' / 'canary-release-summary.json'
+          target.write_text(json.dumps(summary, indent=2) + '\n')
+          print(json.dumps(summary))
+          CANARY_RELEASE_SUMMARY
           "$ABIT_PYTHON" -m unittest discover -s deployment/abitdot-only-continuation-20261123 -p 'test_erp_*.py' -v 2>&1 | tee "$(Agent.TempDirectory)/orch21-logs/erp-stage.log"
           "$ABIT_PYTHON" - <<'ERP_STAGE_SUMMARY'
           import hashlib, json, os, pathlib, re
@@ -393,10 +1267,44 @@ jobs:
         displayName: Verify frontend, Relay, release controller and signed ERP staging
         env:
           ABIT_PYTHON: $(ABIT_PYTHON)
-      # Detailed test output remains in Azure run logs. Publish only aggregate and identity data.
       - bash: |
           set -euo pipefail
           mkdir -p "$(Build.ArtifactStagingDirectory)/orch21"
+          test "$(git -c gc.auto=0 -c maintenance.auto=false rev-parse HEAD)" = "$(Build.SourceVersion)"
+          test -z "$(git -c gc.auto=0 -c maintenance.auto=false status --porcelain=v1 --untracked-files=all)"
+          "$ABIT_PYTHON" - <<'PYODIDE_FINAL_ARTIFACT_GUARD'
+          import hashlib, json, os, pathlib
+          source = pathlib.Path(os.environ['BUILD_SOURCESDIRECTORY'])
+          artifact = pathlib.Path(os.environ['BUILD_ARTIFACTSTAGINGDIRECTORY']) / 'orch21'
+          raw = (artifact / 'pyodide-bundle-test-summary.json').read_bytes()
+          proof = json.loads(raw)
+          build = json.loads((artifact / 'frontend-build-summary.json').read_bytes())
+          assert proof.get('schema') == 'abit.orch21.pyodide-bundle-tests.v1'
+          for value in (proof, build):
+              assert value.get('source_commit') == os.environ['BUILD_SOURCEVERSION']
+              assert value.get('azure_run_id') == int(os.environ['BUILD_BUILDID'])
+              assert value.get('azure_agent_id') == int(os.environ['AGENT_ID']) == 258
+              assert value.get('production_acceptance_proven') is False
+          assert proof.get('passed') is True and proof.get('tests') == 27
+          assert all(proof.get(key) == 0 for key in ('failed', 'cancelled', 'skipped', 'todo'))
+          paths = {'scripts/prepare-pyodide.js', 'scripts/pyodide-bundle.mjs',
+                   'scripts/tests/test_pyodide_bundle.mjs', 'static/pyodide/pyodide-lock.json'}
+          assert set(proof.get('source_sha256', {})) == paths
+          assert all(hashlib.sha256((source / path).read_bytes()).hexdigest() == proof['source_sha256'][path]
+                     for path in paths), 'Final artifact source differs from Pyodide fixture attestation'
+          assert proof['log_sha256'] == hashlib.sha256(
+              (pathlib.Path(os.environ['AGENT_TEMPDIRECTORY']) / 'orch21-logs/pyodide-bundle.log').read_bytes()).hexdigest()
+          assert build.get('build_succeeded') is True
+          assert build.get('pyodide_build_mode') == 'full' and build.get('pyodide_lock_unchanged') is True
+          assert build.get('pyodide_bundle_test_summary_sha256') == hashlib.sha256(raw).hexdigest()
+          lock_sha256 = proof['source_sha256']['static/pyodide/pyodide-lock.json']
+          assert build.get('pyodide_lock_sha256') == lock_sha256
+          assert hashlib.sha256((source / 'build/pyodide/pyodide-lock.json').read_bytes()).hexdigest() == lock_sha256
+          candidate = artifact / 'frontend-production.tar.gz'
+          assert candidate.stat().st_size == build['artifact_bytes']
+          with candidate.open('rb') as candidate_file:
+              assert hashlib.file_digest(candidate_file, 'sha256').hexdigest() == build['artifact_sha256']
+          PYODIDE_FINAL_ARTIFACT_GUARD
           git rev-parse HEAD > "$(Build.ArtifactStagingDirectory)/orch21/commit.txt"
           printf '%s\n' "$(Build.BuildId)" > "$(Build.ArtifactStagingDirectory)/orch21/azure-build-id.txt"
           printf '%s\n' "$(Agent.Id)" > "$(Build.ArtifactStagingDirectory)/orch21/azure-agent-id.txt"
@@ -404,6 +1312,31 @@ jobs:
           tar -C "$(Build.ArtifactStagingDirectory)" -czf "$(Build.ArtifactStagingDirectory)/orch21-evidence.tar.gz" orch21
           sha256sum "$(Build.ArtifactStagingDirectory)/orch21-evidence.tar.gz" > "$(Build.ArtifactStagingDirectory)/orch21-evidence.sha256"
         displayName: Stage exact-SHA run identity
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
       - publish: $(Build.ArtifactStagingDirectory)
         artifact: orch21-exact-sha-test-evidence
         displayName: Publish exact-SHA logs and digest-bound artifact
+
+  # Manual lock preparation cannot produce a release artifact or deployment acceptance.
+  - job: browser_dependency_lock
+    displayName: Prepare the reviewed browser dependency lock (not a release)
+    condition: and(succeeded(), eq('${{ parameters.maintenanceAction }}', 'browser_dependency_lock'))
+    timeoutInMinutes: 15
+    steps:
+      - checkout: self
+        clean: true
+        fetchDepth: 0
+        persistCredentials: false
+      - bash: |
+          set -euo pipefail
+          "$ABIT_PYTHON" -B scripts/prepare_browser_dependency_lock.py --expected-commit "$EXPECTED_COMMIT"
+        displayName: Generate and validate the narrowly scoped lock in Azure
+        env:
+          ABIT_PYTHON: $(ABIT_PYTHON)
+          EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+        timeoutInMinutes: 12
+      - publish: $(Build.ArtifactStagingDirectory)
+        artifact: orch21-browser-dependency-lock-$(Build.BuildId)
+        displayName: Publish nonrelease lock and original acquisition evidence
+        condition: always()

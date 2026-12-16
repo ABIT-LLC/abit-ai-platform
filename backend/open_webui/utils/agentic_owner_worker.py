@@ -19,6 +19,7 @@ import sqlite3
 import stat
 
 from open_webui.utils import agentic_governance as ledger
+from open_webui.utils import agentic_canary_policy as canary
 
 log = logging.getLogger(__name__)
 
@@ -156,12 +157,18 @@ async def _private_gate(project, config):
 
 
 def _pending_event(path, trust):
+    permit = canary.require_policy() if canary.is_private() else None
     with ledger.connect(path) as db:
+        event = canary.bound_event(db, permit, required=False) if permit else None
+        if permit is not None and event is None:
+            return None
+        event_id = event['event_id'] if event else None
         row = db.execute(
             """SELECT * FROM governance_inbox
                WHERE erp_project=? AND state='pending'
+               AND (? IS NULL OR event_id=?)
                ORDER BY received_at,event_id LIMIT 1""",
-            (trust['project_id'],),
+            (trust['project_id'], event_id, event_id),
         ).fetchone()
     if row is None:
         return None
@@ -171,6 +178,7 @@ def _pending_event(path, trust):
             raise ValueError('Pinned event body is not an object')
         with ledger.connect(path) as db:
             route = _route(db, trust, bootstrap=event.get('type') == 'project.changed')
+            canary.check_event(event, db, permit=permit)
         binding = event['route_binding']
         if (not isinstance(event, dict)
                 or event['event_id'] != row['event_id']
@@ -205,6 +213,10 @@ def _queued_invocation(path, trust):
         route = _route(db, trust)
         if row['route_epoch'] != route['epoch']:
             raise WorkerHeld('Pinned queued original belongs to another route epoch')
+        if canary.is_private():
+            original = db.execute('SELECT * FROM governance_invocation WHERE invocation_id=?',
+                                  (row['invocation_id'],)).fetchone()
+            canary.check_original(db, original)
     return dict(row)
 
 
@@ -417,6 +429,9 @@ async def recover_one_original(app):
             if receipt != validate_saved_receipt(verified):
                 raise WorkerHeld('Original publication receipt changed before advance')
             _boundary()
+            if canary.is_private():
+                # A saved original is evidence, never authority for a successor.
+                return True
             async def dispatch(_invocation_id):
                 return None
             await advance(
@@ -460,6 +475,8 @@ async def process_one_event(app):
         _boundary()
         if project != trust['project_id']:
             raise WorkerHeld('ERP scan Project differs from private worker')
+        if canary.is_private():
+            return None  # Canary enrollment/execution never scans or picks another Task.
         return await scan_project(
             project, config=config, project_gate=_private_gate,
             dispatch=dispatch, db_path=path,
@@ -475,11 +492,12 @@ async def process_one_event(app):
     with native_original_scope(event['event_id'], target_id=trust['target_id'],
                                route_epoch=event['route_binding']['route_epoch'],
                                bootstrap=event['type'] == 'project.changed'):
-        await process_event(
-            event['event_id'], event, config=config, project_gate=_private_gate,
-            provision=provision, bridge_factory=ERPBridge, dispatch=dispatch,
-            scan=scan, recover=recover, db_path=path,
-        )
+        with canary.event_scope(event):
+            await process_event(
+                event['event_id'], event, config=config, project_gate=_private_gate,
+                provision=provision, bridge_factory=ERPBridge, dispatch=dispatch,
+                scan=scan, recover=recover, db_path=path,
+            )
     return True
 
 
@@ -508,6 +526,8 @@ async def execute_one_invocation(app):
         )
         if receipt:
             _boundary()
+            if canary.is_private():
+                return True  # Preserve the one checkpoint; no handoff, fanout or continuation.
             async def dispatch(_invocation_id):
                 return None  # The next tick claims the immutable successor.
             await advance(
@@ -531,6 +551,9 @@ class OwnerWorker:
     async def tick(self):
         if not _route_ready():
             return False
+        permit = canary.require_policy() if canary.is_private() else None
+        if permit is not None and permit.phase == 'enrollment':
+            return await process_one_event(self.app)
         recovered = await recover_one_original(self.app)
         if recovered is not None:
             return recovered

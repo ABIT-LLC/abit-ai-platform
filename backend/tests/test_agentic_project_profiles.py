@@ -1,8 +1,10 @@
 """Pure resolver and exact patched caller proofs; no backend imports or actions."""
-import ast,copy,importlib.util,json,unittest
+import ast,copy,importlib.util,json,sys,types,unittest
+from unittest.mock import patch
 from pathlib import Path
 HERE=Path(__file__).resolve().parent;SRC=HERE.parent/'open_webui/utils'
 spec=importlib.util.spec_from_file_location('actual_project_profiles',SRC/'agentic_project_profiles.py');p=importlib.util.module_from_spec(spec);spec.loader.exec_module(p)
+resource_spec=importlib.util.spec_from_file_location('actual_test_resources',SRC/'agentic_test_resources.py');resources=importlib.util.module_from_spec(resource_spec);resource_spec.loader.exec_module(resources)
 REPO='https://github.com/ABiT-Consulting/abit-ai-agents';ENV='ABIT-DEV-LINUX'
 class CapabilityUnavailable(ValueError):pass
 class ReachedWorkspace(Exception):pass
@@ -12,6 +14,9 @@ def actual_function(filename,name,extra=None):
  tree=ast.parse((SRC/filename).read_bytes());node=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name==name)
  env={'ProfileUnavailable':p.ProfileUnavailable,'resolve_repository_profile':p.resolve_repository_profile,'CapabilityUnavailable':CapabilityUnavailable,'Path':Path};env.update(extra or {});exec(compile(ast.fix_missing_locations(ast.Module(body=[node],type_ignores=[])),'<actual-patched-'+name+'>','exec'),env);return env[name],node
 class Profiles(unittest.TestCase):
+ def setUp(self):
+  top=types.ModuleType('open_webui');top.__path__=[];utils=types.ModuleType('open_webui.utils');utils.__path__=[];top.utils=utils;utils.agentic_test_resources=resources
+  modules=patch.dict(sys.modules,{'open_webui':top,'open_webui.utils':utils,'open_webui.utils.agentic_test_resources':resources});modules.start();self.addCleanup(modules.stop)
  def test_exact_enabled_pair_and_distinct_valid_project_roots(self):
   c=config();a,meta=p.resolve_repository_profile(c,'PROJ-A',REPO,ENV);b,_=p.resolve_repository_profile(c,'PROJ-B',REPO,ENV)
   self.assertEqual(a['workspace_root'],'/srv/abit-dev-linux/abit-ai/data/project-workspaces/PROJ-A');self.assertNotEqual(a['workspace_root'],b['workspace_root']);self.assertEqual(meta,{'kind':'template','template_id':'reviewed','ready':True})
@@ -95,4 +100,40 @@ class Profiles(unittest.TestCase):
   tree=ast.parse((SRC/'agentic_gateway_operations.py').read_bytes());context=next(n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name=='context');calls=[n for n in ast.walk(context) if isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='resolve_repository_profile'];self.assertEqual(len(calls),1)
   expected=ast.parse("resolve_repository_profile(config,row['erp_project'],packet['repository'],packet['environment'])",mode='eval').body;self.assertEqual([ast.dump(v) for v in calls[0].args],[ast.dump(v) for v in expected.args])
   registration=next(v for n in ast.walk(context) if isinstance(n,ast.Dict) for k,v in zip(n.keys,n.values) if isinstance(k,ast.Constant) and k.value=='repository_registration');self.assertIsInstance(registration,ast.Name);self.assertEqual(registration.id,'registration')
+ def test_registered_resources_and_read_only_paths_are_copied_for_both_registration_kinds(self):
+  for kind in ('template','project'):
+   with self.subTest(kind=kind):
+    c=config();registered=c['agentic_repository_gateway']['templates']['reviewed']
+    registered['test_resources']={**resources.DEFAULT,'memory_mb':2048,'address_space_mb':4096,'file_mb':0}
+    registered['read_only_paths']=['acceptance/20261114']
+    if kind=='project':
+     registered={**registered,'workspace_root':'/srv/abit-dev-linux/exact-owned'};c['agentic_repository_gateway']['projects']['PROJ-A']=registered
+    first,meta=p.resolve_repository_profile(c,'PROJ-A',REPO,ENV)
+    self.assertEqual(meta['kind'],kind);self.assertEqual(first['test_resources'],registered['test_resources']);self.assertEqual(first['read_only_paths'],registered['read_only_paths'])
+    first['test_resources']['memory_mb']=4096;first['read_only_paths'].clear()
+    second,_=p.resolve_repository_profile(c,'PROJ-A',REPO,ENV)
+    self.assertEqual(second['test_resources']['memory_mb'],2048);self.assertEqual(second['read_only_paths'],['acceptance/20261114'])
+    self.assertNotIn('test_resources',p.repository_readiness(c,'PROJ-A',REPO,ENV))
+    self.assertNotIn('read_only_paths',p.repository_readiness(c,'PROJ-A',REPO,ENV))
+ def test_invalid_registered_resources_hold_explicit_and_template_profiles_without_fallback(self):
+  invalid=({}, {'memory_mb':2048}, {**resources.DEFAULT,'processes':True}, {**resources.DEFAULT,'memory_mb':768}, {**resources.DEFAULT,'memory_mb':8192}, {**resources.DEFAULT,'cpu_seconds':60,'wall_seconds':30}, {**resources.DEFAULT,'file_mb':-1}, {**resources.DEFAULT,'unregistered':1})
+  for kind in ('template','project'):
+   for value in invalid:
+    with self.subTest(kind=kind,value=value):
+     c=config();registered=c['agentic_repository_gateway']['templates']['reviewed']
+     if kind=='project':
+      registered={**registered,'workspace_root':'/srv/abit-dev-linux/exact-owned'};c['agentic_repository_gateway']['projects']['PROJ-A']=registered
+     registered['test_resources']=value
+     with self.assertRaises(p.ProfileUnavailable):p.resolve_repository_profile(c,'PROJ-A',REPO,ENV)
+     self.assertFalse(p.repository_readiness(c,'PROJ-A',REPO,ENV)['ready'])
+ def test_invalid_read_only_references_hold_both_registration_kinds(self):
+  for kind in ('template','project'):
+   for value in (None,'acceptance/20261114',[None],['.'],['..'],['outside'],['acceptance/20261114/child'],['acceptance/20261114']*2):
+    with self.subTest(kind=kind,value=value):
+     c=config();registered=c['agentic_repository_gateway']['templates']['reviewed']
+     if kind=='project':
+      registered={**registered,'workspace_root':'/srv/abit-dev-linux/exact-owned'};c['agentic_repository_gateway']['projects']['PROJ-A']=registered
+     registered['read_only_paths']=value
+     with self.assertRaises(p.ProfileUnavailable):p.resolve_repository_profile(c,'PROJ-A',REPO,ENV)
+     self.assertFalse(p.repository_readiness(c,'PROJ-A',REPO,ENV)['ready'])
 if __name__=='__main__':unittest.main(verbosity=2)

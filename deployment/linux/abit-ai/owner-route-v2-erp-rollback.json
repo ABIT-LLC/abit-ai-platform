@@ -1,6 +1,6 @@
 {
-  "schema": "abit.orch21.owner-route-v2.erp-rollback.v1",
-  "action": "remove_new_v2_only",
+  "schema": "abit.orch21.owner-route-v2.erp-rollback.v2",
+  "action": "retain_verified_completed_erp",
   "require_original_outcome_reconciliation": true,
   "guest_v2_service": "abit-erp-agentic-channel-v2.service",
   "core_v2_services": [
@@ -11,18 +11,13 @@
     "abit-ai.service",
     "abit-erp-agentic-channel.service"
   ],
-  "restore_erp_image_roles": [
-    "backend_worker",
-    "scheduler",
-    "frontend"
-  ],
-  "restore_erp_container_roles": [
+  "restore_erp_image_roles": [],
+  "restore_erp_container_roles": [],
+  "preserve_erp_container_roles": [
     "backend",
     "agentic_governance_worker",
     "scheduler",
-    "frontend"
-  ],
-  "preserve_erp_container_roles": [
+    "frontend",
     "db",
     "redis_cache",
     "redis_queue",
@@ -40,5 +35,9 @@
     "sent",
     "confirmed",
     "uncertain"
-  ]
+  ],
+  "require_signed_completed_erp_baseline": true,
+  "erp_stage_rollback_permitted": false,
+  "database_rollback_permitted": false,
+  "preserve_original_stage_journals": true
 }

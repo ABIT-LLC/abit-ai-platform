@@ -12,6 +12,7 @@ import asyncio
 from copy import deepcopy
 import hashlib
 import importlib
+import importlib.util
 from io import BytesIO
 import json
 import os
@@ -1368,6 +1369,428 @@ class ExecutorFlow(NestedFixtureCleanup, unittest.IsolatedAsyncioTestCase):
         changed = {**saved["result"], "summary": "Different unverified outcome"}
         with self.assertRaises(ValueError):
             store.save_result(row["invocation_id"], saved["run_id"], changed, saved["event"], self.db)
+
+
+    async def test_unsubmitted_preflight_retries_do_not_consume_model_claims(self):
+        retry = importlib.import_module('open_webui.utils.agentic_unsubmitted')
+        row, packet, _ = await self.enqueue()
+        _, gate = await self.project_gate(PROJECT, self.config)
+        for attempt in range(1, 4):
+            self.assertTrue(retry.block(row['invocation_id'], 'Offline preflight refused', self.db))
+            current = retry.rearm(row['invocation_id'], packet, gate, 'authorized-manager', self.db)
+            self.assertEqual(current['dispatch_attempts'], 0)
+            self.assertIsNone(current['automation_run_id'])
+            self.assertIsNone(current['submitted_at'])
+        with self.ledger.connect(self.db) as db:
+            events = [json.loads(item[0]) for item in db.execute(
+                "SELECT payload FROM governance_event WHERE invocation_id=? AND kind='original_unsubmitted_rearmed' ORDER BY seq",
+                (row['invocation_id'],))]
+        self.assertEqual([item['preflight_attempt'] for item in events], [1, 2, 3])
+        self.assertTrue(all(item['dispatch_attempts'] == 0 for item in events))
+        claim = self.ledger.claim_invocation(row['invocation_id'], 'first-model-claim', gate=gate, db_path=self.db)
+        self.assertIsNotNone(claim)
+        self.assertEqual(claim['dispatch_attempts'], 1)
+        self.assertIsNone(claim['submitted_at'])
+        self.assertEqual(self.adapter.calls, [])
+
+    async def test_unsubmitted_legacy_counter_requires_exact_event_history_and_cap(self):
+        retry = importlib.import_module('open_webui.utils.agentic_unsubmitted')
+        row, packet, _ = await self.enqueue()
+        _, gate = await self.project_gate(PROJECT, self.config)
+        self.assertTrue(retry.block(row['invocation_id'], 'Offline preflight refused', self.db))
+        with self.ledger.connect(self.db) as db:
+            db.execute('UPDATE governance_invocation SET dispatch_attempts=2 WHERE invocation_id=?',
+                       (row['invocation_id'],))
+        with self.assertRaisesRegex(ValueError, 'history'):
+            retry.rearm(row['invocation_id'], packet, gate, 'authorized-manager', self.db)
+        self.assertEqual(self.ledger.find(row['invocation_id'], self.db)['dispatch_attempts'], 2)
+        # Retained legacy rows spent one dispatch counter per actual preflight.
+        with self.ledger.connect(self.db) as db:
+            self.ledger._event(db, PROJECT, row['invocation_id'], 'original_unsubmitted_rearmed',
+                               'authorized-manager', {'fence': row['lease_fence']})
+            db.execute('UPDATE governance_invocation SET dispatch_attempts=1 WHERE invocation_id=?',
+                       (row['invocation_id'],))
+        current = retry.rearm(row['invocation_id'], packet, gate, 'authorized-manager', self.db)
+        self.assertEqual(current['dispatch_attempts'], 0)
+        self.assertTrue(retry.block(row['invocation_id'], 'Offline preflight refused', self.db))
+        retry.rearm(row['invocation_id'], packet, gate, 'authorized-manager', self.db)
+        self.assertTrue(retry.block(row['invocation_id'], 'Offline preflight refused', self.db))
+        with self.assertRaisesRegex(ValueError, 'retry limit'):
+            retry.rearm(row['invocation_id'], packet, gate, 'authorized-manager', self.db)
+        self.assertEqual(self.ledger.find(row['invocation_id'], self.db)['state'], 'blocked')
+        self.assertEqual(self.adapter.calls, [])
+
+    async def test_unsubmitted_original_claim_history_cannot_be_cleared_by_row_fields(self):
+        retry = importlib.import_module('open_webui.utils.agentic_unsubmitted')
+        row, packet, _ = await self.enqueue()
+        _, gate = await self.project_gate(PROJECT, self.config)
+        self.assertIsNotNone(self.ledger.claim_invocation(
+            row['invocation_id'], 'original-claimed-run', gate=gate, db_path=self.db))
+        with self.ledger.connect(self.db) as db:
+            db.execute("UPDATE governance_invocation SET state='blocked',automation_run_id=NULL,"
+                       "dispatch_attempts=0,submitted_at=NULL WHERE invocation_id=?", (row['invocation_id'],))
+        with self.assertRaisesRegex(ValueError, 'history'):
+            retry.rearm(row['invocation_id'], packet, gate, 'authorized-manager', self.db)
+        with self.ledger.connect(self.db) as db:
+            count = db.execute("SELECT COUNT(*) FROM governance_event WHERE invocation_id=? "
+                               "AND kind='execution_claimed'", (row['invocation_id'],)).fetchone()[0]
+        self.assertEqual(count, 1)
+        self.assertEqual(self.ledger.find(row['invocation_id'], self.db)['state'], 'blocked')
+        self.assertEqual(self.adapter.calls, [])
+
+    def seal_planning_snapshot(self, packet):
+        snapshot = packet['project_backlog']
+        capture = {'project_id': PROJECT, 'tasks': snapshot['tasks']}
+        if 'project_execution_policy' in snapshot:
+            capture['project_execution_policy'] = snapshot['project_execution_policy']
+        snapshot['snapshot_sha256'] = self.bridge_module.digest(capture)
+        snapshot['context_sha256'] = self.bridge_module.digest({
+            'project_id': PROJECT,
+            'tasks': [{key: item[key] for key in ('task_id', 'task_revision', 'owner_context_sha256')}
+                      for item in snapshot['tasks'] if item['task_id'] not in snapshot['context_excluded_task_ids']],
+        })
+        packet['content_sha256'] = self.bridge_module.packet_digest(packet)
+        return packet
+
+    async def unused_planning_original(self):
+        self.erp.task['revision'] = 'a' * 64
+        packet = self.erp.packet('project_manager')
+        packet['project_execution_policy'] = {'max_concurrency': 2}
+        packet['project_backlog'] = {
+            'project_id': PROJECT, 'complete': True, 'total_count': 1, 'page_size': 50,
+            'context_excluded_task_ids': [], 'project_execution_policy': {'max_concurrency': 2},
+            'tasks': [{
+                'task_id': TASK, 'task_revision': packet['task_revision'], 'source_modified': 'backlog-version-1',
+                'subject': 'Original planning task', 'description': 'Original acceptance inputs',
+                'status': 'Open', 'parent_task': '', 'is_group': False, 'dependencies': [],
+                'assignees': ['ai-projects@abitcons.com'], 'owner_context_sha256': 'b' * 64,
+                'managed': True, 'dispatch_released': False, 'executor_role': 'developer',
+                'srs_revision': 'fixture-srs-v1', 'requirement_ids': ['REQ-API-02'],
+                'acceptance_tests': 'One original run', 'source_run_id': '',
+                'priority': 'Medium', 'due_date': '',
+            }],
+        }
+        self.seal_planning_snapshot(packet)
+        self.assertEqual(self.validator.validate_work_packet(packet), [])
+        _, gate = await self.project_gate(PROJECT, self.config)
+        row, _ = self.ledger.enqueue(
+            invocation_id='planning-preflight-original', project=PROJECT, task=TASK,
+            from_role='erp', target_role='project_manager', task_revision=packet['task_revision'],
+            context='Original immutable planning context', work_packet=packet, gate=gate,
+            actor='authenticated-erp', db_path=self.db)
+        return self.ledger.find(row['invocation_id'], self.db, include_private=True), packet, gate
+
+    async def test_planning_preclaim_and_rearm_preserve_exact_unused_packet(self):
+        retry = importlib.import_module('open_webui.utils.agentic_unsubmitted')
+        row, packet, gate = await self.unused_planning_original()
+        fresh = deepcopy(packet)
+        fresh['project_backlog']['tasks'][0].update(status='Working', source_modified='backlog-version-2')
+        self.seal_planning_snapshot(fresh)
+        self.assertNotEqual(self.ledger.work_packet_digest(fresh), row['packet_hash'])
+        selected = self.executor._validated_preclaim_packet(row, fresh, self.db)
+        self.assertEqual(selected, packet)
+        self.assertTrue(retry.block(row['invocation_id'], 'Offline preflight refused', self.db))
+        retry.rearm(row['invocation_id'], fresh, gate, 'authorized-manager', self.db)
+        current = self.ledger.find(row['invocation_id'], self.db, include_private=True)
+        self.assertEqual(current['work_packet'], row['work_packet'])
+        self.assertEqual(current['packet_hash'], row['packet_hash'])
+        self.assertEqual(current['dispatch_attempts'], 0)
+        self.assertEqual(self.adapter.calls, [])
+
+    async def test_planning_equivalence_denies_business_policy_paged_and_integrity_drift(self):
+        retry = importlib.import_module('open_webui.utils.agentic_unsubmitted')
+        row, packet, _ = await self.unused_planning_original()
+        for field, value in (
+            ('description', 'Changed business requirement'), ('assignees', ['other@example.test']),
+            ('priority', 'Urgent'), ('owner_context_sha256', 'c' * 64),
+        ):
+            with self.subTest(field=field):
+                fresh = deepcopy(packet)
+                fresh['project_backlog']['tasks'][0][field] = value
+                self.seal_planning_snapshot(fresh)
+                with self.assertRaises(ValueError):
+                    retry.preserve_planning_packet(row, fresh)
+        fresh = deepcopy(packet)
+        fresh['project_execution_policy']['max_concurrency'] = 3
+        fresh['project_backlog']['project_execution_policy']['max_concurrency'] = 3
+        self.seal_planning_snapshot(fresh)
+        with self.assertRaisesRegex(ValueError, 'context'):
+            retry.preserve_planning_packet(row, fresh)
+        fresh = deepcopy(packet)
+        fresh['project_backlog']['snapshot_sha256'] = '0' * 64
+        fresh['content_sha256'] = self.bridge_module.packet_digest(fresh)
+        with self.assertRaisesRegex(ValueError, 'integrity'):
+            retry.preserve_planning_packet(row, fresh)
+        for changes in ({'packet_hash': '0' * 64}, {'dispatch_attempts': 1},
+                        {'automation_run_id': 'original-run'}, {'submitted_at': 1},
+                        {'state': 'running'}, {'target_role': 'developer'}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                retry.preserve_planning_packet({**row, **changes}, packet)
+        # Valid paged descriptors remain governed by their own immutable capture;
+        # this legacy inline equivalence path cannot authorize missing page bytes.
+        original = deepcopy(packet)
+        descriptor = {
+            'schema_version': 2, 'mode': 'paged', 'project_id': PROJECT, 'task_id': TASK,
+            'role': 'project_manager', 'project_revision': packet['project_revision'],
+            'task_revision': packet['task_revision'], 'project_execution_policy': {'max_concurrency': 2},
+            'total_count': 501, 'page_size': 50, 'page_count': 11,
+            'snapshot_sha256': 'd' * 64, 'context_sha256': 'e' * 64,
+            'context_excluded_count': 0, 'context_excluded_sha256': self.bridge_module.digest([]),
+            'source_owner_context_sha256': 'b' * 64,
+        }
+        descriptor['capture_id'] = self.bridge_module.digest(descriptor)
+        original['project_backlog'] = descriptor
+        original['content_sha256'] = self.bridge_module.packet_digest(original)
+        fresh = deepcopy(original)
+        fresh['project_backlog']['snapshot_sha256'] = 'f' * 64
+        fresh['project_backlog']['capture_id'] = self.bridge_module.digest({
+            key: value for key, value in fresh['project_backlog'].items() if key != 'capture_id'})
+        fresh['content_sha256'] = self.bridge_module.packet_digest(fresh)
+        paged_row = {**row, 'work_packet': self.bridge_module.canonical(original),
+                     'packet_hash': self.ledger.work_packet_digest(original)}
+        self.assertTrue(self.bridge_module.same_business_context(
+            original, fresh, {'packet_id', 'content_sha256'}))
+        with self.assertRaisesRegex(ValueError, 'Complete frozen'):
+            retry.preserve_planning_packet(paged_row, fresh)
+
+
+# Synthetic SQLite evidence for the real read-only legacy ownership guard.
+class PublishedOwnershipParity(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        package = types.ModuleType("open_webui")
+        package.__path__ = [str(UTILS.parent)]
+        utils = types.ModuleType("open_webui.utils")
+        utils.__path__ = [str(UTILS)]
+        package.utils = utils
+        isolated = patch.dict(sys.modules, {"open_webui": package, "open_webui.utils": utils})
+        isolated.start()
+        self.addCleanup(isolated.stop)
+        for name in ("agentic_bridge", "agentic_publication_receipts", "agentic_ownership"):
+            full = "open_webui.utils." + name
+            spec = importlib.util.spec_from_file_location(full, UTILS / (name + ".py"))
+            module = importlib.util.module_from_spec(spec)
+            sys.modules[full] = module
+            setattr(utils, name, module)
+            spec.loader.exec_module(module)
+        self.ownership = sys.modules["open_webui.utils.agentic_ownership"]
+        self.task, self.project, self.agent, self.owner = 'TASK-TEST', 'PROJ-TEST', 'developer-test', 'owner-test'
+        self.invocation = 'agov-test-published-original'
+        self.run = str(__import__('uuid').uuid5(__import__('uuid').NAMESPACE_URL, 'https://abit.ai/agentic/run/' + self.invocation))
+        self.binding = {'project_id': self.project, 'role': 'developer', 'agent_id': self.agent,
+                        'erp_user': 'ai-developer@example.invalid'}
+        self.packet = {'schema_version': 1, 'project_id': self.project, 'task_id': self.task,
+                       'task_revision': 'revision', 'binding': self.binding}
+        self.packet['content_sha256'] = self.ownership._digest(self.packet)
+        self.result = {'invocation_id': self.invocation, 'project_id': self.project, 'task_id': self.task,
+                       'task_revision': 'revision', 'work_packet_digest': self.packet['content_sha256'],
+                       'actor': self.binding, 'outcome': 'ready_for_review'}
+        self.event = {'event_id': 'agov-result-' + self.ownership._digest([self.invocation, self.result])[:48],
+                      'type': 'run.ready', 'invocation_id': self.invocation, 'run_id': self.run,
+                      'project_id': self.project, 'task_id': self.task, 'task_revision': 'revision',
+                      'work_packet_digest': self.packet['content_sha256'], 'agent_id': self.agent,
+                      'role': 'developer', 'result_contract': self.result}
+        self.receipt = {'event_id': self.event['event_id'], 'run_id': self.run, 'task_id': self.task,
+                        'durable': True, 'status': 'Pending Review', 'modified': 'synthetic-modified'}
+        self.meta = {'governance_managed': True, 'agentic_project': self.project,
+                     'agentic_role': 'developer', 'erp_role_user': self.binding['erp_user']}
+        self.envelope = {'owner_id': self.owner, 'automation_id': self.agent, 'run_id': self.run,
+                         'idempotency_key': __import__('hashlib').sha256(
+                             json.dumps([self.owner, self.agent, self.run], separators=(',', ':')).encode()).hexdigest(),
+                         'task': {'meta': {'governance_managed': True, 'erp_task': self.task,
+                                         'governance_project': self.project, 'erp_role': 'developer',
+                                         'governance_packet_digest': self.packet['content_sha256']}}}
+        with self.connect('webui.db') as d:
+            d.executescript('CREATE TABLE automation(id TEXT,user_id TEXT,meta TEXT);'
+                            'CREATE TABLE automation_run(id TEXT,status TEXT,automation_id TEXT);')
+            d.execute('INSERT INTO automation VALUES(?,?,?)', (self.agent, self.owner, json.dumps(self.meta)))
+            d.execute('INSERT INTO automation_run VALUES(?,?,?)', (self.run, 'success', self.agent))
+        with self.connect('abitdot-primary.sqlite') as d:
+            d.execute('CREATE TABLE dot_primary_runs(owner TEXT,automation_id TEXT,original_run_id TEXT,envelope_json TEXT,status TEXT,response_text TEXT,receipt TEXT)')
+            d.execute('INSERT INTO dot_primary_runs VALUES(?,?,?,?,?,?,?)',
+                      (self.owner, self.agent, self.run, json.dumps(self.envelope), 'unknown', None, None))
+        with self.connect('agentic-governance.sqlite') as d:
+            d.executescript('''CREATE TABLE governance_invocation(invocation_id TEXT,automation_run_id TEXT,state TEXT,
+              target_role TEXT,erp_task TEXT,erp_project TEXT,agent_id TEXT,submitted_at INTEGER,
+              dispatch_attempts INTEGER,work_packet TEXT,packet_hash TEXT,task_revision TEXT);
+              CREATE TABLE governance_result(invocation_id TEXT,run_id TEXT,phase TEXT,result_json TEXT,
+              result_sha256 TEXT,event_json TEXT,receipt_json TEXT);
+              CREATE TABLE governance_gateway_session(session_id TEXT,invocation_id TEXT);
+              CREATE TABLE governance_gateway_call(session_id TEXT,state TEXT);''')
+            d.execute('INSERT INTO governance_invocation VALUES(?,?,?,?,?,?,?,?,?,?,?,?)',
+                      (self.invocation, self.run, 'handed_off', 'developer', self.task, self.project, self.agent,
+                       1, 1, json.dumps(self.packet), self.ownership._digest(self.packet), 'revision'))
+            d.execute('INSERT INTO governance_result VALUES(?,?,?,?,?,?,?)',
+                      (self.invocation, self.run, 'published', json.dumps(self.result),
+                       self.ownership._digest(self.result), json.dumps(self.event), json.dumps(self.receipt)))
+            d.execute('INSERT INTO governance_gateway_session VALUES(?,?)', ('session', self.invocation))
+            d.execute('INSERT INTO governance_gateway_call VALUES(?,?)', ('session', 'completed'))
+
+    def connect(self, name):
+        return sqlite3.connect(self.root / name)
+
+    def update(self, database, sql, args=()):
+        with self.connect(database) as d:
+            d.execute(sql, args)
+
+    def blocked(self):
+        self.assertEqual(self.ownership.external_execution(self.task, self.root),
+                         'An original ERP/Dot request is active or unresolved')
+
+    def test_settled_original_releases_guard_without_changing_provider_or_ledgers(self):
+        before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+        self.assertIsNone(self.ownership.external_execution(self.task, self.root))
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.iterdir()})
+        with self.connect('abitdot-primary.sqlite') as d:
+            self.assertEqual(d.execute('SELECT status,response_text,receipt FROM dot_primary_runs').fetchone(),
+                             ('unknown', None, None))
+        for claims in (2, 3):
+            self.update('agentic-governance.sqlite', 'UPDATE governance_invocation SET dispatch_attempts=?', (claims,))
+            self.assertIsNone(self.ownership.external_execution(self.task, self.root))
+
+    def test_mismatched_or_nondurable_native_receipts_keep_veto(self):
+        for field, value in [('durable', False), ('status', 'Working'), ('event_id', 'foreign'),
+                             ('run_id', 'foreign'), ('task_id', 'TASK-OTHER'), ('modified', '')]:
+            with self.subTest(field=field):
+                receipt = {**self.receipt, field: value}
+                self.update('agentic-governance.sqlite', 'UPDATE governance_result SET receipt_json=?',
+                            (json.dumps(receipt),))
+                self.blocked()
+
+    def test_active_transport_governance_and_unsettled_call_still_block(self):
+        for status in ('prepared', 'dispatching'):
+            self.update('abitdot-primary.sqlite', 'UPDATE dot_primary_runs SET status=?', (status,))
+            self.blocked()
+        self.update('abitdot-primary.sqlite', "UPDATE dot_primary_runs SET status='unknown'")
+        for state in ('running', 'uncertain', 'cancel_requested', 'execution_finished', 'blocked'):
+            self.update('agentic-governance.sqlite', 'UPDATE governance_invocation SET state=?', (state,))
+            self.blocked()
+        self.update('agentic-governance.sqlite', "UPDATE governance_invocation SET state='handed_off'")
+        self.update('agentic-governance.sqlite', "UPDATE governance_gateway_call SET state='uncertain'")
+        self.blocked()
+
+    def test_absent_or_incomplete_proof_database_fails_closed(self):
+        governance = self.root / 'agentic-governance.sqlite'
+        backup = self.root / 'retained-governance'
+        governance.rename(backup)
+        self.blocked()
+        governance.touch()
+        self.blocked()
+        governance.unlink()
+        backup.rename(governance)
+        (self.root / 'webui.db').unlink()
+        self.blocked()
+
+    def test_unrelated_task_cannot_supply_proof_and_own_run_exclusion_is_exact(self):
+        self.assertIsNone(self.ownership.external_execution('TASK-OTHER', self.root))
+        self.update('agentic-governance.sqlite', "UPDATE governance_invocation SET erp_task='TASK-OTHER'")
+        self.blocked()
+        self.assertIsNone(self.ownership.external_execution(self.task, self.root, own_run=self.run))
+        other = deepcopy(self.envelope)
+        other['run_id'] = 'other-unresolved-run'
+        self.update('abitdot-primary.sqlite', 'INSERT INTO dot_primary_runs VALUES(?,?,?,?,?,?,?)',
+                    (self.owner, self.agent, other['run_id'], json.dumps(other), 'dispatching', None, None))
+        self.assertIsNotNone(self.ownership.external_execution(self.task, self.root, own_run=self.run))
+
+    def test_envelope_owner_automation_and_registration_cannot_be_borrowed(self):
+        for field in ('owner_id', 'automation_id', 'run_id', 'idempotency_key'):
+            with self.subTest(field=field):
+                value = {**self.envelope, field: 'foreign'}
+                self.update('abitdot-primary.sqlite', 'UPDATE dot_primary_runs SET envelope_json=?', (json.dumps(value),))
+                self.blocked()
+        self.update('abitdot-primary.sqlite', 'UPDATE dot_primary_runs SET envelope_json=?', (json.dumps(self.envelope),))
+        for field in ('governance_managed', 'agentic_project', 'agentic_role', 'erp_role_user'):
+            with self.subTest(registration=field):
+                value = {**self.meta, field: 'foreign'}
+                self.update('webui.db', 'UPDATE automation SET meta=?', (json.dumps(value),))
+                self.blocked()
+        self.update('webui.db', 'UPDATE automation SET meta=?', (json.dumps(self.meta),))
+        self.update('webui.db', "UPDATE automation_run SET status='running'")
+        self.blocked()
+
+    def test_result_event_packet_and_original_run_drift_denied(self):
+        cases = [('UPDATE governance_result SET phase=?', ('pending',)),
+                 ('UPDATE governance_result SET result_sha256=?', ('f' * 64,)),
+                 ('UPDATE governance_result SET event_json=?', (json.dumps({**self.event, 'run_id': 'foreign'}),)),
+                 ('UPDATE governance_invocation SET packet_hash=?', ('f' * 64,)),
+                 ('UPDATE governance_invocation SET dispatch_attempts=?', (4,)),
+                 ('UPDATE governance_invocation SET submitted_at=?', (None,))]
+        with self.connect('agentic-governance.sqlite') as d:
+            for query, args in cases:
+                d.execute('SAVEPOINT mutation')
+                d.execute(query, args)
+                d.commit()
+                self.blocked()
+                # Restore only the controlled fixture, never any production row.
+                d.execute('UPDATE governance_result SET phase=?,result_sha256=?,event_json=?',
+                          ('published', self.ownership._digest(self.result), json.dumps(self.event)))
+                d.execute('UPDATE governance_invocation SET packet_hash=?,dispatch_attempts=?,submitted_at=?',
+                          (self.ownership._digest(self.packet), 1, 1))
+                d.commit()
+
+    def test_existing_legacy_webui_and_managed_guards_remain(self):
+        self.update('webui.db', 'UPDATE automation SET meta=?', (json.dumps({'erp_task': self.task}),))
+        self.update('webui.db', "UPDATE automation_run SET status='running'")
+        self.assertEqual(self.ownership.external_execution(self.task, self.root), 'An existing ERP automation owns this task')
+        self.update('webui.db', "UPDATE automation_run SET status='success'")
+        self.update('webui.db', 'UPDATE automation SET meta=?', (json.dumps(self.meta),))
+        with self.connect('erp-task-resolution.sqlite') as d:
+            d.execute('CREATE TABLE erp_runs(task TEXT,state TEXT)')
+            d.execute('INSERT INTO erp_runs VALUES(?,?)', (self.task, json.dumps({'attempts': 1, 'synced': False})))
+        self.assertEqual(self.ownership.external_execution(self.task, self.root),
+                         'An existing managed ERP attempt requires original-run reconciliation')
+
+
+    def test_null_metadata_is_absence_but_other_json_shapes_keep_hold(self):
+        self.update('webui.db', 'INSERT INTO automation VALUES(?,?,?)',
+                    ('metadata-probe', self.owner, None))
+        self.update('webui.db', 'INSERT INTO automation_run VALUES(?,?,?)',
+                    ('metadata-original', 'running', 'metadata-probe'))
+        for value in (None, 'null', '{}'):
+            self.update('webui.db', 'UPDATE automation SET meta=? WHERE id=?',
+                        (value, 'metadata-probe'))
+            self.assertIsNone(self.ownership.external_execution(self.task, self.root))
+        for value in ('[]', 'false', '0', '"invalid-object"', '{'):
+            self.update('webui.db', 'UPDATE automation SET meta=? WHERE id=?',
+                        (value, 'metadata-probe'))
+            with self.assertRaises(ValueError):
+                self.ownership.external_execution(self.task, self.root)
+        self.update('webui.db', 'UPDATE automation SET meta=? WHERE id=?',
+                    (json.dumps({'erp_task': self.task}), 'metadata-probe'))
+        self.assertEqual(self.ownership.external_execution(self.task, self.root),
+                         'An existing ERP automation owns this task')
+
+    def test_current_optional_receipt_bindings_and_marker_types_remain_required(self):
+        for field, value in (('project_id', 'foreign-project'), ('invocation_id', 'foreign-invocation'),
+                             ('agent_id', 'foreign-agent'), ('role', 'qa'),
+                             ('task_revision', 'foreign-revision'), ('work_packet_digest', 'f' * 64),
+                             ('duplicate', 'true'), ('modified', '   ')):
+            with self.subTest(field=field):
+                self.update('agentic-governance.sqlite', 'UPDATE governance_result SET receipt_json=?',
+                            (json.dumps({**self.receipt, field: value}),))
+                self.blocked()
+
+    def test_private_v2_scope_or_route_pin_cannot_use_legacy_published_exception(self):
+        for scope in (None, [], {}, {'protocol_version': True}, {'protocol_version': '1'},
+                      {'protocol_version': '2'}, {'protocol_version': 0},
+                      {'protocol_version': 2}, {'protocol_version': 3}):
+            with self.subTest(scope=scope):
+                scoped = {**self.envelope, 'governance_scope': scope}
+                self.update('abitdot-primary.sqlite', 'UPDATE dot_primary_runs SET envelope_json=?',
+                            (json.dumps(scoped),))
+                before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+                self.blocked()
+                self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.iterdir()})
+        self.update('abitdot-primary.sqlite', 'UPDATE dot_primary_runs SET envelope_json=?',
+                    (json.dumps(self.envelope),))
+        with self.connect('agentic-governance.sqlite') as db:
+            db.execute('CREATE TABLE owner_route_invocation(invocation_id TEXT)')
+            db.execute('INSERT INTO owner_route_invocation VALUES(?)', (self.invocation,))
+        before = {p.name: p.read_bytes() for p in self.root.iterdir()}
+        self.blocked()
+        self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.iterdir()})
 
 
 if __name__ == "__main__":

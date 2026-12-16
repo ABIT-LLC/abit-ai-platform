@@ -5,6 +5,11 @@ import { viteStaticCopy } from 'vite-plugin-static-copy';
 
 const backendTarget = process.env.WEBUI_BACKEND_URL || 'http://localhost:8080';
 
+// Keep published dependency source-map labels stable across Linux checkout locations.
+// This historical virtual namespace does not select an on-disk source directory.
+const dependencyMapSource = (sourcePath: string): string =>
+	sourcePath.replace(/^((?:\.\.\/)+)(node_modules\/)/, '../../$1open-webui-custom/$2');
+
 export default defineConfig({
 	resolve: {
 		conditions: ['onnxruntime-web-use-extern-wasm']
@@ -26,7 +31,10 @@ export default defineConfig({
 		APP_BUILD_HASH: JSON.stringify(process.env.APP_BUILD_HASH || 'dev-build')
 	},
 	build: {
-		sourcemap: true
+		sourcemap: true,
+		rollupOptions: {
+			output: { sourcemapPathTransform: dependencyMapSource }
+		}
 	},
 	server: {
 		proxy: {
@@ -55,7 +63,10 @@ export default defineConfig({
 		}
 	},
 	worker: {
-		format: 'es'
+		format: 'es',
+		rollupOptions: {
+			output: { sourcemapPathTransform: dependencyMapSource }
+		}
 	},
 	esbuild: {
 		pure: process.env.ENV === 'dev' ? [] : ['console.log', 'console.debug', 'console.error']

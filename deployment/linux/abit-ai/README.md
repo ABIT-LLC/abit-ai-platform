@@ -1,14 +1,71 @@
-# ABiT AI: Dev-02 to Linux
+# ABiT AI on ABIT-DEV-LINUX
 
-> **CURRENT PRODUCTION (2026-11-01):** Migration completed. Public `https://abit.ai` runs on `abit-dev-linux`; the Dev-02 application and old relay services are disabled. See [CUTOVER-20261101.md](CUTOVER-20261101.md) for verification, rollback rules, and the remaining independent integrations.
+## Current authority and runtime — verified 2026-12-07 UTC
 
-## Status — 2026-11-01 (Asia/Dubai)
+| Item | Current value |
+|---|---|
+| Development and runtime host | ABIT-DEV-LINUX, hostname `abit-dev-linux` |
+| Development access | Chat through the ABIT-DEV-LINUX MCP connector as `jimran@abitcons.com`; no Work Mode |
+| Existing source checkout | `/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128` |
+| ABiT remote | `abit-origin`: `https://github.com/ABIT-LLC/abit-ai-platform.git` |
+| Integration target | `abit-origin/main`; inspect and preserve the existing task branch and working changes |
+| Production root | `/srv/abit-dev-linux/abit-ai` |
+| Service and launcher | `abit-ai.service`; `venv/bin/python deployment/run-production.py` under the production root |
+| Live runtime | `current/runtime/open_webui`; `current` resolves to `releases/20261031-live-0.11.4` |
+| Application listener | `127.0.0.1:8888`, Python/Open WebUI 0.11.4 |
+| Public application | `https://abit.ai`, through `abit-ai-tunnel.service` |
+| Persistent database | `/srv/abit-dev-linux/abit-ai/data/webui.db`, including applicable WAL/SHM files |
+| Other persistent state | Existing `data/uploads`, `data/vector_db` and private `config` files under the production root |
+| Build and deployment system | Existing approved Azure DevOps Pipelines only |
+
+The application is already running on Linux. Local and public `/health` and
+`/api/config` returned HTTP 200 during this verification; configuration reported
+ABiT AI 0.11.4 with authentication enabled. The Linux browser relay at
+`127.0.0.1:8810` reported ready, authenticated and target-ready. These checks do
+not establish login, chat or autonomous governance end-to-end acceptance.
+
+The separate protocol-2 owner route is staged at `127.0.0.1:8891`. Its route
+service is running, but its worker and SSH tunnel units are inactive/disabled;
+the private ledger has no owner route, agent, invocation or inbox event. The
+installed route, gateway and worker modules match the inspected source, and the
+old-primary identity checks pass. `/health` is not a supported endpoint on 8891;
+its HTTP 503 is intentional. The supported event-receipt GET without its exact
+query returns HTTP 409 after passing the read-only private-worker boundary.
+Provisioning, activation and the one-result/zero-duplicate canary still require
+the current release controller and their own evidence.
+
+Preserve the existing source folder, live-only customizations, active writers,
+private configuration and current Linux data. Compare exact source/live files
+and back up the data and files being replaced before an authorized release.
+Run required API, build and acceptance checks through Azure; distinguish source
+merged, pipeline verified, deployed and live feature verified.
+
+**Dev-02 is not an application recovery target.** The Windows 8888 application,
+its old database and its dedicated tunnel were retired at cutover. Their disabled
+state is expected. Do not restart them or overwrite Linux from their old data.
+The Windows source path and `abit-projects` branch below describe the historical
+migration baseline, not the current development checkout or branch. An expressly
+requested reverse migration would require fencing writers and reconciling the
+current Linux data first.
+
+## Archived Windows-to-Linux migration — 2026-11-01
+
+The migration record below is retained for provenance, including its original
+staging observations, prerequisites and cutover/rollback procedure. It is not a
+current installation or recovery instruction. Do not rerun its privileged
+connector repair, service installation or cutover steps for the active Linux
+application. [CUTOVER-20261101.md](CUTOVER-20261101.md) records the completed
+cutover; its Windows source-authority line is also historical.
+
+> **HISTORICAL CUTOVER RECORD (2026-11-01):** Migration completed. Public `https://abit.ai` runs on `abit-dev-linux`; the Dev-02 application and old relay services are disabled. See [CUTOVER-20261101.md](CUTOVER-20261101.md) for the migration's verification and rollback record.
+
+### Historical status — 2026-11-01 (Asia/Dubai)
 
 **Historical pre-cutover assessment. The public application has since migrated to Linux.**
 
 | Component | Verified state |
 |---|---|
-| Authoritative source | C:\Code\open-webui-custom, branch abit-projects; baseline b2e892d1bf1f76a6efa645d970b38f1ec26fc7b2 |
+| Historical Windows source | C:\Code\open-webui-custom, branch abit-projects; baseline b2e892d1bf1f76a6efa645d970b38f1ec26fc7b2 |
 | Application | Exact live 0.11.4 runtime and frontend preserved independently of the divergent working source |
 | Data | Four SQLite stores passed integrity and every-table-count checks: 7 users, 3,186 chats, 659 folders, 27 files, 17 automations |
 | Linux smoke app | Loopback 18888; health, branding, normal password login, authenticated APIs, model catalog and frontend assets checked; all 27 upload files exist |
@@ -22,7 +79,7 @@
 
 The snapshot is **online-staging-not-final-cutover**. Its counts describe that capture, not the continually changing source. Never promote the worker-disabled smoke database.
 
-## Paths and provenance
+### Historical migration: Paths and provenance
 
 - Permanent application root: /srv/abit-dev-linux/abit-ai
 - Prepared release: releases/20261031-live-0.11.4; current points to it.
@@ -40,9 +97,9 @@ Source runtime and installed dependencies differ from current source pins. requi
 
 Runtime edits are limited to Linux AD validation dispatch and the relay token-file environment override. Windows defaults remain intact. Existing unrelated automation changes are outside this migration commit.
 
-## Administrative prerequisites
+### Historical migration: Administrative prerequisites
 
-### Connector sudo repair — rechecked 2026-11-01 Asia/Dubai
+#### Connector sudo repair — rechecked 2026-11-01 Asia/Dubai
 
 The user authorized sudo access for the connector. The actual running MCP process still has NoNewPrivs: 1; its unit has NoNewPrivileges=yes, RestrictSUIDSGID=yes and ProtectSystem=strict. Sudo therefore cannot grant privileges from the existing connector. The normal ubuntu administrator SSH key was rejected. The Hyper-V host administrator connection works, but it does not provide a Linux guest administrator shell.
 
@@ -69,7 +126,7 @@ sudo bash /srv/abit-dev-linux/abit-ai/deployment/repair-mcp-sudo.sh --rollback
 
 Rollback refuses to remove managed files that have changed. The script is staged and syntax/guard checked; **it has not been applied or validated under a guest administrator session**. After successful application, reconnect the connector and verify sudo -n id through it before performing system installation.
 
-### Remaining prerequisites
+#### Remaining prerequisites at staging
 
 1. AD connectivity now succeeds from Linux to 192.168.1.198 on TCP 53/88/389/445/636; LDAP and Kerberos DNS SRV lookups also succeed. This task did not change the network. Recheck these transports at cutover and verify actual online SSSD authentication.
 2. SSSD and pamtester are already present, but cached identity lookup does not establish online authentication. Install the reviewed root-owned pam-abit-ai policy. Review SSSD pam_trusted_users and pam_public_domains for mcpdev and abitcons.com; preserve other domain policies.
@@ -82,7 +139,7 @@ Rollback refuses to remove managed files that have changed. The script is staged
 
 The installer validates prerequisites and refuses conflicting existing definitions. run-production.py refuses startup without the verified final-snapshot marker, existing production database and dedicated PAM policy.
 
-## Final cutover: one writer
+### Historical migration: Final cutover: one writer
 
 1. Verify AD, local inference, relay response capture, provider access and persistent service prerequisites before scheduling the final transfer. Recheck current runtime/configuration and preserve any changes since staging.
 2. Block new public writes and drain active chats, relay requests, automations, calendar and Telegram work. Record in-flight work and existing startup settings.
@@ -93,7 +150,7 @@ The installer validates prerequisites and refuses conflicting existing definitio
 7. Adopt the existing relay processes under the reviewed watchdog after draining work and releasing the old watchdog lock. Preserve Chrome and its authenticated profile. The new definition disables the Windows reverse bridge; confirm no remaining consumer needs it.
 8. Start dependencies and application, verify the expected process, final manifest and local behavior, then start the dedicated Linux tunnel. Never run the Windows and Linux production writers/connectors concurrently. Enable persistent services after successful cutover.
 
-## Acceptance and rollback
+### Historical migration: Acceptance and rollback
 
 Verify existing sessions/AD login, chats, projects/instructions, uploads, streaming, all configured providers, a captured relay answer, a controlled stored automation result, and enabled calendar/Telegram delivery without duplicates. Check service restart/reboot recovery and authenticated browser persistence. Reconcile data against the **final** manifest.
 
@@ -101,7 +158,7 @@ Before Linux accepts writes, rollback may stop Linux services/tunnel and restore
 
 Keep credentials, databases, browser profiles, model files and backups out of Git. Commit only reviewed migration files to abit-origin.
 
-## Primary references
+### Historical migration: Primary references
 
 - https://manpages.ubuntu.com/manpages/noble/man1/pamtester.1.html
 - https://manpages.ubuntu.com/manpages/noble/man8/pam_sss.8.html
@@ -110,7 +167,14 @@ Keep credentials, databases, browser profiles, model files and backups out of Gi
 - https://github.com/ollama/ollama/releases/tag/v0.40.13
 
 
-## ORCH-21 protocol-2 source staging
+## ORCH-21 protocol-2 staging design — historical baseline
+
+> The following design and staging notes retain their original observations.
+> Statements that pins are unset or files are uninstalled describe that earlier
+> baseline. They are superseded by the current verification above; installed
+> source pins and an active route process alone do not authorize activation.
+> Use the current release manifest, controller and live readbacks for any release.
+
 
 The separate Core owner route and ERP guest protocol-2 source files in this
 directory are review artifacts. They do not install or start a service. The

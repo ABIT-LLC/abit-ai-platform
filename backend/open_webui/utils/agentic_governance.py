@@ -490,6 +490,13 @@ def _enqueue(
         if event_id:
             _ack_event(db, event_id, invocation_id, project)
         return _public(prior), False
+    from open_webui.utils import agentic_canary_policy as canary
+    canary.check_enqueue(db, {
+        'invocation_id': invocation_id, 'erp_project': project, 'erp_task': task,
+        'from_role': from_role, 'target_role': target_role, 'agent_id': ident,
+        'task_revision': task_revision, 'source_invocation_id': source_invocation_id,
+        'parent_invocation_id': parent_invocation_id,
+    }, work_packet)
     route = None
     if db.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='owner_route'"
@@ -763,6 +770,8 @@ def claim_invocation(invocation_id, run_id=None, *, gate, db_path=None,
                                        'target_id', 'key_sha256'))
                     or pin['route_epoch'] != route['epoch']):
                 return None
+            from open_webui.utils import agentic_canary_policy as canary
+            canary.check_claim(db, row)
         if row['packet_version'] != 1:
             raise ValueError('Execution requires a versioned WorkPacket; refresh legacy queued work')
         if preclaim_attempt is not None:
@@ -1256,11 +1265,14 @@ def receive_v2_event(event, *, db_path=None):
                 or route['epoch'] != binding['route_epoch']
                 or (owners != {binding['owner_id']} and not first_project_event)):
             raise ValueError('ERP v2 event route is held or differs from the project owner')
+        from open_webui.utils import agentic_canary_policy as canary
+        permit = canary.check_event(event, db, ingress=True)
         now = int(time.time())
         db.execute(
             "INSERT INTO governance_inbox VALUES(?,?,?,?,'pending',NULL,?,?)",
             (event_id, project, body_hash, encoded, now, now),
         )
+        canary.record_event_pin(db, event, permit)
         _event(db, project, None, 'erp_v2_event_received', 'signed-erp-v2',
                {'event_id': event_id, 'payload_hash': body_hash,
                 'target_id': binding['target_id'], 'route_epoch': binding['route_epoch']})

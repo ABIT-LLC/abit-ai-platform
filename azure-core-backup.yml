@@ -1,0 +1,58 @@
+# Manual backup only. Private data remains on the Linux host, outside artifacts.
+trigger: none
+pr: none
+parameters:
+  - name: expectedCommit
+    type: string
+pool:
+  name: ABIT-AI-PLATFORM-ABIT-DEV-LINUX
+  demands:
+    - Agent.Name -equals ABIT-DEV-LINUX-ORCH21
+jobs:
+  - job: preserve_core_without_runtime_changes
+    timeoutInMinutes: 20
+    steps:
+      - checkout: self
+        clean: true
+        fetchDepth: 1
+        persistCredentials: false
+      - bash: |
+          set -euo pipefail
+          umask 077
+          test "$(id -un)" = 'jimran@abitcons.com'
+          test "$(Agent.Id)" = 258
+          [[ "$BACKUP_EXPECTED_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$(Build.BuildId)" =~ ^[1-9][0-9]*$ ]]
+          test "$(Build.SourceVersion)" = "$BACKUP_EXPECTED_COMMIT"
+          test "$(git rev-parse HEAD)" = "$BACKUP_EXPECTED_COMMIT"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          backup_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          test "$(git -C "$backup_source" rev-parse HEAD)" = "$BACKUP_EXPECTED_COMMIT"
+          test -z "$(git -C "$backup_source" status --porcelain=v1 --untracked-files=all)"
+          cmp deployment/abitdot-only-continuation-20261123/azure_core_backup.py \
+            "$backup_source/deployment/abitdot-only-continuation-20261123/azure_core_backup.py"
+          sudo -n /usr/bin/systemd-run --quiet --wait --pipe --collect \
+            --unit="abit-orch21-core-backup-$(Build.BuildId).service" \
+            --property=Type=exec --property=User=root --property=Group=root \
+            --property=UMask=0077 --property=ProtectSystem=strict \
+            --property=ProtectHome=yes --property=NoNewPrivileges=yes \
+            --property=PrivateNetwork=yes --property=RestrictAddressFamilies=AF_UNIX \
+            --property="ReadWritePaths=/etc/abit-ai/orch21-release-trust $(Build.ArtifactStagingDirectory)" \
+            --property="ReadOnlyPaths=/srv/abit-dev-linux/abit-ai /srv/abit-dev-linux/relay-runtime/secrets /etc/systemd/system /run/systemd/system.control /etc/abit-ai/orch21-owner-route-v2.env $backup_source $(Build.SourcesDirectory)" \
+            --property=MemoryMax=768M --property=MemorySwapMax=0 \
+            --property=TasksMax=32 --property=CPUQuota=50% \
+            --property=IOWeight=25 --property=RuntimeMaxSec=900 \
+            /srv/abit-dev-linux/abit-ai/venv/bin/python -I -B \
+            "$backup_source/deployment/abitdot-only-continuation-20261123/azure_core_backup.py" \
+            --expected-commit "$BACKUP_EXPECTED_COMMIT" \
+            --azure-run-id "$(Build.BuildId)" --azure-agent-id "$(Agent.Id)" \
+            --ci-source "$(Build.SourcesDirectory)" \
+            --artifact-dir "$(Build.ArtifactStagingDirectory)"
+        displayName: Preserve Core through read-only live mounts
+        timeoutInMinutes: 16
+        env:
+          BACKUP_EXPECTED_COMMIT: ${{ parameters.expectedCommit }}
+      - publish: $(Build.ArtifactStagingDirectory)/core-backup-summary.json
+        artifact: orch21-core-backup-hashes
+        displayName: Publish only sanitized backup digests
+        condition: always()

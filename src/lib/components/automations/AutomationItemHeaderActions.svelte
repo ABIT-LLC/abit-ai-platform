@@ -13,6 +13,11 @@
 
 	export let isActive = true;
 	export let loading = false;
+	export let mutationBlock: string | null = null;
+	export let runDisabled = false;
+	export let deleteDisabled = false;
+	export let editDisabled = false;
+	export let toggleDisabled = false;
 	export let toggleHandler = () => {};
 	export let runNowHandler = () => {};
 	export let editHandler = () => {};
@@ -20,22 +25,28 @@
 </script>
 
 <div class="ml-auto flex shrink-0 items-center">
-	<Tooltip content={isActive ? $i18n.t('Active') : $i18n.t('Paused')}>
-		<div class="flex h-7 items-center px-1 mr-1">
+	<Tooltip
+		content={mutationBlock ??
+			(isActive ? $i18n.t('Scheduling enabled') : $i18n.t('Scheduling paused'))}
+	>
+		<fieldset
+			disabled={toggleDisabled}
+			class="flex h-7 items-center border-0 px-1 mr-1 disabled:opacity-50"
+		>
 			<Switch
 				state={isActive}
 				on:change={toggleHandler}
-				ariaLabel={isActive ? $i18n.t('Active') : $i18n.t('Paused')}
+				ariaLabel={isActive ? $i18n.t('Pause future scheduling') : $i18n.t('Enable scheduling')}
 			/>
-		</div>
+		</fieldset>
 	</Tooltip>
 
-	<Tooltip content={$i18n.t('Run now')}>
+	<Tooltip content={mutationBlock ?? $i18n.t('Run now')}>
 		<button
 			class="flex size-7 items-center justify-center text-gray-400 transition disabled:opacity-60"
 			on:click={runNowHandler}
 			type="button"
-			disabled={loading}
+			disabled={loading || runDisabled}
 			aria-label={$i18n.t('Run now')}
 		>
 			{#if loading}
@@ -46,10 +57,11 @@
 		</button>
 	</Tooltip>
 
-	<Tooltip content={$i18n.t('Edit')}>
+	<Tooltip content={mutationBlock ?? $i18n.t('Edit')}>
 		<button
 			class="flex size-7 items-center justify-center text-gray-400 transition"
 			on:click={editHandler}
+			disabled={editDisabled}
 			type="button"
 			aria-label={$i18n.t('Edit')}
 		>
@@ -57,10 +69,11 @@
 		</button>
 	</Tooltip>
 
-	<Tooltip content={$i18n.t('Delete')}>
+	<Tooltip content={mutationBlock ?? $i18n.t('Delete')}>
 		<button
 			class="flex size-7 items-center justify-center text-gray-400 transition"
 			on:click={deleteHandler}
+			disabled={deleteDisabled}
 			type="button"
 			aria-label={$i18n.t('Delete')}
 		>

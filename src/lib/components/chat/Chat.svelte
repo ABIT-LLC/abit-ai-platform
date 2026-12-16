@@ -69,6 +69,7 @@
 	} from '$lib/utils';
 	import { AudioQueue } from '$lib/utils/audio';
 	import { createTemporaryChatId, isTemporaryChatId } from '$lib/utils/chatId';
+	import { withProjectConnectorDefault } from '$lib/utils/projectConnector';
 	import { applyResponseStreamEvent, getOutputText } from './Messages/structuredOutput';
 
 	import {
@@ -1017,24 +1018,12 @@
 	}
 
 	let settingDefaults = false;
-	const DEV02_PROJECT_TOOL_ID = 'server:mcp:development-server-dev-02';
-	const projectRequiresDev02 = (folder) => {
-		const instructions = folder?.data?.system_prompt ?? '';
-		return /development\s+server\s+dev-?02|dev-?02\s+(mcp\s+)?connector|use\s+dev-?02/i.test(
-			instructions
-		);
-	};
-
 	const applyProjectConnectorDefault = (folder = $selectedFolder) => {
-		if (!projectRequiresDev02(folder)) return;
-
-		const dev02Tool = ($tools ?? []).find(
-			(tool) => tool.id === DEV02_PROJECT_TOOL_ID || tool?.id?.includes('development-server-dev-02')
+		selectedToolIds = withProjectConnectorDefault(
+			folder?.data?.system_prompt,
+			$tools ?? [],
+			selectedToolIds
 		);
-
-		if (dev02Tool && !selectedToolIds.includes(dev02Tool.id)) {
-			selectedToolIds = [...selectedToolIds, dev02Tool.id];
-		}
 	};
 
 	const setDefaults = async () => {
@@ -1091,8 +1080,7 @@
 					selectedToolIds = selectedToolIds.filter((id) => !id.startsWith('direct_server:'));
 				}
 
-				// A project may explicitly require Dev-02 in its saved instructions.
-				// In that case attach it automatically, like a project-level connector default.
+				// Attach the connector requested by this project from the user's available tools.
 				applyProjectConnectorDefault();
 
 				// Set Default Skills

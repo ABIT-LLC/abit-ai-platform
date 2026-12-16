@@ -14,7 +14,7 @@ from pathlib import Path
 import stat
 
 APPROVED_WORKER_MODULE = "open_webui.utils.agentic_owner_worker"
-APPROVED_WORKER_SOURCE_SHA256 = "154d86196453b5e8be12ab5d5ea6e7ba91978a88f85223b5e10251feaba05af3"
+APPROVED_WORKER_SOURCE_SHA256 = '7e56543a05a5554ad14a3e25821b00a9783ab243b3d0af86f18bc8947af089cf'
 APPROVED_RUNTIME_ROOT = Path("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime")
 
 

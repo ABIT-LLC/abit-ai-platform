@@ -365,6 +365,7 @@ type Config = {
 		enable_direct_integrations?: boolean;
 		enable_version_update_check: boolean;
 		enable_pyodide_file_persistence?: boolean;
+		supports_automation_attachments?: boolean;
 		folder_max_file_count?: number;
 		websocket_heartbeat_interval?: number | null;
 	};

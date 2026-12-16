@@ -657,6 +657,15 @@ class ReverseERPChannel:
             raise ERPChannelError('Native ERP POST has no owner-bound original operation', request=request)
         if v2_post and self._post_journal is None:
             raise ERPChannelError('Private native ERP POST ledger is unavailable', request=request)
+        canary_error = None
+        if v2_post:
+            from open_webui.utils import agentic_canary_policy as canary
+            try:
+                canary.check_native_request(path, bytes(body), operation)
+            except canary.CanaryHeld as error:
+                # A confirmed original may still return its immutable receipt.
+                # The journal must not create a new intent without a fresh permit.
+                canary_error = error
         async with self._slots:
             connection = self._connection
             if not self.profile.enabled:
@@ -670,11 +679,13 @@ class ReverseERPChannel:
                         operation, fingerprint, body_hash, headers,
                         owner_id=private_identity['owner_id'],
                         project_id=private_identity['project_id'],
-                        allow_new=connection is not None
+                        allow_new=connection is not None and canary_error is None
                     )
                 except ERPChannelError as error:
+                    detail = (str(canary_error) if canary_error is not None
+                              and not error.outcome_uncertain else str(error))
                     raise ERPChannelError(
-                        str(error), request=request, outcome_uncertain=error.outcome_uncertain
+                        detail, request=request, outcome_uncertain=error.outcome_uncertain
                     ) from None
                 except (ValueError, sqlite3.Error, OSError):
                     raise ERPChannelError(
@@ -686,6 +697,8 @@ class ReverseERPChannel:
                     return httpx.Response(
                         status, headers=result_headers, content=data, request=request
                     )
+                if canary_error is not None:
+                    raise ERPChannelError(str(canary_error), request=request)
             else:
                 ident = 'erp-http-' + secrets.token_hex(24)
             if connection is None:
@@ -715,6 +728,7 @@ class ReverseERPChannel:
                                 or current_identity.get('owner_id') != private_identity['owner_id']
                                 or current_identity.get('project_id') != private_identity['project_id']):
                             raise ValueError('Private native ERP owner route changed before send')
+                        canary.check_native_request(path, bytes(body), operation)
                         self._post_journal.mark_sent(ident)
                     await connection.websocket.send_text(_json(payload))
                 response = await asyncio.wait_for(future, self.request_timeout)

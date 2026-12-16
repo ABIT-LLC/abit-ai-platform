@@ -54,7 +54,7 @@ Protocol-2 acceptance now has a separate read-only `verify_v2_acceptance` gate. 
 
 ## 2026-12-04 source adapter update
 
-The fixed action adapter now has a source-reviewed CLI binding for preflight, apply, acceptance verification and explicit rollback. It requires root custody, the exact clean source and signed role receipts, a private full guest operator manifest copy matching the release pin, and the stopped-writer guest journal backup. Before the one original route enable CAS, the controller directly checks all five new Core/guest/bridge/tunnel units are active. A missing service blocks before an activation journal or CAS intent is opened. Rollback stops only those five units under an exclusive intent, preserves the old Core and legacy ERP channel, and uses the original guest operator's one-shot image rollback.
+The fixed action adapter now has a source-reviewed CLI binding for preflight, apply, acceptance verification and explicit rollback. It requires root custody, the exact clean source and signed role receipts, a private full guest operator manifest copy matching the release pin, and the stopped-writer guest journal backup. Before the one original route enable CAS, the controller directly checks all five new Core/guest/bridge/tunnel units are active. A missing service blocks before an activation journal or CAS intent is opened. That earlier rollback stopped only those five units and used the raw image rollback. The 2026-12-07 completed-ERP policy below supersedes that incompatible final adapter.
 
 This source binding does not stage or install any runtime. A production release still needs a detached ready manifest, all signed pre-release readbacks, exact-head CI, backup and namespace proof, an admitted owner scope, deployed-identity readback and one approved ERP result with zero duplicates.
 
@@ -97,4 +97,316 @@ A timeout or inconsistent acknowledgement leaves the original intent held for re
 
 Source preparation, CI success, ERP-stage completion and final route/canary acceptance remain separate states. A stage result explicitly reports that final release receipts are unsigned, v2 activation was not performed and production acceptance has not been proven.
 
-The existing final v2 rollback adapter still calls the historical raw Docker rollback, which refuses an ERP-stage intent. A later v2 release must coordinate the separately signed ERP-stage rollback before claiming complete rollback readiness. This ERP phase does not activate that route or establish final canary acceptance.
+At the ERP-stage handoff, the final v2 adapter still called raw Docker rollback, which correctly refused an ERP-stage intent. The 2026-12-07 route-only rollback below addresses that mismatch by retaining the separately verified ERP deployment; it does not authorize full ERP rollback or establish final canary acceptance.
+
+## 2026-12-07 completed ERP baseline and v2-only rollback
+
+The final owner-route adapter now treats the separately reconciled ERP deployment
+as its baseline. It never changes an original stage, install, recovery or
+completion journal to make a later readback pass. The historical Docker
+`readback`/image rollback and the separately authorized ERP-stage recovery
+controller keep their original guards.
+
+A new `completed_erp_baseline.py` contract is carried inside the existing signed
+`erp_dependencies` receipt. The final manifest pins its baseline digest. The
+contract also binds the exact historical completion request, six private host
+evidence artifacts, all six immutable guest source/intent digests, the corrected
+legacy guard, eight current containers, four retained original containers, three
+images, both site configurations, five legacy unit files, 79 protected metadata
+rows and the 269-file source inventory in all four application containers.
+Historical raw reconciliation evidence is compared without rewriting or
+normalizing its container hashes.
+
+Before activation, the signed baseline observation must be fresh. The fixed
+adapter additionally obtains a fresh challenge-bound read over the existing
+pinned SSH route. It loads only the source-pinned historical completion and
+recovery programs and calls their read methods under the original operation
+lock. No historical effect, start, migration, rollback or journal-write method
+is called. The new read-only wrapper verifies the v2 service against the current
+phase explicitly: active during activation/acceptance, inactive after v2-only
+rollback. Original journal hashes are checked before and after the observation.
+The actual authenticated HTTP identity and native governance queue/worker
+readbacks are repeated.
+
+The final rollback policy is now `retain_verified_completed_erp`. A separate
+signed manual rollback approval must bind that policy, the exact completed ERP
+baseline digest and original activation journal, and explicitly prohibit ERP
+stage rollback. The controller holds the route with a new epoch, stops only the
+five new v2 units, preserves the latest guest post journal including uncertain
+rows, and verifies the completed ERP deployment and old primary remain intact.
+The result reports `erp_stage_retained=true` and
+`erp_rollback_performed=false`. It does not claim that original ERP images were
+restored. A full ERP rollback remains a separate recovery requiring authority
+and a reviewed adapter that understands the completed recovery lineage.
+
+These changes do not provide operational receipts, install a runtime, enable a
+route or create an ERP task. The historical in-tree manifest is still not a
+production manifest. New exact-SHA Azure tests and signed operational evidence
+are required.
+
+## Signed bounded canary phases
+
+The original --apply/--verify-acceptance release path still requires every
+original pre-release role, including accepted Dot and MCP job receipts. The new
+explicit canary path has separate immutable authority for preparation and final
+acceptance. It does not make those job receipts optional.
+
+The signed enrollment permit authorizes one exact native Project transition for
+the fixed owner, PROJ-0203, target and epoch. It binds the actual prior Project
+revision, authenticated actor, native SRS snapshot and sole inert Task baseline.
+It allows zero invocations, zero Task creation, no claim/scan and no successor.
+The signed execution permit separately binds the already adopted Task, revision,
+source modification, PM identity, ERP user, adoption, original immutable
+WorkPacket and supported native Start transition. It allows one original
+invocation, only context.read/context.confirm, a continue checkpoint and no
+external writes or successors.
+
+Future native event IDs are intentionally absent from both permits. The native
+outbox sends immediately after the underlying transaction, so an invented or
+pre-dispatched event cannot be used to break that ordering. The Core receiver
+authenticates the genuine HMAC event, checks the exact signed transition and
+fresh native readback, then atomically retains the first event's ID, payload
+digest, permit digest, native baseline digest, SRS digest and Task ID in the
+existing private inbox/event ledger. A different second event is denied.
+Enrollment and execution must retain the same actual Task and SRS snapshot.
+The SRS digest and full WorkPacket digest are separate identities.
+
+The controller verifies every guarded source file in the 17-file runtime
+inventory. Its fixed store installs only the reviewed signed permit, existing
+release-approval public key and immutable runtime identity in the existing
+private owner-route data directory. The three public policy files are root-owned
+0444; directory custody is unchanged. No private key is created or copied.
+Each install records an exclusive immutable intent and separate phase journal.
+Execution replaces only the exact original enrollment permit. An unknown
+outcome retains the intent and blocks another install; it is never retried
+automatically. Permit expiry blocks new runtime effects.
+
+The CLI uses the normal manifest, source-root, trust-dir, receipts-dir and two
+private guest-artifact arguments with exactly one of:
+
+| Mode | Permitted effect |
+| --- | --- |
+| --canary-preflight | Read source, signatures and enrollment readiness only |
+| --canary-prepare | Separately authorized preservation, fixed private runtime installation, original absent-to-held CAS and start of the five existing v2 units |
+| --canary-enroll | Install the zero-invocation enrollment policy, then perform the one acknowledged held-to-enabled route CAS |
+| --canary-execute | Install the one-original execution policy after signed actual adoption and live enrollment-pin readback; does not Start a Task |
+| --canary-accept | Read actual original job/result evidence and live runtime/event pins |
+| --canary-rollback | Separately approved route-only rollback retaining the reconciled ERP stage |
+
+All modes run through an approved Azure deployment entry point, after exact-SHA
+CI. The source tree does not authorize local deployment. In particular, enrollment
+still requires the reviewed runtime already installed, all five pinned v2 units
+active, the route held and its original prepare acknowledgement verified. The
+phase helper does not copy runtime files, start services or create a route as
+an implicit prerequisite.
+
+Phase artifacts in the existing private receipt directory use these names:
+
+- <release>.v2-canary-enrollment-permit.json and
+  <release>.v2-canary-execution-permit.json contain the separately signed permits.
+- <release>.v2-canary-enrollment-approval.json binds all eight static signed roles
+  and the exact enrollment permit.
+- v2_canary_enrollment.json is separately signed ERP readback of the real processed
+  enrollment event, native SRS and sole adopted Task, with zero original
+  invocations/provider requests/successors.
+- <release>.v2-canary-execution-approval.json binds that real readback, the original
+  enrollment approval/journal, activation journal and exact execution permit.
+- <release>.v2-canary-acceptance-approval.json binds both immutable phase journals,
+  the prior execution approval and every actual signed Dot, MCP, operator
+  deployment, ERP result and no-successor envelope.
+- <release>.v2-canary-<phase>.journal.jsonl and
+  <release>.v2-canary-<phase>.install-intent.json preserve original install outcomes.
+
+The historical zero-Task route-install proof is never rewritten to describe the
+later adopted Task. New signed Task/adoption evidence supplements it.
+Final acceptance requires actual event IDs and body hashes from both live
+query-only inbox readbacks, the same original Dot/MCP invocation and packet,
+a read-only action inside the execution lease, one saved original model result,
+zero duplicates and an idle successor reason of bounded_canary_no_successor.
+Neither a normal chat identity nor transport.describe is an admitted job.
+
+A successful bounded canary reports acceptance only for that limited path.
+It does not enable general autonomous governance. Expanding operations, projects,
+Tasks or successors requires separately reviewed source policy and fresh
+authority. Source edits, Azure test success, runtime preparation, route
+enrollment, original execution and final signed acceptance remain distinct
+states.
+
+## Separate signed runtime preparation
+
+The explicit --canary-prepare operation closes the preparation prerequisite
+without treating unfinished runtime installation as successful activation.
+Its separate approval purpose is abit.owner-route.preparation.v1. The source
+manifest includes an exact v2_preparation object with schema
+abit.orch21.v2-preparation.v1 and these seven fields:
+
+| Field | Required binding |
+| --- | --- |
+| schema | Exact preparation schema above |
+| files | All 24 fixed Core runtime entries, with before SHA-256, UID, GID, mode and size; only the new policy module may be absent |
+| services_before | Exactly the five existing private v2 unit states |
+| ledger_before | Fixed private ledger path, device/inode, schema digest and all 16 table counts equal to zero |
+| private_db_before | Exact private WebUI/primary inode separation, ownership and existing private backup readback |
+| observed_at_unix | Actual observation within five minutes when authority is checked |
+| live_difference_review_sha256 | Review of the actual installed/source differences, including preservation of valid live-only code |
+
+Preparation reads eight distinct signed role envelopes named
+<release>.v2-preparation.<role>.json for operator_recovery, backup,
+independent_review, azure_ci, namespace_canary, erp_dependencies,
+erp_channel_client and qa. The operator binds the complete preparation snapshot;
+review and QA bind that snapshot and the live-difference review.
+The backup role still proves existing verified DB/WAL/SHM, uploads, vector,
+configuration and source preimage artifacts. It does not claim the new
+preparation backups already exist. The separate
+<release>.v2-preparation-approval.json binds all eight exact envelopes and the
+complete plan, expires within one hour, and explicitly forbids route enable,
+native mutations and original-request replay. Normal enrollment/execution
+receipts are not overwritten.
+
+Before any private service stop, the controller preserves a new online main
+WebUI SQLite snapshot and integrity-checks it; the snapshot contains committed
+WAL content. It preserves the exact reviewed source preimages, stops only
+currently active members of the fixed five-unit set, and backs up both stopped
+private databases. Existing database files, WAL/SHM, uploads, vector data and
+configuration remain in place. No main service stop/restart or private database
+restoration is performed.
+
+The only installation targets are the 17 canary enforcement Python files and
+the worker launcher, in their existing directories. Each replacement requires
+the reviewed before hash/custody and preserved preimage. All other Core files,
+the five unit files and their effective systemd configuration, guest runtime
+files, original ERP history and legacy serving channel must already match.
+There is no unit write, daemon reload, guest source deployment or historical ERP
+stage action. Unknown live differences require separate review.
+
+An exclusive preparation journal and the original CAS fences prevent a second
+attempt after an uncertain effect. An advisory lock also serializes this
+preparer, but does not substitute for the per-effect route, empty-table,
+private-database, absent-policy and old-primary checks. Every runtime replacement requires all
+five private units stopped. The controller performs one genuine epoch-zero to
+held-epoch-one CAS, verifies its original signed acknowledgement, and starts the
+five existing private units while the route remains held and no canary permit
+is installed. Final readback requires all units active, exact installed hashes,
+the original guest journal still empty, only the two expected route/CAS rows,
+and a fresh signed-lineage ERP baseline. No Task, invocation or provider request
+is admitted by preparation.
+
+The fixed private artifacts are:
+
+- <release>.v2-preparation.journal.jsonl and
+  <release>.v2-preparation.result.json;
+- <release>.v2-preparation.main-webui.sqlite,
+  <release>.v2-preparation.private-webui.sqlite and
+  <release>.v2-preparation.private-ledger.sqlite;
+- <release>.v2-preparation.<source-label>.preimage for replaced existing files;
+- the existing original <release>.v2-prepare.intent.json and
+  <release>.v2-prepare.json CAS artifacts.
+
+Database and source preimages remain private; Azure publishes bounded result
+and journal metadata. An uncertain backup, service command, replacement, CAS
+or acknowledgement is held for reconciliation. No automatic retry or restore
+is offered. A successful result reports prepared=true, route_state=held,
+route_epoch=1, activation_performed=false and production_accepted=false.
+Enrollment and actual signed execution/acceptance are still required afterward.
+
+
+## Current Core backup before private preparation
+
+The manual `azure-core-backup.yml` pipeline runs the reviewed
+`azure_core_backup.py` entry point at an exact clean source commit on Azure
+agent 258. Run its 19 isolated regression cases through pipeline 191 before
+using the backup entry point. The backup pipeline accepts `expectedCommit`
+and does not start a release phase.
+
+The transient backup service mounts live application data and configuration
+read only. It stores exclusive root-owned mode-0600 artifacts in the existing
+root-trust directory. Its seven receipt inputs cover the primary SQLite
+snapshot, independent WAL/SHM forensic descriptors, uploads, vector data,
+configuration and the 24-file private-runtime preimage inventory. Main SQLite
+and Chroma snapshots receive separate copy/restore integrity checks. The
+vector tree and binary indexes must remain unchanged throughout capture. Raw
+WAL/SHM files must never be applied to the online SQLite snapshots.
+
+Only a fixed digest summary is published to Azure; database, configuration, key
+material, archive members and private paths remain in local private custody.
+The result supplies unsigned backup-receipt inputs. It does not sign approval,
+restart application services, enable an owner route or prove release acceptance.
+An existing intent or destination blocks repetition; partial artifacts remain
+available for reconciliation. The 45-GiB free-space guard remains mandatory.
+
+The serving primary database retains its observed UID 999/GID 988/mode 0664.
+Private runtime databases retain UID 999/GID 988/mode 0600. Preparation verifies
+these different identities without changing live ownership or permissions.
+
+
+### Signed Relay/Edge preparation in the original Linux runtime
+
+The final v2 preparation operation includes the exact transport installer in
+`v2_relay_edge_preparation.py`. A reviewed source build alone does not install
+these files. The nested `v2_preparation.relay_edge` snapshot is required by the
+same separate, purpose-bound preparation approval and must use the same fresh
+observation time and live-difference review as the Core snapshot. Its initial
+observation is valid for five minutes; every later effect checks the actual
+live state again within the original approval deadline. An old observation is
+never restamped.
+
+The transport inventory contains **18 fixed targets**: the eleven existing/new
+Relay and Edge runtime modules, the existing Relay launcher, the existing Edge
+auth unit, the two v2 pin files, a distinct `edge-token-v2` copy of the existing
+Core secret, a root-owned readiness marker in the existing Relay state
+directory, and the existing OAuth provider's explicitly reviewed permission
+narrowing. No new source checkout, configuration directory, trust role or key
+is created. The original legacy Edge token remains untouched.
+
+The existing `auth.js` bytes are pinned, backed up, and kept on their original
+root-owned inode. The signed plan explicitly authorizes only its mode change
+from `0666` to `0644`; neither its content nor its owner/group changes. The
+Edge service already uses `ProtectSystem=strict` and permits writes only to its
+OAuth data directory. Before transport effects, the operation also makes a
+private online backup of the fixed OAuth SQLite database, including committed
+WAL contents, and verifies a separate standalone restore copy. Existing
+authorizations/tokens remain in that same live database.
+
+All existing transport file preimages and absent-target records are saved
+privately in the existing release-trust directory. Replacements preserve the
+specified UID, GID and mode, with exclusive creation for new files. The
+installer first places readiness fences in the existing Relay launcher and
+Edge unit, then replaces only the reviewed files and pins. It creates the
+root-owned readiness marker only after their exact hashes and custody have
+been verified with Core still held at epoch one.
+
+The already-running Relay watchdog is **never restarted**. One PIDFD-bound
+SIGTERM drains the original Relay process through its existing handler/turn
+counters; the same watchdog starts its replacement. The Edge auth service then
+has one explicitly acknowledged short transport interruption. The old Edge
+process does not have a graceful-drain interface, and the result must not
+claim one. Exact backend, watchdog, primary8888, browser, egress, Xvfb and
+tunnel process identities must remain unchanged.
+
+MCP jobs are held by the backend process's in-memory registry; the installed
+server has no supported complete registry-list API. The installer preserves
+that backend process and rejects additional active backend OS processes before
+the Edge interruption. Signed caller-known job IDs/readbacks are retained
+with their precise limited scope; this is not a claim that every pending HTTP
+request or logical job was enumerated. No native request is replayed. Avoid
+starting diagnostic MCP shell jobs at the transport interruption boundary.
+
+The original preparation journal records each write, permission change,
+daemon reload and process transition before dispatch. Any unknown outcome
+holds for reconciliation without a second original command or automatic file
+restore. Backups identify the exact original transport state; automatic
+legacy-v1 fallback is forbidden. The existing route-only rollback continues
+to hold/stop the private v2 route while retaining the verified ERP stage and
+uncertain original journals.
+
+Azure's preparation wrapper accepts success only when actual transport
+readbacks bind the signed candidate hashes, unchanged protected identities,
+same-inode OAuth permission narrowing, the one Relay drain and the one
+Edge-only restart. The route must remain held and production acceptance
+remains false. The final native event, admitted Dot job and corresponding MCP
+action receipts are still required by the later acceptance phase.
+
+A fresh completed-ERP baseline remains a prerequisite to any real preparation.
+Missing retained original ERP containers or rollback images are preservation
+drift and block that baseline; a new transport installer or historical signed
+receipt does not waive those checks.

@@ -9,16 +9,40 @@ FIELDS=('task_revision','srs','repository','environment','requirement_ids')
 TRIAGE_PURPOSE = 'Diagnose the published blocker and coordinate role-scoped repairs'
 
 
-def _verified_transport_retry(review, initial_id, path):
+def _verified_transport_retry(review, initial_id, path, connection=None):
     if not review['invocation_id'].startswith('agov-transport-retry-'):
         return False
     from open_webui.utils.agentic_transport_retry import blocker_retry_source
 
+    if connection is not None:
+        return blocker_retry_source(connection, review, phase='queued') == initial_id
     with ledger.connect(path) as db:
         return blocker_retry_source(db, review, phase='queued') == initial_id
 
 
-def origin(row,path=None, *, automated_only=False):
+def _predecessor(invocation_id, path, connection):
+    if connection is None:
+        return ledger.find(invocation_id, path, include_private=True), get_result(invocation_id, path)
+    # Borrow the caller's exact snapshot. Reopening a path would miss uncommitted
+    # evidence; schema setup or a connection context manager could commit its lock.
+    source = connection.execute(
+        'SELECT * FROM governance_invocation WHERE invocation_id=?', (invocation_id,)
+    ).fetchone()
+    saved = connection.execute(
+        'SELECT * FROM governance_result WHERE invocation_id=?', (invocation_id,)
+    ).fetchone()
+    source = dict(source) if source is not None else None
+    if saved is not None:
+        saved = dict(saved)
+        for key in ('result_json', 'event_json', 'receipt_json'):
+            saved[key.removesuffix('_json')] = json.loads(saved.pop(key) or 'null')
+    return source, saved
+
+
+def origin(row,path=None, *, automated_only=False, connection=None):
+    """Read exact predecessors from one supplied connection or the legacy path."""
+    if connection is not None and path is not None:
+        raise ValueError('Blocker proof requires one governance source')
     if row.get('target_role')!='project_manager':return None
     original=json.loads(row.get('work_packet') or '{}')
     review = row
@@ -26,7 +50,8 @@ def origin(row,path=None, *, automated_only=False):
     for _ in range(20):
         if not cursor:return None
         if cursor in seen:raise ValueError('Blocker review predecessor cycle')
-        seen.add(cursor);source=ledger.find(cursor,path,include_private=True);saved=get_result(cursor,path)
+        seen.add(cursor)
+        source, saved = _predecessor(cursor, path, connection)
         if not source or not saved or saved['phase']!='published':return None
         packet=json.loads(source.get('work_packet') or '{}')
         if ((source['erp_project'],source['erp_task'])!=(row['erp_project'],row['erp_task'])
@@ -41,7 +66,7 @@ def origin(row,path=None, *, automated_only=False):
                 or result.get('actor')!=packet.get('binding')):return None
             if automated_only:
                 initial_id = 'agov-step-' + digest([source['invocation_id'], 'project_manager', TRIAGE_PURPOSE])[:48]
-                if review['invocation_id'] != initial_id and not _verified_transport_retry(review, initial_id, path):
+                if review['invocation_id'] != initial_id and not _verified_transport_retry(review, initial_id, path, connection):
                     return None
             return source,saved
         if result.get('outcome')!='continue':return None

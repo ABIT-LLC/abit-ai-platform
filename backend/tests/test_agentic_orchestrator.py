@@ -560,10 +560,14 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.g.find(self.sent[-1], self.db)['target_role'], 'project_manager')
         await self.finish_pm_review()
         self.assertEqual(len(self.sent), 4)
-        resumed = self.g.find(self.sent[-1], self.db)
+        resumed = self.g.find(self.sent[-1], self.db, include_private=True)
         self.assertEqual(resumed['erp_task'], T)
         self.assertEqual(resumed['target_role'], 'developer')
         self.assertEqual(resumed['state'], 'queued')
+        context = json.loads(resumed['context'])
+        self.assertEqual(context['completed_repair_task_ids'], [child['erp_task']])
+        self.assertEqual(context['blocker_review_invocation_id'], parent['invocation_id'])
+        self.assertIn('original acceptance criteria', context['instruction'])
         self.assertNotEqual(self.bridge.erp.tasks[T]['status'], 'QA APPROVED')
 
     async def test_old_qa_and_pm_proof_cannot_complete_human_edited_child(self):
@@ -656,6 +660,44 @@ class Lifecycle(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(proposal['tool_action']['operation'], 'install_official_package')
         self.assertFalse(proposal['repair'])
         self.assertEqual(self.g.find(self.sent[-1], self.db)['target_role'], 'it_manager')
+
+
+    async def test_action_parent_context_names_only_independently_verified_original_children(self):
+        parent, receipt = self.finish(outcome='blocked', extras={'action_requests': [{
+            'request_key': 'original-package', 'operation': 'install_official_package', 'risk': 'routine',
+            'parameters': {'package': 'safe'}, 'reason': 'Original dependency',
+            'acceptance_criteria': ['The original required dependency is installed'],
+        }]})
+        await self.advance(parent, receipt)
+        child_id = self.sent[-1]
+        queued_child = self.g.find(child_id, self.db, include_private=True)
+        self.assertEqual(queued_child['target_role'], 'it_manager')
+        children = [queued_child['erp_task']]
+        with self.assertRaisesRegex(ValueError, 'independent verification'):
+            self.o._resume(parent, self.packet(), GATE, self.db, children, 'action')
+        self.assertEqual(self.g.find(parent['invocation_id'], self.db)['state'], 'execution_finished')
+        self.assertEqual(self.sent, [child_id])
+        child, child_receipt = self.finish_existing(child_id)
+        await self.advance(child, child_receipt)
+        qa, qa_receipt = self.finish_existing(
+            self.sent[-1], 'pass',
+            {'implementation_invocation_id': child['invocation_id'],
+             'implementation_agent_id': child['agent_id']},
+        )
+        await self.advance(qa, qa_receipt)
+        await self.finish_pm_review()
+        resumed = self.g.find(self.sent[-1], self.db, include_private=True)
+        self.assertEqual(resumed['erp_task'], T)
+        self.assertEqual(resumed['target_role'], parent['target_role'])
+        self.assertEqual(resumed['state'], 'queued')
+        context = json.loads(resumed['context'])
+        self.assertEqual(context['completed_repair_task_ids'], children)
+        self.assertEqual(context['blocker_review_invocation_id'], parent['invocation_id'])
+        self.assertIn('original acceptance criteria', context['instruction'])
+        sent = list(self.sent)
+        await self.scan()
+        self.assertEqual(self.sent, sent)
+        self.assertEqual(len(self.bridge.erp.creates), 1)
 
     async def test_arch_pm_backlog_dependency_order_and_final_parent_acceptance(self):
         arch, ar = self.finish('solution_architect', extras={'architect_plan': {'tasks': ['A', 'B']}})

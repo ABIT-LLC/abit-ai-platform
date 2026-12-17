@@ -19,8 +19,14 @@ const EMPTY_STYLES =
 function stylelessOds(container) {
 	const paths = container?.FullPaths;
 	const files = container?.FileIndex;
-	if (!Array.isArray(paths) || !Array.isArray(files) || paths.length !== files.length ||
-		paths[0] !== ROOT || files[0]?.type !== 5) return false;
+	if (
+		!Array.isArray(paths) ||
+		!Array.isArray(files) ||
+		paths.length !== files.length ||
+		paths[0] !== ROOT ||
+		files[0]?.type !== 5
+	)
+		return false;
 
 	const lowerNames = [];
 	const upperNames = [];
@@ -31,9 +37,14 @@ function stylelessOds(container) {
 		const name = path.slice(ROOT.length);
 		// CFB adds its own fixed marker while decoding; archive-controlled path
 		// aliases must not reach CFB.find's case/control-character normalization.
-		if (!(index === 1 && name === '\u0001Sh33tJ5') &&
+		if (
+			!(index === 1 && name === '\u0001Sh33tJ5') &&
 			(/[\u0000-\u001f\\]/.test(name) ||
-				name.replace(/\/$/, '').split('/').some((part) => !part || part === '.' || part === '..'))) {
+				name
+					.replace(/\/$/, '')
+					.split('/')
+					.some((part) => !part || part === '.' || part === '..'))
+		) {
 			return false;
 		}
 		const normalized = name.replace(/\/$/, '');
@@ -42,28 +53,36 @@ function stylelessOds(container) {
 		// SheetJS ZIP lookup lowercases paths; CFB.find uppercases them. Match
 		// both, including Unicode aliases, before the root-qualified insertion.
 		for (const required of critical) {
-			if ((lower === required.toLowerCase() || upper === required.toUpperCase()) &&
-				(required === 'styles.xml' || name !== required)) return false;
+			if (
+				(lower === required.toLowerCase() || upper === required.toUpperCase()) &&
+				(required === 'styles.xml' || name !== required)
+			)
+				return false;
 		}
 		lowerNames.push(lower);
 		upperNames.push(upper);
 	}
-	if (new Set(lowerNames).size !== lowerNames.length ||
-		new Set(upperNames).size !== upperNames.length) return false;
+	if (
+		new Set(lowerNames).size !== lowerNames.length ||
+		new Set(upperNames).size !== upperNames.length
+	)
+		return false;
 
 	/** @param {string} name */
 	const entry = (name) => {
 		const index = paths.indexOf(ROOT + name);
 		const file = index > 0 ? files[index] : undefined;
 		return file?.type === 2 && (file.content instanceof Uint8Array || Array.isArray(file.content))
-			? file.content : undefined;
+			? file.content
+			: undefined;
 	};
 	const mime = entry('mimetype');
 	const manifest = entry('META-INF/manifest.xml');
 	const content = entry('content.xml');
 	// The native ODS parser already validated the manifest before its exact
 	// missing-styles error. Older accepted archives may omit the mimetype part.
-	const mimeValid = !paths.includes(ROOT + 'mimetype') ||
+	const mimeValid =
+		!paths.includes(ROOT + 'mimetype') ||
 		(mime?.length === MIME.length &&
 			Array.from(mime).every((byte, index) => byte === MIME.charCodeAt(index)));
 	return Boolean(mimeValid && manifest?.length && content?.length);
@@ -80,13 +99,28 @@ export function readSpreadsheet(XLSX, input, options) {
 	try {
 		return XLSX.read(input, { ...options });
 	} catch (original) {
-		if (!(original instanceof Error) || original.message !== MISSING_STYLES ||
-			options?.type !== 'array') throw original;
+		if (
+			!(original instanceof Error) ||
+			original.message !== MISSING_STYLES ||
+			options?.type !== 'array'
+		)
+			throw original;
 
-		const bytes = input instanceof ArrayBuffer ? new Uint8Array(input) :
-			input instanceof Uint8Array ? input : null;
-		if (!bytes || bytes.length < 4 || bytes[0] !== 0x50 || bytes[1] !== 0x4b ||
-			bytes[2] !== 0x03 || bytes[3] !== 0x04) throw original;
+		const bytes =
+			input instanceof ArrayBuffer
+				? new Uint8Array(input)
+				: input instanceof Uint8Array
+					? input
+					: null;
+		if (
+			!bytes ||
+			bytes.length < 4 ||
+			bytes[0] !== 0x50 ||
+			bytes[1] !== 0x4b ||
+			bytes[2] !== 0x03 ||
+			bytes[3] !== 0x04
+		)
+			throw original;
 
 		/** @type {DecodedZip} */
 		let container;
@@ -98,7 +132,8 @@ export function readSpreadsheet(XLSX, input, options) {
 			// A full root-qualified name prevents basename matching against a
 			// nested styles part. Existing root/case-variant styles were denied.
 			XLSX.CFB.utils.cfb_add(
-				container, ROOT + 'styles.xml',
+				container,
+				ROOT + 'styles.xml',
 				Uint8Array.from(EMPTY_STYLES, (character) => character.charCodeAt(0))
 			);
 		} catch {

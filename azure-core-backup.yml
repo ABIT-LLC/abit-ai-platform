@@ -26,7 +26,7 @@ jobs:
           test "$(Build.SourceVersion)" = "$BACKUP_EXPECTED_COMMIT"
           test "$(git rev-parse HEAD)" = "$BACKUP_EXPECTED_COMMIT"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
-          backup_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          backup_source=/srv/abit-dev-linux/abit-ai-phase1-ci-validation
           test "$(git -C "$backup_source" rev-parse HEAD)" = "$BACKUP_EXPECTED_COMMIT"
           test -z "$(git -C "$backup_source" status --porcelain=v1 --untracked-files=all)"
           cmp deployment/abitdot-only-continuation-20261123/azure_core_backup.py \

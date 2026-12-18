@@ -28,7 +28,7 @@ SOURCE_FILES = (
     "backend/tests/test_agentic_controls_events.py",
     "scripts/run_agentic_namespace_canaries.py",
 )
-SOURCE = Path("/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128")
+SOURCE = Path("/srv/abit-dev-linux/abit-ai-phase1-ci-validation")
 
 
 def require(condition, message):

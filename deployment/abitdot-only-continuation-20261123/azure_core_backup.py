@@ -23,7 +23,7 @@ import sys
 import tarfile
 import time
 
-SOURCE = Path("/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128")
+SOURCE = Path("/srv/abit-dev-linux/abit-ai-phase1-ci-validation")
 RUNTIME = Path("/srv/abit-dev-linux/abit-ai")
 DATA = RUNTIME / "data"
 DATABASE = DATA / "webui.db"

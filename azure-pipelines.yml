@@ -310,7 +310,7 @@ jobs:
           set -euo pipefail
           test "$(Agent.Id)" = 258
           test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
-          namespace_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          namespace_source=/srv/abit-dev-linux/abit-ai-phase1-ci-validation
           test "$(git -C "$namespace_source" rev-parse HEAD)" = "$(Build.SourceVersion)"
           test -z "$(git -C "$namespace_source" status --porcelain=v1 --untracked-files=all)"
           cmp scripts/run_agentic_namespace_canaries.py "$namespace_source/scripts/run_agentic_namespace_canaries.py"

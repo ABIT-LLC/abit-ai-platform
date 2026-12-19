@@ -210,7 +210,8 @@ jobs:
                                   for target in node.targets)]
           assert len(source_nodes) == 1, 'V2 source inventory is ambiguous'
           source_inventory = ast.literal_eval(source_nodes[0])
-          assert type(source_inventory) is dict and len(source_inventory) == 60, 'V2 source inventory differs'
+          assert type(source_inventory) is dict and len(source_inventory) == 61, 'V2 source inventory differs'
+          assert source_inventory.get('core_sandbox_budget') == 'backend/open_webui/utils/agentic_sandbox_budget.py', 'Sandbox budget dependency is missing'
           for label, relative in source_inventory.items():
               assert isinstance(label, str) and isinstance(relative, str)
               source_path = root / relative

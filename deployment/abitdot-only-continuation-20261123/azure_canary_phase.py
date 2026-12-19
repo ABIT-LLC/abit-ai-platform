@@ -16,7 +16,7 @@ import stat
 import subprocess
 import time
 
-SOURCE = Path("/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128")
+SOURCE = Path("/srv/abit-dev-linux/abit-ai-phase1-ci-validation")
 TRUST = Path("/etc/abit-ai/orch21-release-trust")
 PYTHON = Path("/srv/abit-dev-linux/abit-ai/venv/bin/python")
 AZURE_WORK = Path("/dev/shm/orch21-azure-agent-5.282.0/_work")

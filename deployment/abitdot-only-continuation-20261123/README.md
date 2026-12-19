@@ -243,7 +243,7 @@ abit.orch21.v2-preparation.v1 and these seven fields:
 | Field | Required binding |
 | --- | --- |
 | schema | Exact preparation schema above |
-| files | All 24 fixed Core runtime entries, with before SHA-256, UID, GID, mode and size; only the new policy module may be absent |
+| files | All 25 fixed Core runtime entries, with before SHA-256, UID, GID, mode and size; only the new policy module may be absent |
 | services_before | Exactly the five existing private v2 unit states |
 | ledger_before | Fixed private ledger path, device/inode, schema digest and all 16 table counts equal to zero |
 | private_db_before | Exact private WebUI/primary inode separation, ownership and existing private backup readback |

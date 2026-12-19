@@ -1,65 +1,137 @@
-# ─────────────────────────────────────────────────────────────────────────────
-# Frontend CI — Lint, format check, build, and unit tests
-# Runs on pushes and PRs to main/dev, skipping backend-only changes
-# ─────────────────────────────────────────────────────────────────────────────
 name: Frontend Build
 
 on:
   push:
-    branches: [main, dev]
-    paths-ignore: ['backend/**', 'pyproject.toml', 'uv.lock']
+    branches: [main, dev, ci/github-actions-build-management]
   pull_request:
     branches: [main, dev]
-    paths-ignore: ['backend/**', 'pyproject.toml', 'uv.lock']
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 concurrency:
-  group: frontend-${{ github.ref }}
+  group: frontend-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  ONNXRUNTIME_NODE_INSTALL_CUDA: skip
+  EXPECTED_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  # ── Format, i18n, and production build ────────────────────────────────────
   format-and-build:
     name: Format & Build
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.EXPECTED_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
-
-      - name: Install dependencies
-        run: ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm install --force
-
+          cache: npm
+      - name: Verify exact clean source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+      - name: Install frozen dependencies
+        run: npm ci --force
       - name: Verify code formatting
         run: npm run format
-
       - name: Verify i18n strings
         run: npm run i18n:parse
-
       - name: Ensure working tree is clean
         run: git diff --exit-code
-
+      - name: Verify deterministic Pyodide bundling
+        run: node --test scripts/tests/test_pyodide_bundle.mjs
       - name: Production build
         run: npm run build
         env:
-          NODE_OPTIONS: --max-old-space-size=8192
+          NODE_OPTIONS: --max-old-space-size=6144
+      - name: Package exact-source build evidence
+        env:
+          EVIDENCE_DIR: ${{ runner.temp }}/github-build-evidence
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          git diff --exit-code
+          mkdir -p "$EVIDENCE_DIR"
+          test -f build/index.html
+          cmp static/pyodide/pyodide-lock.json build/pyodide/pyodide-lock.json
+          tar -czf "$EVIDENCE_DIR/frontend-production.tar.gz" -C build .
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          root = Path(os.environ['GITHUB_WORKSPACE'])
+          out = Path(os.environ['EVIDENCE_DIR'])
+          digest = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
+          proof = {
+              'schema': 'abit.github.build.v1',
+              'source_commit': os.environ['EXPECTED_COMMIT'],
+              'repository': os.environ['GITHUB_REPOSITORY'],
+              'run_id': int(os.environ['GITHUB_RUN_ID']),
+              'run_attempt': int(os.environ['GITHUB_RUN_ATTEMPT']),
+              'run_url': os.environ['GITHUB_SERVER_URL'] + '/' + os.environ['GITHUB_REPOSITORY'] + '/actions/runs/' + os.environ['GITHUB_RUN_ID'],
+              'event': os.environ['GITHUB_EVENT_NAME'],
+              'artifact_sha256': digest(out / 'frontend-production.tar.gz'),
+              'package_lock_sha256': digest(root / 'package-lock.json'),
+              'pyodide_lock_sha256': digest(root / 'static/pyodide/pyodide-lock.json'),
+              'build_succeeded': True,
+              'release_authorized': False,
+              'production_acceptance_proven': False,
+              'deployment_performed': False,
+          }
+          (out / 'provenance.json').write_text(json.dumps(proof, indent=2) + '\n')
+          (out / 'SHA256SUMS').write_text(''.join(
+              digest(out / name) + '  ' + name + '\n'
+              for name in ('frontend-production.tar.gz', 'provenance.json')))
+          PY
+          (cd "$EVIDENCE_DIR" && sha256sum --check SHA256SUMS)
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: frontend-build-${{ env.EXPECTED_COMMIT }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/github-build-evidence/
+          if-no-files-found: error
+          retention-days: 14
 
-  # ── Vitest unit tests ────────────────────────────────────────────────────
   unit-tests:
     name: Unit Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v5
-
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ env.EXPECTED_COMMIT }}
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '22'
+          cache: npm
+      - name: Install frozen dependencies
+        run: npm ci --force
+      - name: Execute frontend tests once and reject an empty suite
+        run: npx --no-install vitest run src
 
-      - name: Install dependencies (frozen lockfile)
-        run: ONNXRUNTIME_NODE_INSTALL_CUDA=skip npm ci --force
-
-      - name: Execute test suite
-        run: npm run test:frontend
+  result:
+    name: Build ready
+    needs: [format-and-build, unit-tests]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every build job to succeed
+        env:
+          BUILD_RESULT: ${{ needs.format-and-build.result }}
+          TEST_RESULT: ${{ needs.unit-tests.result }}
+        run: |
+          test "$BUILD_RESULT" = success
+          test "$TEST_RESULT" = success

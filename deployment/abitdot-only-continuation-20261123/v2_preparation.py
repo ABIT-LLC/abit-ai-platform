@@ -36,7 +36,7 @@ TABLES = frozenset((
 DEPLOY_LABELS = frozenset((
     "core_app", "core_gateway", "core_canary_policy", "core_governance",
     "core_worker_runtime", "core_events", "core_executor", "core_gateway_sessions",
-    "core_gateway_operations", "core_erp_channel", "core_erp_runtime", "core_bridge",
+    "core_gateway_operations", "core_sandbox_budget", "core_erp_channel", "core_erp_runtime", "core_bridge",
     "core_relay_scope", "core_primary", "core_control_intents", "core_onboarding",
     "core_contract_validator", "core_worker_launcher",
 ))

@@ -41,7 +41,7 @@ jobs:
           test "$(Build.SourceVersion)" = "$CANARY_EXPECTED_COMMIT"
           test "$(git rev-parse HEAD)" = "$CANARY_EXPECTED_COMMIT"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
-          canary_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          canary_source=/srv/abit-dev-linux/abit-ai-phase1-ci-validation
           test "$(git -C "$canary_source" rev-parse HEAD)" = "$CANARY_EXPECTED_COMMIT"
           test -z "$(git -C "$canary_source" status --porcelain=v1 --untracked-files=all)"
           cmp deployment/abitdot-only-continuation-20261123/azure_canary_phase.py \

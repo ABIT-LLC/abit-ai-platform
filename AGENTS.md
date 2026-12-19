@@ -27,10 +27,17 @@
   tunnel or old database as a recovery fallback. Windows migration and rollback
   notes are archival; any reverse migration needs explicit scope and current
   Linux data reconciliation.
-- Use Azure DevOps Pipelines for all builds, tests, artifacts and deployments.
-  Run the required checks below through the existing approved Azure pipeline;
-  do not substitute GitHub Actions or another runner. A passing pipeline or
-  HTTP health check alone does not prove governance execution acceptance.
+- Use GitHub Actions for build management, frontend build artifacts, API checks
+  and source tests, as authorized by the project owner on 2026-12-19.
+  The Frontend Build workflow binds artifacts to the exact source commit and
+  GitHub run. Build success is not release authorization.
+- Preserve the existing protected release checks, current-data backup/restore
+  proofs, signed role receipts, isolation checks, no-replay fences and production
+  acceptance gates. Existing Azure release entry points remain protected;
+  GitHub build artifacts must not be substituted for their required Azure
+  evidence. Do not access Core, live data, signing keys or production credentials
+  from GitHub-hosted build jobs. A passing build or HTTP health check alone does
+  not prove governance execution acceptance.
 
 See `deployment/linux/abit-ai/README.md` for current runtime facts and the
 clearly separated historical migration record.

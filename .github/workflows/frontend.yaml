@@ -118,7 +118,7 @@ jobs:
       - name: Install frozen dependencies
         run: npm ci --force
       - name: Execute frontend tests once and reject an empty suite
-        run: npm run test:frontend -- --run src --passWithNoTests=false
+        run: npx --no-install vitest run src
 
   result:
     name: Build ready

@@ -547,7 +547,7 @@ def installed_inventory():
               if isinstance(node, ast.Assign)
               and any(isinstance(name, ast.Name) and name.id == "CORE_INSTALLED_FILES"
                       for name in node.targets)]
-    need(len(values) == 1 and isinstance(values[0], dict) and len(values[0]) == 24,
+    need(len(values) == 1 and isinstance(values[0], dict) and len(values[0]) == 25,
          "CODE_PREIMAGE_INVENTORY_DIFFERS")
     files, custody = {}, {}
     for label, value in values[0].items():
@@ -566,7 +566,8 @@ def installed_inventory():
         need(any(allowed), "CODE_PREIMAGE_PATH_DIFFERS")
         files[label] = path
         custody[label] = (0, 0, 0o644) if value[1] == 0 else (999, 988, 0o640)
-    need("core_canary_policy" in files and len(set(files.values())) == 24,
+    need("core_canary_policy" in files and "core_sandbox_budget" in files
+         and len(set(files.values())) == 25,
          "CODE_PREIMAGE_PATH_SET_DIFFERS")
     return files, custody
 

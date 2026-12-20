@@ -786,6 +786,13 @@ class FrontendPublication(unittest.TestCase):
         self.assertEqual(references, declared)
         self.assertEqual(data["pool"]["name"], "ABIT-AI-PLATFORM-ABIT-DEV-LINUX")
         steps = data["jobs"][0]["steps"]
+        expected_source = "/srv/abit-dev-linux/abit-ai-phase1-ci-validation"
+        self.assertEqual(str(publisher.SOURCE), expected_source)
+        bindings = [line.strip() for step in steps for line in step.get("bash", "").splitlines()
+                    if line.strip().startswith("publish_source=")]
+        self.assertEqual(bindings, ["publish_source=" + expected_source] * 2)
+        contract = Path(__file__).with_name("frontend-publish-contract.md").read_text()
+        self.assertIn("- Source: the existing " + expected_source + " checkout.", contract)
         downloads = [step["inputs"] for step in steps if step.get("task") == "DownloadPipelineArtifact@2"]
         self.assertEqual({str(item["definition"]) for item in downloads}, {"191", "201"})
         self.assertTrue(all(item["buildVersionToDownload"] == "specific"

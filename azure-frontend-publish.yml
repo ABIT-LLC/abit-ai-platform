@@ -48,7 +48,7 @@ jobs:
           test "$(Build.SourceVersion)" = "$PUBLISH_EXPECTED_COMMIT"
           test "$(git rev-parse HEAD)" = "$PUBLISH_EXPECTED_COMMIT"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
-          publish_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          publish_source=/srv/abit-dev-linux/abit-ai-phase1-ci-validation
           test "$(git -C "$publish_source" rev-parse HEAD)" = "$PUBLISH_EXPECTED_COMMIT"
           test -z "$(git -C "$publish_source" status --porcelain=v1 --untracked-files=all)"
           cmp deployment/abitdot-only-continuation-20261123/azure_frontend_publish.py \
@@ -87,7 +87,7 @@ jobs:
       - bash: |
           set -euo pipefail
           umask 077
-          publish_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          publish_source=/srv/abit-dev-linux/abit-ai-phase1-ci-validation
           publish_runtime=/srv/abit-dev-linux/abit-ai
           publish_frontend=$publish_runtime/releases/20261031-live-0.11.4/runtime/open_webui/frontend
           publish_writable="/etc/abit-ai/orch21-release-trust $(Build.ArtifactStagingDirectory)"

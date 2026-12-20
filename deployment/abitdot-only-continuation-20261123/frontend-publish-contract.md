@@ -8,7 +8,7 @@ changes a backend/configuration/database file, or writes the mounted static tree
 
 ## Fixed scope and identities
 
-- Source: the existing /srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128 checkout.
+- Source: the existing /srv/abit-dev-linux/abit-ai-phase1-ci-validation checkout.
 - Runtime: the existing releases/20261031-live-0.11.4 runtime under /srv/abit-dev-linux/abit-ai.
 - The current alias, abit-ai.service PID/start ticks, command digest, database
   inode, unit/drop-ins/launcher, backend files, configuration files and persisted

@@ -210,7 +210,8 @@ jobs:
                                   for target in node.targets)]
           assert len(source_nodes) == 1, 'V2 source inventory is ambiguous'
           source_inventory = ast.literal_eval(source_nodes[0])
-          assert type(source_inventory) is dict and len(source_inventory) == 60, 'V2 source inventory differs'
+          assert type(source_inventory) is dict and len(source_inventory) == 61, 'V2 source inventory differs'
+          assert source_inventory.get('core_sandbox_budget') == 'backend/open_webui/utils/agentic_sandbox_budget.py', 'Sandbox budget dependency is missing'
           for label, relative in source_inventory.items():
               assert isinstance(label, str) and isinstance(relative, str)
               source_path = root / relative
@@ -310,7 +311,7 @@ jobs:
           set -euo pipefail
           test "$(Agent.Id)" = 258
           test "$(git rev-parse HEAD)" = "$(Build.SourceVersion)"
-          namespace_source=/srv/abit-dev-linux/abit-ai-orch21-pr32-integrated-20261128
+          namespace_source=/srv/abit-dev-linux/abit-ai-phase1-ci-validation
           test "$(git -C "$namespace_source" rev-parse HEAD)" = "$(Build.SourceVersion)"
           test -z "$(git -C "$namespace_source" status --porcelain=v1 --untracked-files=all)"
           cmp scripts/run_agentic_namespace_canaries.py "$namespace_source/scripts/run_agentic_namespace_canaries.py"

@@ -41,6 +41,7 @@ CORE_INSTALLED_FILES = {
     "core_executor": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_executor.py", 999),
     "core_gateway_sessions": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_gateway_sessions.py", 999),
     "core_gateway_operations": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_gateway_operations.py", 999),
+    "core_sandbox_budget": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_sandbox_budget.py", 999),
     "core_erp_channel": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_erp_channel.py", 999),
     "core_bridge": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_bridge.py", 999),
     "core_control_intents": ("/srv/abit-dev-linux/abit-ai/releases/ABIT-ORCH-21-20261204-v2/runtime/open_webui/utils/agentic_control_intents.py", 999),

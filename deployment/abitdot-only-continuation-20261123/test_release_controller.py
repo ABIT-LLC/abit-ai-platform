@@ -204,7 +204,13 @@ def v2_source_bytes(label):
         assert staged.count("CORE_OWNER_UID = 999") == 1
         staged = staged.replace("CORE_OWNER_UID = 999",
                                 "CORE_OWNER_UID = 1000", 1)
-        assert staged.count(", 999)") == 22
+        installed = release._v2_source_literal(real, "CORE_INSTALLED_FILES")
+        units = {"core_unit", "core_worker_unit"}
+        assert len(installed) == 25 and units <= installed.keys()
+        assert installed["core_sandbox_budget"][0].endswith("/utils/agentic_sandbox_budget.py")
+        assert all(uid == (0 if label in units else 999)
+                   for label, (_, uid) in installed.items())
+        assert staged.count(", 999)") == 23
         return staged.replace(", 999)", ", 1000)").encode()
     if label == "core_operator":
         real = SOURCE.parents[2] / release.V2_SOURCE_PATHS[label]

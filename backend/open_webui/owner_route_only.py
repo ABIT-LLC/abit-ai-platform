@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import ipaddress
+import logging
 import os
 from pathlib import Path
 import sqlite3
@@ -17,6 +18,8 @@ import subprocess
 from typing import Mapping
 
 from fastapi import FastAPI, WebSocket
+
+logger = logging.getLogger(__name__)
 
 PROFILE = 'owner_route_only'
 PREFIX = '/api/v1/agentic'
@@ -92,15 +95,51 @@ _ROUTE_SCHEMA_PINS = {
 }
 
 
-def _fixed_path(value, *, owner, mode, directory=False):
+# Fixed diagnostic checkpoints only. Never derive a diagnostic label from an
+# exception class, message, path, or other runtime-controlled value.
+_STARTUP_CHECKPOINTS = frozenset({
+    'startup_guard', 'build_inner', 'startup_guard_recheck',
+    'embedded_worker_boundary', 'embedded_worker_start',
+    'guard_operator_pins', 'guard_environment', 'guard_paths',
+    'guard_ledger_schema_fence', 'guard_legacy_database',
+    'router_ledger_path', 'router_route_trust', 'router_event_trust',
+    'router_receipt_token', 'router_config', 'router_channel',
+})
+
+
+class _StartupFailure(RuntimeError):
+    """RuntimeError carrying only a fixed allowlisted checkpoint label."""
+
+    def __init__(self, checkpoint, message):
+        super().__init__(message)
+        self.checkpoint = (
+            checkpoint if checkpoint in _STARTUP_CHECKPOINTS
+            else 'startup_guard'
+        )
+
+
+def _checkpoint_call(checkpoint, function, *args):
+    try:
+        return function(*args)
+    except Exception:
+        raise _StartupFailure(
+            checkpoint, 'Owner route startup checkpoint unavailable',
+        ) from None
+
+
+def _fixed_path(value, *, owner, mode, directory=False,
+                checkpoint='guard_paths'):
     if (not isinstance(value, Path) or not value.is_absolute()
             or '..' in value.parts or value.resolve() != value):
-        raise RuntimeError('Owner route source path is not canonical')
+        raise _StartupFailure(
+            checkpoint, 'Owner route source path is not canonical')
     info = value.lstat()
     if (info.st_uid != owner or stat.S_IMODE(info.st_mode) != mode
             or not (stat.S_ISDIR(info.st_mode) if directory
                     else stat.S_ISREG(info.st_mode))):
-        raise RuntimeError('Owner route source path ownership or mode changed')
+        raise _StartupFailure(
+            checkpoint,
+            'Owner route source path ownership or mode changed')
     return value
 
 
@@ -111,48 +150,64 @@ def require_route_only_startup(environ: Mapping[str, str] | None = None):
             or APPROVED_OWNER_UID != os.geteuid()
             or not isinstance(APPROVED_WEBUI_DATABASE_URL, str)
             or not APPROVED_WEBUI_DATABASE_URL):
-        raise RuntimeError('Approved owner route operator pins are unavailable')
+        raise _StartupFailure('guard_operator_pins',
+                              'Approved owner route operator pins are unavailable')
     for key, expected in _REQUIRED_ENV.items():
         if values.get(key) != expected:
-            raise RuntimeError(f'Owner route requires {key}={expected}')
+            raise _StartupFailure('guard_environment',
+                                  f'Owner route requires {key}={expected}')
     for key in _FORBIDDEN_ENV:
         if values.get(key, ''):
-            raise RuntimeError(f'Owner route forbids {key}')
+            raise _StartupFailure('guard_environment',
+                                  f'Owner route forbids {key}')
     ledger = _fixed_path(APPROVED_LEDGER_PATH, owner=APPROVED_OWNER_UID, mode=0o600)
     data = _fixed_path(ledger.parent, owner=APPROVED_OWNER_UID, mode=0o700,
                        directory=True)
     if ledger.name != 'agentic-governance.sqlite':
-        raise RuntimeError('Owner route ledger name differs from Core')
+        raise _StartupFailure('guard_paths',
+                              'Owner route ledger name differs from Core')
     if values.get('DATA_DIR') != str(data):
-        raise RuntimeError('Owner route DATA_DIR differs from source pin')
+        raise _StartupFailure('guard_paths',
+                              'Owner route DATA_DIR differs from source pin')
     private_webui = data / 'webui.db'
     if (APPROVED_WEBUI_DATABASE_URL != 'sqlite:///' + str(private_webui)
             or values.get('DATABASE_URL') != APPROVED_WEBUI_DATABASE_URL):
-        raise RuntimeError('Owner route WebUI database differs from private source pin')
+        raise _StartupFailure('guard_paths',
+                              'Owner route WebUI database differs from private source pin')
     _fixed_path(private_webui, owner=APPROVED_OWNER_UID, mode=0o600)
     if (values.get('ABIT_ERP_CONTROL_TOKEN_FILE') != str(APPROVED_CONTROL_TOKEN_FILE)
             or values.get('ABIT_ERP_TASK_RESOLUTION_CONFIG') != str(APPROVED_ERP_CONFIG_FILE)):
-        raise RuntimeError('Owner route ERP control paths differ from source pins')
+        raise _StartupFailure('guard_paths',
+                              'Owner route ERP control paths differ from source pins')
     _fixed_path(APPROVED_CONTROL_TOKEN_FILE, owner=APPROVED_OWNER_UID, mode=0o600)
     _fixed_path(APPROVED_ERP_CONFIG_FILE, owner=APPROVED_OWNER_UID, mode=0o600)
     if (data / 'ollama.db').exists():
-        raise RuntimeError('Owner route refuses a legacy database rename')
+        raise _StartupFailure('guard_legacy_database',
+                              'Owner route refuses a legacy database rename')
     # No initializer, migration, worker or transaction runs in this guard.
-    uri = ledger.as_uri() + '?mode=ro'
-    with sqlite3.connect(uri, uri=True) as db:
-        db.execute('PRAGMA query_only=ON')
-        db.execute('BEGIN')  # One read snapshot for table and fence identity.
-        present = {row[0] for row in db.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        )}
-        installed = {
-            name: (kind, table, hashlib.sha256(sql.encode('utf-8')).hexdigest())
-            for kind, name, table, sql in db.execute(
-                "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE "
-                "name LIKE 'owner_route%' OR name LIKE 'gateway_session_route%' "
-                "OR name='governance_gateway_session_route'"
-            ) if isinstance(sql, str)
-        }
+    try:
+        uri = ledger.as_uri() + '?mode=ro'
+        with sqlite3.connect(uri, uri=True) as db:
+            db.execute('PRAGMA query_only=ON')
+            db.execute('BEGIN')  # One read snapshot for table and fence identity.
+            present = {row[0] for row in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            )}
+            installed = {
+                name: (kind, table, hashlib.sha256(sql.encode('utf-8')).hexdigest())
+                for kind, name, table, sql in db.execute(
+                    "SELECT type,name,tbl_name,sql FROM sqlite_master WHERE "
+                    "name LIKE 'owner_route%' OR name LIKE 'gateway_session_route%' "
+                    "OR name='governance_gateway_session_route'"
+                ) if isinstance(sql, str)
+            }
+    except _StartupFailure:
+        raise
+    except Exception:
+        raise _StartupFailure(
+            'guard_ledger_schema_fence',
+            'Owner route ledger schema or installed fence differs',
+        ) from None
     needed = {'governance_invocation', 'governance_gateway_session'}
     expected_schema = (
         {name: pin for name, pin in _ROUTE_SCHEMA_PINS.items()
@@ -160,7 +215,8 @@ def require_route_only_startup(environ: Mapping[str, str] | None = None):
         if PRIVATE_WORKER_SCHEMA_ENABLED else _ROUTE_SCHEMA_PINS
     )
     if not needed <= present or installed != expected_schema:
-        raise RuntimeError('Owner route ledger schema or installed fence differs')
+        raise _StartupFailure('guard_ledger_schema_fence',
+                              'Owner route ledger schema or installed fence differs')
     return ledger
 
 
@@ -226,7 +282,8 @@ def _running_primary_identity(old_ledger):
 def _distinct_private_webui(old_ledger, pid):
     """The new roster/Automation store is invisible to the old process."""
     private = _fixed_path(APPROVED_LEDGER_PATH.parent / 'webui.db',
-                          owner=APPROVED_OWNER_UID, mode=0o600)
+                          owner=APPROVED_OWNER_UID, mode=0o600,
+                          checkpoint='embedded_worker_boundary')
     old = old_ledger.parent / 'webui.db'
     try:
         old_info = old.lstat()
@@ -239,7 +296,8 @@ def _distinct_private_webui(old_ledger, pid):
                 == (old_info.st_dev, old_info.st_ino)):
             raise ValueError('Private WebUI database is visible to the old primary')
     except (OSError, ValueError):
-        raise RuntimeError('Distinct private WebUI database is unavailable') from None
+        raise _StartupFailure('embedded_worker_boundary',
+                              'Distinct private WebUI database is unavailable') from None
 
 
 def require_private_worker_boundary():
@@ -264,17 +322,22 @@ def require_private_worker_boundary():
                    or any(ch not in '0123456789abcdef'
                           for ch in APPROVED_OLD_PRIMARY_IDENTITY[key])
                    for key in ('cmdline_sha256', 'launcher_sha256'))):
-        raise RuntimeError('Reviewed old primary process identity is unavailable')
+        raise _StartupFailure('embedded_worker_boundary',
+                              'Reviewed old primary process identity is unavailable')
     require_route_only_startup()
     old_ledger = gateway.V2_EVENT_OLD_LEDGER_PATH
     if old_ledger == APPROVED_LEDGER_PATH:
-        raise RuntimeError('Dedicated worker cannot share the old primary ledger')
-    trust = gateway._v2_event_trust()  # Read-only old-project absence and key proof.
+        raise _StartupFailure('embedded_worker_boundary',
+                              'Dedicated worker cannot share the old primary ledger')
+    trust = _checkpoint_call('embedded_worker_boundary',
+                             gateway._v2_event_trust)
     if _running_primary_identity(old_ledger) != APPROVED_OLD_PRIMARY_IDENTITY:
-        raise RuntimeError('Old primary process or ledger identity changed')
+        raise _StartupFailure('embedded_worker_boundary',
+                              'Old primary process or ledger identity changed')
     _distinct_private_webui(old_ledger, APPROVED_OLD_PRIMARY_IDENTITY['pid'])
     if _running_primary_identity(old_ledger) != APPROVED_OLD_PRIMARY_IDENTITY:
-        raise RuntimeError('Old primary process changed during private database proof')
+        raise _StartupFailure('embedded_worker_boundary',
+                              'Old primary process changed during private database proof')
     return trust
 
 
@@ -294,6 +357,10 @@ class OwnerRouteOnlyApp:
     def __init__(self):
         self.inner = None
         self.worker_task = None
+        # Safe operator diagnostic only: one fixed allowlisted checkpoint.
+        # Never store or expose an exception class or message, either of
+        # which may contain attacker-controlled or sensitive detail.
+        self.startup_failure = None
 
     def _build_inner(self):
         # This import follows the read-only guard, never open_webui.main.
@@ -302,14 +369,19 @@ class OwnerRouteOnlyApp:
         from open_webui.routers import agentic_owner_gateway as gateway
         from open_webui.utils.agentic_erp_runtime import configured_channel_v2
 
-        if Path(DATA_DIR) != APPROVED_LEDGER_PATH.parent or ledger_path() != APPROVED_LEDGER_PATH:
-            raise RuntimeError('Core gateway ledger path changed after pre-import guard')
-        gateway._v2_route_trust()
-        gateway._v2_event_trust()
-        gateway._read_receipt_token()
-        gateway._config()
-        if configured_channel_v2() is None:
-            raise RuntimeError('Dedicated ERP protocol 2 channel is unavailable')
+        if Path(DATA_DIR) != APPROVED_LEDGER_PATH.parent or _checkpoint_call(
+                'router_ledger_path', ledger_path) != APPROVED_LEDGER_PATH:
+            raise _StartupFailure(
+                'router_ledger_path',
+                'Core gateway ledger path changed after pre-import guard')
+        _checkpoint_call('router_route_trust', gateway._v2_route_trust)
+        _checkpoint_call('router_event_trust', gateway._v2_event_trust)
+        _checkpoint_call('router_receipt_token', gateway._read_receipt_token)
+        _checkpoint_call('router_config', gateway._config)
+        if _checkpoint_call('router_channel', configured_channel_v2) is None:
+            raise _StartupFailure(
+                'router_channel',
+                'Dedicated ERP protocol 2 channel is unavailable')
 
         inner = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
         inner.include_router(gateway.router, prefix=PREFIX)
@@ -331,22 +403,46 @@ class OwnerRouteOnlyApp:
         while True:
             message = await receive()
             if message['type'] == 'lifespan.startup':
+                stage = 'startup_guard'
                 try:
                     require_route_only_startup()
+                    stage = 'build_inner'
                     inner = self._build_inner()
                     # Construction may open Core modules; recheck the immutable
                     # ledger snapshot immediately before exposing any route.
+                    stage = 'startup_guard_recheck'
                     require_route_only_startup()
                     if EMBEDDED_WORKER_ENABLED:
+                        stage = 'embedded_worker_boundary'
                         require_private_worker_boundary()
+                        stage = 'embedded_worker_start'
                         from open_webui.utils.agentic_owner_worker import OwnerWorker
 
                         worker = OwnerWorker(inner)
                         inner.state.owner_route_worker = worker
                         self.worker_task = asyncio.create_task(worker.run())
                     self.inner = inner
-                except Exception:
+                    self.startup_failure = None
+                except Exception as exc:
+                    # Fail closed exactly as before. Record only a fixed
+                    # allowlisted checkpoint; never log an exception class
+                    # or message. A logging failure must not alter the
+                    # fail-closed response below.
+                    checkpoint = (
+                        exc.checkpoint
+                        if isinstance(exc, _StartupFailure)
+                        and exc.checkpoint in _STARTUP_CHECKPOINTS
+                        else stage
+                    )
                     self.inner = None
+                    self.startup_failure = checkpoint
+                    try:
+                        logger.error(
+                            'owner route startup failed checkpoint=%s',
+                            checkpoint,
+                        )
+                    except Exception:
+                        pass
                     await send({'type': 'lifespan.startup.failed',
                                 'message': 'Approved owner route startup unavailable'})
                     return

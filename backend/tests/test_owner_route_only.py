@@ -406,6 +406,167 @@ class RouteOnlyStartup(unittest.IsolatedAsyncioTestCase):
                                  'message': 'Approved owner route startup unavailable'}])
         self.assertIsNone(app.inner)
 
+    async def test_startup_failure_records_safe_checkpoint_without_message(self):
+        # Diagnostic must identify a fixed checkpoint for operators while
+        # preserving fail-closed behaviour and never leaking an exception
+        # class or message, either of which may be attacker-controlled.
+        sensitive_class = type(
+            'SensitiveSecretClassName', (RuntimeError,), {})
+        cases = (
+            # (expected checkpoint, guard kwargs, build side effect)
+            ('startup_guard',
+             {'side_effect': sensitive_class('sensitive /private/path')},
+             None),
+            ('build_inner',
+             {'return_value': Path('/tmp/fixture-ledger')},
+             sensitive_class('sensitive token detail')),
+            ('startup_guard_recheck',
+             {'side_effect': [Path('/tmp/fixture-ledger'),
+                              sensitive_class('sensitive fence detail')]},
+             None),
+            ('guard_ledger_schema_fence',
+             {'side_effect': route._StartupFailure(
+                 'guard_ledger_schema_fence', 'sensitive fence detail')},
+             None),
+            ('router_route_trust',
+             {'return_value': Path('/tmp/fixture-ledger')},
+             route._StartupFailure(
+                 'router_route_trust', 'sensitive route detail')),
+            ('router_event_trust',
+             {'return_value': Path('/tmp/fixture-ledger')},
+             route._StartupFailure(
+                 'router_event_trust', 'sensitive event detail')),
+            ('router_receipt_token',
+             {'return_value': Path('/tmp/fixture-ledger')},
+             route._StartupFailure(
+                 'router_receipt_token', 'sensitive receipt detail')),
+            ('router_config',
+             {'return_value': Path('/tmp/fixture-ledger')},
+             route._StartupFailure(
+                 'router_config', 'sensitive config detail')),
+            ('router_channel',
+             {'return_value': Path('/tmp/fixture-ledger')},
+             route._StartupFailure(
+                 'router_channel', 'sensitive channel detail')),
+        )
+        for checkpoint, guard_kwargs, build_side_effect in cases:
+            with self.subTest(checkpoint=checkpoint):
+                app = route.OwnerRouteOnlyApp()
+                sent = []
+                async def receive():
+                    return {'type': 'lifespan.startup'}
+                async def send(value):
+                    sent.append(value)
+                build_kwargs = (
+                    {'side_effect': build_side_effect}
+                    if build_side_effect is not None
+                    else {'return_value': object()}
+                )
+                with patch.object(route, 'require_route_only_startup',
+                                  **guard_kwargs), \
+                     patch.object(app, '_build_inner', **build_kwargs), \
+                     self.assertLogs(route.logger, level='ERROR') as logs:
+                    await app({'type': 'lifespan'}, receive, send)
+                self.assertEqual(sent, [{
+                    'type': 'lifespan.startup.failed',
+                    'message': 'Approved owner route startup unavailable',
+                }])
+                self.assertIsNone(app.inner)
+                self.assertEqual(app.startup_failure, checkpoint)
+                joined = '\n'.join(logs.output)
+                self.assertIn(f'checkpoint={checkpoint}', joined)
+                self.assertNotIn('sensitive', joined)
+                self.assertNotIn('SensitiveSecretClassName', joined)
+                self.assertNotIn('/private/path', joined)
+
+    def test_specific_guard_checkpoint_is_fixed_and_allowlisted(self):
+        with patch.object(route, 'APPROVED_OWNER_UID', os.geteuid()):
+            with self.assertRaises(route._StartupFailure) as caught:
+                route.require_route_only_startup({})
+        self.assertEqual(caught.exception.checkpoint, 'guard_environment')
+        self.assertIn(caught.exception.checkpoint,
+                      route._STARTUP_CHECKPOINTS)
+        # A non-allowlisted label can never become the diagnostic.
+        manufactured = route._StartupFailure(
+            'SensitiveSecretClassName', 'sensitive detail')
+        self.assertEqual(manufactured.checkpoint, 'startup_guard')
+
+    async def test_worker_disabled_and_boundary_failure_checkpoints(self):
+        sensitive_class = type(
+            'SensitiveWorkerClassName', (RuntimeError,), {})
+        for embedded, expected_sent, expected_checkpoint in (
+            (False, 'lifespan.startup.complete', None),
+            (True, 'lifespan.startup.failed', 'embedded_worker_boundary'),
+        ):
+            with self.subTest(embedded=embedded):
+                app = route.OwnerRouteOnlyApp()
+                messages = iter(({'type': 'lifespan.startup'},
+                                 {'type': 'lifespan.shutdown'}))
+                sent = []
+                async def receive():
+                    return next(messages)
+                async def send(value):
+                    sent.append(value)
+                inner = SimpleNamespace(
+                    state=SimpleNamespace(agentic_execution_tasks=()))
+                with patch.object(
+                        route, 'require_route_only_startup',
+                        return_value=Path('/tmp/fixture-ledger')), \
+                     patch.object(
+                        route, 'require_private_worker_boundary',
+                        side_effect=sensitive_class(
+                            'sensitive boundary detail')) as boundary, \
+                     patch.object(route, 'EMBEDDED_WORKER_ENABLED', embedded), \
+                     patch.object(app, '_build_inner', return_value=inner):
+                    if embedded:
+                        with self.assertLogs(
+                                route.logger, level='ERROR') as logs:
+                            await app._lifespan(receive, send)
+                        joined = '\n'.join(logs.output)
+                        self.assertIn(
+                            'checkpoint=embedded_worker_boundary', joined)
+                        self.assertNotIn('sensitive', joined)
+                        self.assertNotIn('SensitiveWorkerClassName', joined)
+                    else:
+                        await app._lifespan(receive, send)
+                        boundary.assert_not_called()
+                self.assertEqual(sent[0]['type'], expected_sent)
+                self.assertEqual(app.startup_failure, expected_checkpoint)
+                if embedded:
+                    self.assertIsNone(app.inner)
+
+    async def test_logging_failure_preserves_fail_closed_asgi_surface(self):
+        app = route.OwnerRouteOnlyApp()
+        sent = []
+        async def receive():
+            return {'type': 'lifespan.startup'}
+        async def send(value):
+            sent.append(value)
+        with patch.object(
+                route, 'require_route_only_startup',
+                side_effect=RuntimeError('sensitive guard detail')), \
+             patch.object(route.logger, 'error',
+                          side_effect=OSError('sensitive log detail')):
+            await app({'type': 'lifespan'}, receive, send)
+        self.assertEqual(sent, [{
+            'type': 'lifespan.startup.failed',
+            'message': 'Approved owner route startup unavailable',
+        }])
+        self.assertIsNone(app.inner)
+        self.assertEqual(app.startup_failure, 'startup_guard')
+        # Generic ASGI denial is unchanged after the logging failure.
+        sent.clear()
+        await app({'type': 'http', 'path': route.PREFIX + '/gateway/v2/proof',
+                   'method': 'POST', 'client': ('127.0.0.1', 1),
+                   'server': ('127.0.0.1', 8891)}, receive, send)
+        self.assertEqual(sent[0]['status'], 503)
+        sent.clear()
+        await app({'type': 'websocket', 'path': route.WS_PATH,
+                   'client': ('127.0.0.1', 1), 'server': ('127.0.0.1', 8891)},
+                  receive, send)
+        self.assertEqual(sent, [{'type': 'websocket.close', 'code': 4403}])
+
+
     async def test_route_process_does_not_start_a_second_worker(self):
         app = route.OwnerRouteOnlyApp()
         messages = iter(({'type': 'lifespan.startup'},

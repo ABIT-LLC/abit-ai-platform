@@ -1,5 +1,7 @@
 """Targeted safety tests for AIBIT's ChatGPT relay adapter."""
 import asyncio
+import importlib.util
+from functools import wraps
 import os
 from pathlib import Path
 import secrets
@@ -20,6 +22,27 @@ from open_webui.routers import chatgpt_relay as relay
 TEST_ACCOUNT = "a" * 64
 
 
+# Production still runs the archived worker. Main retired sends but retains
+# sync and historical job reads. Exercise the two contracts separately.
+def legacy_worker_test(test):
+    @wraps(test)
+    async def run(self):
+        root = (Path(__file__).resolve().parents[1] / "deployment" /
+                "abitdot-only-continuation-20261123/preimages")
+
+        spec = importlib.util.spec_from_file_location(
+            "legacy_relay_test", root / "routers/chatgpt_relay.py"
+        )
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        adapter.LEDGER = Path(self.tmp.name) / "legacy.sqlite"
+        # Never dispatch to a secondary provider from a regression test.
+        with patch.object(adapter, "_prefer_abitdot", AsyncMock(return_value="unavailable")):
+            await test(self, adapter)
+
+    return run
+
+
 class RelayTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="aibit-ledger-")
@@ -30,6 +53,13 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         relay.LEDGER = self.original_ledger
         self.tmp.cleanup()
+
+    async def test_retired_model_does_not_send(self):
+        with patch.object(relay, "_relay", AsyncMock()) as sender:
+            with self.assertRaises(HTTPException) as error:
+                await relay.complete_chat({"model": relay.MODEL_ID}, {}, self.user)
+            self.assertEqual(error.exception.status_code, 410)
+            sender.assert_not_awaited()
 
     async def test_catalog_login_and_gateway_failures(self):
         for path, status, message, expected in [
@@ -174,7 +204,8 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
                                 (self.user.id, project_id)).fetchone()
         self.assertEqual((mapped["folder_id"], mapped["account"]), (folder.id, TEST_ACCOUNT))
 
-    async def test_account_mismatch_rejects_reply(self):
+    @legacy_worker_test
+    async def test_account_mismatch_rejects_reply(self, relay):
         job = "aibit_" + "c" * 48
         with relay._db() as db:
             db.execute("INSERT INTO jobs(owner,account,job_id,chat_id,project_id,message_hash,status,created_at,updated_at) "
@@ -189,7 +220,8 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
             await relay._legacy_worker(job, "test-token", TEST_ACCOUNT, {"message": "test"})
         self.assertEqual(relay._job_record(self.user.id, job)["status"], "failed")
 
-    async def test_worker_persists_exact_project_and_conversation(self):
+    @legacy_worker_test
+    async def test_worker_persists_exact_project_and_conversation(self, relay):
         job = "aibit_" + "a" * 48
         project = "g-p-AAAAAAAAAA"
         with relay._db() as db:
@@ -265,6 +297,7 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
     async def test_progress_snapshots_replace_text_without_duplicate_message(self):
         job_id = "aibit_" + "d" * 48
         job = {"job_id": job_id, "owner": self.user.id, "chat_id": "aibit-chat-progress",
+               "project_id": "g-p-AAAAAAAAAA", "account": TEST_ACCOUNT,
                "response_message_id": "assistant-progress"}
         with relay._db() as db:
             db.execute("INSERT INTO jobs(owner,account,job_id,chat_id,project_id,message_hash,status,created_at,updated_at)"
@@ -302,7 +335,8 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry["phase"], "receiving_response")
         self.assertEqual(entry["status"], "running")
 
-    async def test_post_submission_observer_error_keeps_job_unknown(self):
+    @legacy_worker_test
+    async def test_post_submission_observer_error_keeps_job_unknown(self, relay):
         identifier = "aibit_" + "e" * 48
         with relay._db() as db:
             db.execute("INSERT INTO jobs(owner,account,job_id,chat_id,project_id,message_hash,status,phase,created_at,updated_at)"
@@ -319,7 +353,8 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "unknown")
         self.assertEqual(result["phase"], "waiting_for_response")
 
-    async def test_timeout_does_not_repeat_upstream_post(self):
+    @legacy_worker_test
+    async def test_timeout_does_not_repeat_upstream_post(self, relay):
         job = "aibit_" + "b" * 48
         with relay._db() as db:
             db.execute(

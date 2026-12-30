@@ -61,6 +61,7 @@
 	import { updateUserSettings } from '$lib/apis/users';
 	import { createNoteHandler } from '$lib/components/notes/utils';
 	import { WEBUI_API_BASE_URL, WEBUI_BASE_URL } from '$lib/constants';
+	import { readRelayResponse } from '$lib/utils/relayResponse';
 	import { filterProjectFoldersForAccount } from '$lib/utils/chatgptProject';
 
 	import DeveloperSidebarLink from '$lib/components/developer/SidebarLink.svelte';
@@ -148,23 +149,24 @@
 			method,
 			headers: { Authorization: `Bearer ${localStorage.token}`, Accept: 'application/json' }
 		});
-		const data = await response.json().catch(() => ({}));
-		if (!response.ok)
-			throw new Error(data.detail || data.message || `ChatGPT relay HTTP ${response.status}`);
-		return data;
+		return readRelayResponse(response, route);
 	};
-
+	let relayRevision = 0;
 	const syncChatGPTProjects = async () => {
 		if (syncingChatGPT) return;
+		const revision = ++relayRevision;
 		syncingChatGPT = true;
 		try {
 			chatgptSyncError = '';
 			const result = await relayRequest('sync', 'POST');
+			if (revision !== relayRevision) return;
 			chatgptSyncInfo = result;
 			await initFolders();
+			if (revision !== relayRevision) return;
 			showFolders = true;
 			toast.success(`Synced ${result.synced} ChatGPT projects`);
 		} catch (error) {
+			if (revision !== relayRevision) return;
 			chatgptSyncError = error instanceof Error ? error.message : 'ChatGPT project sync failed';
 			toast.error(chatgptSyncError);
 		} finally {
@@ -176,7 +178,9 @@
 		if (relayJobsLoading) return;
 		relayJobsLoading = true;
 		try {
-			relayJobs = (await relayRequest('jobs')).jobs || [];
+			const revision = relayRevision;
+			const jobs = await relayRequest('jobs');
+			if (revision === relayRevision) relayJobs = jobs.jobs;
 		} catch (error) {
 			toast.error(error instanceof Error ? error.message : 'Relay status unavailable');
 		} finally {
@@ -185,11 +189,16 @@
 	};
 
 	const loadChatGPTSyncStatus = async () => {
+		const revision = ++relayRevision;
 		try {
 			const previous = chatgptSyncInfo?.account_id;
-			chatgptSyncInfo = await relayRequest('status');
+			const status = await relayRequest('status');
+			if (revision !== relayRevision) return;
+			chatgptSyncInfo = status;
+			chatgptSyncError = '';
 			if (previous !== chatgptSyncInfo?.account_id) await initFolders();
 		} catch (error) {
+			if (revision !== relayRevision) return;
 			chatgptSyncError = error instanceof Error ? error.message : 'ChatGPT sync status unavailable';
 		}
 	};
@@ -198,8 +207,12 @@
 	onMount(() => {
 		let loaded = false;
 		const onAccountSwitched = async () => {
+			chatgptSyncInfo = null;
+			chatgptSyncError = '';
+			relayJobs = [];
+			showRelayJobs = false;
+			void initFolders();
 			await loadChatGPTSyncStatus();
-			await initFolders();
 			showFolders = true;
 		};
 		window.addEventListener('aibit-chatgpt-account-switched', onAccountSwitched);
@@ -355,7 +368,7 @@
 		const visibleIds = new Set(
 			filterProjectFoldersForAccount(
 				[...allFolderList, ...allSharedFolderList],
-				chatgptSyncInfo?.account_id
+				chatgptSyncInfo?.account_id ?? ($user?.role === 'admin' ? 'pending' : undefined)
 			).map((folder) => folder.id)
 		);
 		const folderList = allFolderList.filter((folder: { id: string }) => visibleIds.has(folder.id));
@@ -1575,7 +1588,7 @@
 										on:click={syncChatGPTProjects}
 										class="w-full text-left rounded-md px-2 py-2 font-medium border border-gray-200 dark:border-gray-700 text-gray-800 dark:text-gray-100 hover:bg-gray-100 dark:hover:bg-gray-800 disabled:opacity-60"
 									>
-										{syncingChatGPT ? 'Syncing ChatGPT projects?' : 'Sync with ChatGPT'}
+										{syncingChatGPT ? 'Syncing ChatGPT projects…' : 'Sync with ChatGPT'}
 									</button>
 									{#if chatgptSyncInfo}
 										<p class="px-2 text-gray-600 dark:text-gray-400">
@@ -1588,7 +1601,7 @@
 									{/if}
 									{#if chatgptSyncError}
 										<p class="px-2 text-amber-700 dark:text-amber-300" role="status">
-											Sync incomplete: {chatgptSyncError}
+											{chatgptSyncError}
 										</p>
 									{/if}
 									<button

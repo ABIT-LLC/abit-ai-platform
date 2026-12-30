@@ -160,7 +160,8 @@ async def _relay(method, endpoint, token, payload=None, timeout=25, url=CATALOG_
                 headers={"Authorization": "Bearer " + token},
                 json=payload if method == "POST" else None,
             ) as response:
-                if response.status == 401:
+                catalog_read = method == "GET" and endpoint in ("/account", "/projects")
+                if response.status == 401 and not catalog_read:
                     raise HTTPException(503, "ChatGPT browser connection expired. Reconnect the relay.")
                 if response.status >= 400:
                     # The owned-tab relay provides a stage-specific error
@@ -171,6 +172,13 @@ async def _relay(method, endpoint, token, payload=None, timeout=25, url=CATALOG_
                     except Exception:
                         failure = {}
                     reason = str(failure.get("message") or failure.get("error") or "") if isinstance(failure, dict) else ""
+                    if catalog_read:
+                        # The browser relay may wrap a signed-out session in a 502.
+                        # Avoid proxy-generated 502 pages and keep upstream text private.
+                        if reason.lower().startswith(("chatgpt authentication required", "chatgpt login required")):
+                            raise HTTPException(409, "Sign in under Settings → ChatGPT account, then sync again.")
+                        if response.status >= 500 or response.status == 401:
+                            raise HTTPException(503, "ChatGPT connection unavailable. Check Settings → ChatGPT account.")
                     accepted = (
                         "navigation timed out",
                         "composer",
@@ -275,6 +283,7 @@ async def get_projects(user=Depends(get_verified_user)):
 
 @router.post("/sync")
 async def sync_projects(user=Depends(get_verified_user)):
+    """Sync a complete project catalog. Reconnect on 409 login errors and retry unavailable reads later."""
     await _authorized(user)
     token, _ = _credentials()
     payload = await _relay("GET", "/projects", token, timeout=65)

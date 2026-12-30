@@ -6,7 +6,7 @@ import secrets
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 # Keep test imports and their automatic migrations outside production data.
 _TMP = tempfile.TemporaryDirectory(prefix="aibit-relay-unit-")
@@ -30,6 +30,25 @@ class RelayTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         relay.LEDGER = self.original_ledger
         self.tmp.cleanup()
+
+    async def test_catalog_login_and_gateway_failures(self):
+        for path, status, message, expected in [
+            ("/projects", 502, "ChatGPT authentication required", 409),
+            ("/account", 401, "ChatGPT login required. Sign in once", 409),
+            ("/projects", 502, "private upstream response", 503),
+            ("/account", 401, "Invalid service token", 503),
+        ]:
+            with self.subTest(path=path, status=status), patch.object(relay.aiohttp, "ClientSession") as client:
+                session = client.return_value.__aenter__.return_value = MagicMock()
+                response = session.request.return_value.__aenter__.return_value
+                response.status = status
+                response.json = AsyncMock(return_value={"message": message})
+                with self.assertRaises(HTTPException) as error:
+                    await relay._relay("GET", path, "test")
+                self.assertEqual(error.exception.status_code, expected)
+                self.assertIn("Settings", error.exception.detail)
+                self.assertNotIn(message, error.exception.detail)
+                session.request.assert_called_once()
 
     async def test_authorization_allows_admin_other_than_model_owner(self):
         model = SimpleNamespace(user_id="different-admin")
